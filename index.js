@@ -4,10 +4,11 @@ const legacyApi = '/api/plugins/bai-discord';
 const folderPrefix = '柏宝绘_';
 const previewFolder = '柏宝绘_画师串';
 const pageSize = 36;
-const selectionLimit = 60;
 const maxAttachments = 10;
 const autoTarget = '@auto';
 const threadLink = target => `https://discord.com/channels/${target.guildId}/${target.threadId}`;
+const forumLink = hook => `https://discord.com/channels/${hook.guildId}/${hook.channelId}`;
+const hookLabel = hook => `${hook.alias || hook.name} · 频道 …${hook.channelId.slice(-5)}${hook.id.startsWith('legacy:') ? ' · 旧设置' : ''}`;
 const roleName = folder => folder.slice(folderPrefix.length) || '未命名角色';
 
 async function request(path, { method = 'GET', data, signal } = {}) {
@@ -29,16 +30,44 @@ async function request(path, { method = 'GET', data, signal } = {}) {
 // Keep destinations from a previously configured 1.x installation available after updating.
 async function openDelivery() {
     const browser = await connectBrowserDelivery(request);
-    if (browser.getSettings().targets.length) return browser;
     const getSettings = signal => request(`${legacyApi}/settings`, { signal });
-    const previous = await getSettings(AbortSignal.timeout(2_000)).catch(() => null);
+    let previous = await getSettings(AbortSignal.timeout(2_000)).catch(() => null);
     if (!Array.isArray(previous?.targets) || !previous.targets.length || !Array.isArray(previous.webhooks)) return browser;
+    const prefix = 'legacy:';
+    const isLegacy = id => id?.startsWith(prefix);
+    const unwrap = id => isLegacy(id) ? id.slice(prefix.length) : id;
+    const combined = (settings = browser.getSettings(), selectedId = settings.selectedId) => ({
+        ...settings,
+        selectedId,
+        targets: [...settings.targets, ...previous.targets.map(target => ({ ...target, id: prefix + target.id, webhookId: prefix + target.webhookId }))],
+        webhooks: [...settings.webhooks, ...previous.webhooks.map(hook => ({ ...hook, id: prefix + hook.id }))],
+    });
+    const saveLegacy = async (path, options) => {
+        previous = await request(legacyApi + path, options);
+        return combined(undefined, previous.selectedId ? prefix + previous.selectedId : undefined);
+    };
     return {
-        getSettings: () => getSettings(),
-        saveTarget: data => request(`${legacyApi}/targets`, { method: 'POST', data }),
-        deleteTarget: id => request(`${legacyApi}/targets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-        send: data => request(`${legacyApi}/send`, { method: 'POST', data }),
-        sendBatch: data => request(`${legacyApi}/send-batch`, { method: 'POST', data }),
+        ...browser,
+        async getSettings() {
+            previous = await getSettings(AbortSignal.timeout(2_000)).catch(() => previous);
+            return combined();
+        },
+        async saveTarget(data) {
+            if (!isLegacy(data.id) && !isLegacy(data.webhookId)) return combined(await browser.saveTarget(data));
+            return saveLegacy('/targets', { method: 'POST', data: { ...data, id: unwrap(data.id), webhookId: unwrap(data.webhookId) } });
+        },
+        async deleteTarget(id) {
+            return isLegacy(id) ? saveLegacy(`/targets/${encodeURIComponent(unwrap(id))}`, { method: 'DELETE' }) : combined(await browser.deleteTarget(id));
+        },
+        async saveWebhook(data) { return combined(await browser.saveWebhook(data)); },
+        async deleteWebhook(id) { return combined(await browser.deleteWebhook(id)); },
+        async importTargets(data) { return combined(await browser.importTargets(data)); },
+        async findUploaded(items) {
+            const eligible = items.filter(item => !isLegacy(item.target?.id));
+            return { ...await browser.findUploaded(eligible), unavailable: items.length - eligible.length };
+        },
+        send: data => isLegacy(data.targetId) ? request(`${legacyApi}/send`, { method: 'POST', data: { ...data, targetId: unwrap(data.targetId) } }) : browser.send(data),
+        sendBatch: data => isLegacy(data.targetId) ? request(`${legacyApi}/send-batch`, { method: 'POST', data: { ...data, targetId: unwrap(data.targetId) } }) : browser.sendBatch(data),
     };
 }
 
@@ -142,9 +171,11 @@ export async function mount() {
     const actions = Object.fromEntries([...container.querySelectorAll('[data-action]')].map(node => [node.dataset.action, node]));
     const state = {
         groups: [], images: [], targets: [], webhooks: [], selected: new Map(), limit: pageSize, loading: false,
-        sending: false, editing: '', results: [], galleryIssue: '', settingsIssue: '', draft: null,
+        sending: false, checking: false, anchor: '', editing: '', results: [], galleryIssue: '', settingsIssue: '', draft: null,
     };
     const fields = refs.targetForm.elements;
+    const hookFields = refs.webhookForm.elements;
+    const importFields = refs.importForm.elements;
     let delivery;
 
     function visibleImages() {
@@ -163,7 +194,7 @@ export async function mount() {
             choose.type = 'button';
             choose.dataset.src = image.src;
             choose.setAttribute('aria-label', `选择 ${image.role} · ${image.fileName}`);
-            choose.addEventListener('click', () => toggleImage(image));
+            choose.addEventListener('click', event => toggleImage(image, event.shiftKey));
             const thumbnail = make('img');
             thumbnail.src = image.src;
             thumbnail.alt = '';
@@ -192,7 +223,6 @@ export async function mount() {
         refs.empty.textContent = empty;
         refs.empty.hidden = !empty;
         actions.more.hidden = total <= state.limit;
-        actions['select-page'].disabled = !total || state.sending;
     }
 
     function renderTargets(preferred = refs.targets.value) {
@@ -211,18 +241,21 @@ export async function mount() {
         if (target) refs.targetLink.href = threadLink(target);
         refs.targetHint.textContent = target ? (target.folder ? `自动分发角色 · ${roleName(target.folder)}` : '已选图片会发到这个帖子的回复区。')
             : refs.targets.value === autoTarget ? '每张图会按图库角色发到对应帖子。' : '粘贴帖子链接，使用该频道的 Webhook 验证一次。';
-        actions.review.disabled = !state.selected.size || !refs.targets.value || state.sending || state.loading;
+        actions.review.disabled = !state.selected.size || !refs.targets.value || state.sending || state.loading || state.checking;
     }
 
     function renderSelection() {
+        const inactive = state.sending || state.loading || state.checking;
         for (const button of refs.grid.querySelectorAll('.bd-choose')) {
-            button.disabled = state.sending;
+            button.disabled = inactive;
             button.setAttribute('aria-pressed', String(state.selected.has(button.dataset.src)));
         }
         refs.count.textContent = `已选 ${state.selected.size} 张`;
-        actions.clear.disabled = !state.selected.size || state.sending;
+        actions.clear.disabled = !state.selected.size || inactive;
         refs.strip.replaceChildren();
-        for (const image of [...state.selected.values()].slice(0, 5)) {
+        let count = 0;
+        for (const image of state.selected.values()) {
+            if (count++ === 5) break;
             const thumb = make('img');
             thumb.src = image.src;
             thumb.alt = image.role;
@@ -230,18 +263,68 @@ export async function mount() {
         }
         if (state.selected.size > 5) refs.strip.append(make('span', '', `+${state.selected.size - 5}`));
         refs.selectionHint.hidden = !!state.selected.size;
-        actions['select-page'].disabled = !visibleImages().length || state.sending;
+        const canSelect = Boolean(visibleImages().length) && !inactive;
+        actions['select-all'].disabled = !canSelect;
+        actions['select-new'].disabled = !canSelect;
         syncTarget();
     }
 
-    function toggleImage(image) {
-        if (state.sending) return;
+    function toggleImage(image, useRange = false) {
+        if (state.sending || state.checking || state.loading) return;
+        if (useRange && state.anchor) {
+            const images = visibleImages();
+            const from = images.findIndex(item => item.src === state.anchor);
+            const to = images.findIndex(item => item.src === image.src);
+            if (from >= 0 && to >= 0 && from !== to) {
+                for (const item of images.slice(Math.min(from, to), Math.max(from, to) + 1)) state.selected.set(item.src, item);
+                renderSelection();
+                return;
+            }
+        }
         if (state.selected.has(image.src)) state.selected.delete(image.src);
-        else if (state.selected.size < selectionLimit) state.selected.set(image.src, image);
-        else return showMessage(refs.notice, `每批最多选 ${selectionLimit} 张，请分批上传。`, 'warning');
+        else state.selected.set(image.src, image);
+        state.anchor = image.src;
         showMessage(refs.notice);
         renderSelection();
         if (dialogs.preview.open) actions['preview-select'].textContent = state.selected.has(image.src) ? '取消选择' : '选中图片';
+    }
+
+    async function selectAll(onlyNew) {
+        refs.selectMenu.open = false;
+        const images = visibleImages();
+        if (state.sending || state.loading || state.checking || !images.length) return;
+        if (!onlyNew) {
+            for (const image of images) state.selected.set(image.src, image);
+            showMessage(refs.notice);
+            renderSelection();
+            return;
+        }
+        if (!delivery || !refs.targets.value) return showMessage(refs.notice, '先选目标帖子，再核对哪些图片已上传。', 'warning');
+        state.checking = true;
+        refs.targets.disabled = true;
+        actions.refresh.disabled = true;
+        refs.folders.disabled = true;
+        refs.search.disabled = true;
+        renderSelection();
+        showMessage(refs.notice, `正在核对 ${images.length} 张图的发送记录…`);
+        try {
+            const { uploaded, unreadable, unavailable } = await delivery.findUploaded(planned(images));
+            for (const image of images) {
+                if (uploaded.has(image.src)) state.selected.delete(image.src);
+                else state.selected.set(image.src, image);
+            }
+            const unknown = unreadable + (unavailable ?? 0);
+            showMessage(refs.notice, `已选 ${images.length - uploaded.size} 张，剔除已上传 ${uploaded.size} 张${unknown ? `，${unknown} 张记录无法核对，仍保留在选择中` : ''}。`, unknown ? 'warning' : 'success');
+        } catch (error) {
+            showMessage(refs.notice, niceError(error), 'warning');
+        } finally {
+            state.checking = false;
+            actions.refresh.disabled = false;
+            refs.targets.disabled = !state.targets.length;
+            refs.folders.disabled = false;
+            refs.search.disabled = false;
+            renderSelection();
+        }
     }
 
     function openPreview(image) {
@@ -254,11 +337,9 @@ export async function mount() {
     }
 
     async function refresh() {
-        if (state.loading || state.sending) return;
+        if (state.loading || state.sending || state.checking) return;
         state.loading = true;
-        actions.refresh.disabled = true;
-        actions.add.disabled = true;
-        actions.edit.disabled = true;
+        for (const action of ['refresh', 'add', 'edit', 'webhooks', 'import']) actions[action].disabled = true;
         renderGallery();
         renderSelection();
         const getSettings = async () => {
@@ -268,8 +349,7 @@ export async function mount() {
         const [gallery, settings] = await Promise.allSettled([fetchGallery(), getSettings()]);
         state.loading = false;
         actions.refresh.disabled = false;
-        actions.add.disabled = settings.status === 'rejected';
-        actions.edit.disabled = settings.status === 'rejected';
+        for (const action of ['add', 'edit', 'webhooks']) actions[action].disabled = settings.status === 'rejected';
         if (gallery.status === 'fulfilled') {
             const { images, groups, failed } = gallery.value;
             state.images = images;
@@ -288,6 +368,7 @@ export async function mount() {
             state.webhooks = settings.value.webhooks;
             state.settingsIssue = '';
         } else state.settingsIssue = niceError(settings.reason);
+        actions.import.disabled = Boolean(state.settingsIssue) || !browserHooks().length;
         showMessage(refs.notice, state.settingsIssue, 'warning');
         renderGallery();
         renderTargets();
@@ -297,12 +378,13 @@ export async function mount() {
     function syncWebhook() {
         const adding = fields.webhookId.value === '';
         refs.webhookField.hidden = !adding;
+        refs.webhookAlias.hidden = !adding || state.editing.startsWith('legacy:');
         fields.webhookUrl.required = adding;
         if (!adding) fields.webhookUrl.value = '';
     }
 
     function openTarget(target) {
-        if (state.sending || state.loading) return;
+        if (state.sending || state.loading || state.checking || !delivery) return;
         state.editing = target?.id ?? '';
         refs.targetForm.reset();
         refs.formTitle.textContent = target ? '编辑帖子' : '添加帖子';
@@ -311,7 +393,8 @@ export async function mount() {
         const folders = [...new Set([...state.groups, ...(target?.folder ? [target.folder] : [])])];
         const available = folders.filter(folder => !state.targets.some(item => item.id !== target?.id && item.folder === folder));
         setOptions(fields.folder, [['', '仅手动选择此帖'], ...available.map(folder => [folder, roleName(folder)])], target?.folder ?? refs.folders.value);
-        const webhooks = state.webhooks.map(hook => [hook.id, `${hook.name} · 频道 …${hook.channelId.slice(-5)}`]);
+        const webhooks = state.webhooks.filter(hook => !target || hook.id.startsWith('legacy:') === target.id.startsWith('legacy:'))
+            .map(hook => [hook.id, hookLabel(hook)]);
         if (target?.webhookId || webhooks.length === 1) webhooks.push(['', '添加新的 Webhook']);
         else webhooks.unshift(['', '添加新的 Webhook']);
         setOptions(fields.webhookId, webhooks, target?.webhookId);
@@ -338,18 +421,120 @@ export async function mount() {
             const result = deleting
                 ? await delivery.deleteTarget(state.editing)
                 : await delivery.saveTarget({ id: state.editing, ...Object.fromEntries(formData) });
-            state.targets = result.targets;
-            state.webhooks = result.webhooks;
-            state.settingsIssue = '';
+            applySettings(result);
             fields.webhookUrl.value = '';
             dialogs.target.close();
-            renderTargets(result.selectedId);
             showMessage(refs.notice, deleting ? '帖子配置已移除。' : '帖子已保存，可以选择图片上传。', 'success');
         } catch (error) {
             showMessage(refs.formStatus, niceError(error), 'warning');
         } finally {
             for (const control of disabledFields) control.disabled = false;
         }
+    }
+
+    function applySettings(result) {
+        state.targets = result.targets;
+        state.webhooks = result.webhooks;
+        state.settingsIssue = '';
+        actions.import.disabled = !browserHooks().length;
+        renderTargets(result.selectedId);
+    }
+
+    function browserHooks() {
+        return state.webhooks.filter(hook => !hook.id.startsWith('legacy:'));
+    }
+
+    function syncWebhookManager() {
+        const hook = browserHooks().find(item => item.id === hookFields.id.value);
+        hookFields.alias.value = hook?.alias ?? '';
+        hookFields.webhookUrl.value = '';
+        hookFields.webhookUrl.required = !hook;
+        hookFields.webhookUrl.placeholder = hook ? '留空保留已保存的地址' : '粘贴 Discord 复制的 Webhook URL';
+        actions['remove-webhook'].hidden = !hook;
+        actions['remove-webhook'].textContent = '移除 Webhook';
+        refs.webhookForum.hidden = !hook;
+        if (hook) refs.webhookForum.href = forumLink(hook);
+        showMessage(refs.webhookStatus);
+    }
+
+    function openWebhookManager() {
+        if (state.loading || state.sending || state.checking || !delivery) return;
+        const hooks = browserHooks();
+        const selected = hooks.find(hook => hook.id === state.targets.find(target => target.id === refs.targets.value)?.webhookId) ?? hooks[0];
+        setOptions(hookFields.id, [['', '添加新的 Webhook'], ...hooks.map(hook => [hook.id, hookLabel(hook)])], selected?.id);
+        syncWebhookManager();
+        dialogs.webhook.showModal();
+    }
+
+    function syncImport() {
+        const hook = browserHooks().find(item => item.id === importFields.webhookId.value);
+        refs.importForum.hidden = !hook;
+        if (hook) refs.importForum.href = forumLink(hook);
+    }
+
+    function openImport() {
+        if (state.loading || state.sending || state.checking || !delivery || !browserHooks().length) return;
+        refs.importForm.reset();
+        const preferred = state.targets.find(target => target.id === refs.targets.value)?.webhookId;
+        setOptions(importFields.webhookId, browserHooks().map(hook => [hook.id, hookLabel(hook)]), preferred);
+        syncImport();
+        showMessage(refs.importStatus);
+        dialogs.import.showModal();
+    }
+
+    async function handleConfig(form, close, status, text, action) {
+        const controls = [...form.querySelectorAll('button, input, select, textarea'), close];
+        for (const control of controls) control.disabled = true;
+        showMessage(status, text);
+        try {
+            await action();
+        } catch (error) {
+            showMessage(status, niceError(error), 'warning');
+        } finally {
+            for (const control of controls) control.disabled = false;
+        }
+    }
+
+    function updateWebhook(event) {
+        event?.preventDefault();
+        const deleting = !event;
+        if (deleting && actions['remove-webhook'].textContent !== '确认移除') {
+            actions['remove-webhook'].textContent = '确认移除';
+            showMessage(refs.webhookStatus, '这会移除当前浏览器保存的 Webhook。', 'warning');
+            return;
+        }
+        const data = Object.fromEntries(new FormData(refs.webhookForm));
+        return handleConfig(refs.webhookForm, actions['close-webhook'], refs.webhookStatus, '正在保存…', async () => {
+            const result = deleting ? await delivery.deleteWebhook(data.id) : await delivery.saveWebhook(data);
+            applySettings(result);
+            dialogs.webhook.close();
+            showMessage(refs.notice, deleting ? 'Webhook 已移除。' : 'Webhook 已保存，可在添加帖子时复用。', 'success');
+        });
+    }
+
+    function importPosts(event) {
+        event.preventDefault();
+        const webhookId = importFields.webhookId.value;
+        const entries = importFields.links.value.split(/\r?\n/).flatMap((text, index) => {
+            const value = text.trim();
+            if (!value) return [];
+            const url = value.match(/https:\/\/[^\s<>]+/i);
+            return [{ line: index + 1, label: url ? value.slice(0, url.index).trim() : '', link: url?.[0] ?? value }];
+        });
+        if (!entries.length) return showMessage(refs.importStatus, '请粘贴要添加的帖子链接。', 'warning');
+        return handleConfig(refs.importForm, actions['close-import'], refs.importStatus, '正在添加帖子…', async () => {
+            const result = await delivery.importTargets({ webhookId, entries });
+            applySettings(result);
+            const summary = `添加 ${result.added} 个帖子${result.duplicates ? `，跳过 ${result.duplicates} 个重复帖子` : ''}。`;
+            if (result.errors.length) {
+            const invalid = new Set(result.errors.map(error => error.line));
+                importFields.links.value = importFields.links.value.split(/\r?\n/).filter((_, index) => invalid.has(index + 1)).join('\n');
+                const examples = result.errors.slice(0, 3).map(error => `原第 ${error.line} 行 ${error.message}`).join(' ');
+                return showMessage(refs.importStatus, `${summary} ${invalid.size} 行待修正并保留在输入框内。 ${examples}`, 'warning');
+            }
+            dialogs.import.close();
+            showMessage(refs.notice, summary, 'success');
+        });
     }
 
     function review(items, retry = false) {
@@ -380,17 +565,17 @@ export async function mount() {
         return !refs.deliveryMode.hidden && refs.confirmForm.elements.deliveryMode.value === 'batch';
     }
 
-    function planned() {
+    function planned(images = [...state.selected.values()]) {
         const chosen = refs.targets.value;
-        return [...state.selected.values()].map(image => {
+        return images.map(image => {
             const matches = state.targets.filter(target => chosen === autoTarget ? target.folder === image.folder : target.id === chosen);
             return { image, target: matches.length === 1 ? matches[0] : null };
         });
     }
 
-    function renderResults() {
+    function renderResults(recent = state.results) {
         refs.resultsSection.hidden = !state.results.length;
-        refs.results.replaceChildren(...state.results.map(result => {
+        const rows = [...recent].reverse().map(result => {
             const row = make('li');
             const title = make('span', 'bd-result-name', `${result.image.role} · ${result.target.label}`);
             title.title = result.image.fileName;
@@ -405,12 +590,15 @@ export async function mount() {
                 row.append(link('打开帖子核对', threadLink(result.target)), retry);
             }
             return row;
-        }));
+        });
+        if (recent === state.results) refs.results.replaceChildren(...rows);
+        else refs.results.prepend(...rows);
     }
 
     function setSending(sending) {
         state.sending = sending;
-        for (const action of ['add', 'edit', 'refresh']) actions[action].disabled = sending;
+        for (const action of ['add', 'edit', 'refresh', 'webhooks']) actions[action].disabled = sending;
+        actions.import.disabled = sending || !browserHooks().length;
         refs.targets.disabled = sending || !state.targets.length;
         renderSelection();
         renderResults();
@@ -452,7 +640,7 @@ export async function mount() {
                     results = batch.map(() => ({ error: niceError(error), code: error.code, httpStatus: error.status }));
                     stopped = error.name === 'TimeoutError' || error instanceof TypeError;
                 }
-                results.forEach((result, position) => {
+                const recent = results.map((result, position) => {
                     const item = batch[position];
                     if (result.status === 'duplicate') duplicates++;
                     if (result.status === 'sent') {
@@ -460,12 +648,13 @@ export async function mount() {
                         replies.add(result.link);
                     }
                     if (result.status) state.selected.delete(item.image.src);
-                    state.results.unshift({ ...item, ...result, stripMetadata, pending: result.code === 'pending' });
                     if (result.httpStatus === 429 || result.code === 'pending') stopped = true;
+                    return { ...item, ...result, stripMetadata, pending: result.code === 'pending' };
                 });
+                state.results.push(...recent);
                 completed += batch.length;
                 renderSelection();
-                renderResults();
+                renderResults(recent);
             }
         } finally {
             setSending(false);
@@ -476,6 +665,8 @@ export async function mount() {
     }
 
     actions.refresh.addEventListener('click', refresh);
+    actions.webhooks.addEventListener('click', openWebhookManager);
+    actions.import.addEventListener('click', openImport);
     actions.add.addEventListener('click', () => openTarget());
     actions.edit.addEventListener('click', () => openTarget(state.targets.find(target => target.id === refs.targets.value)));
     actions.delete.addEventListener('click', () => updateTarget());
@@ -484,22 +675,25 @@ export async function mount() {
     dialogs.target.addEventListener('close', () => { fields.webhookUrl.value = ''; });
     refs.targetForm.addEventListener('submit', updateTarget);
     fields.webhookId.addEventListener('change', syncWebhook);
+    for (const name of ['webhook', 'import']) {
+        const close = actions[`close-${name}`];
+        close.addEventListener('click', () => dialogs[name].close());
+        dialogs[name].addEventListener('cancel', event => { if (close.disabled) event.preventDefault(); });
+    }
+    dialogs.webhook.addEventListener('close', () => { hookFields.webhookUrl.value = ''; });
+    refs.webhookForm.addEventListener('submit', updateWebhook);
+    hookFields.id.addEventListener('change', syncWebhookManager);
+    actions['remove-webhook'].addEventListener('click', () => updateWebhook());
+    refs.importForm.addEventListener('submit', importPosts);
+    importFields.webhookId.addEventListener('change', syncImport);
     refs.targets.addEventListener('change', syncTarget);
     for (const [element, event] of [[refs.search, 'input'], [refs.folders, 'change']]) {
-        element.addEventListener(event, () => { state.limit = pageSize; renderGallery(); renderSelection(); });
+        element.addEventListener(event, () => { state.anchor = ''; state.limit = pageSize; renderGallery(); renderSelection(); });
     }
-    actions.clear.addEventListener('click', () => { state.selected.clear(); renderSelection(); });
+    actions.clear.addEventListener('click', () => { state.anchor = ''; state.selected.clear(); renderSelection(); });
     actions.more.addEventListener('click', () => { state.limit += pageSize; renderGallery(); renderSelection(); });
-    actions['select-page'].addEventListener('click', () => {
-        const visible = visibleImages().slice(0, state.limit);
-        for (const image of visible) {
-            if (state.selected.size === selectionLimit) break;
-            state.selected.set(image.src, image);
-        }
-        const capped = visible.some(image => !state.selected.has(image.src));
-        showMessage(refs.notice, capped ? `每批最多选 ${selectionLimit} 张，请分批上传。` : '', 'warning');
-        renderSelection();
-    });
+    actions['select-all'].addEventListener('click', () => selectAll(false));
+    actions['select-new'].addEventListener('click', () => selectAll(true));
     actions['preview-select'].addEventListener('click', () => toggleImage(state.preview));
     actions.review.addEventListener('click', () => review(planned()));
     refs.deliveryMode.addEventListener('change', () => { refs.batchHint.hidden = !usesBatchMode(); });
