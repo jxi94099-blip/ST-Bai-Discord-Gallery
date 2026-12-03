@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { stripGenerationMetadata } from '../server/bai-discord/image-metadata.mjs';
+import { stripGenerationMetadata as stripInBrowser } from '../image-metadata.js';
+
+function stripGenerationMetadata(bytes, mime) {
+    return Buffer.from(stripInBrowser(new Uint8Array(bytes), mime));
+}
 
 const text = Buffer.from('prompt\0private-artist-string');
 const tiff = Buffer.from('49492a0008000000010012010300010000000600000000000000', 'hex');

@@ -1,4 +1,6 @@
-const apiRoot = '/api/plugins/bai-discord';
+import { connectBrowserDelivery } from './browser-delivery.js';
+
+const legacyApi = '/api/plugins/bai-discord';
 const folderPrefix = '柏宝绘_';
 const previewFolder = '柏宝绘_画师串';
 const pageSize = 36;
@@ -20,10 +22,24 @@ async function request(path, { method = 'GET', data, signal } = {}) {
     });
     const body = await response.json().catch(() => null);
     if (response.ok && body !== null) return body;
-    const message = response.status === 404 && path === `${apiRoot}/settings`
-        ? '酒馆投递后端尚未启用。下载并运行一键安装器后，重启酒馆。'
-        : body?.error ?? `酒馆请求失败（HTTP ${response.status}）。`;
+    const message = body?.error ?? `酒馆请求失败（HTTP ${response.status}）。`;
     throw Object.assign(new Error(message), { code: body?.code, status: response.status });
+}
+
+// Keep destinations from a previously configured 1.x installation available after updating.
+async function openDelivery() {
+    const browser = await connectBrowserDelivery(request);
+    if (browser.getSettings().targets.length) return browser;
+    const getSettings = signal => request(`${legacyApi}/settings`, { signal });
+    const previous = await getSettings(AbortSignal.timeout(2_000)).catch(() => null);
+    if (!Array.isArray(previous?.targets) || !previous.targets.length || !Array.isArray(previous.webhooks)) return browser;
+    return {
+        getSettings: () => getSettings(),
+        saveTarget: data => request(`${legacyApi}/targets`, { method: 'POST', data }),
+        deleteTarget: id => request(`${legacyApi}/targets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+        send: data => request(`${legacyApi}/send`, { method: 'POST', data }),
+        sendBatch: data => request(`${legacyApi}/send-batch`, { method: 'POST', data }),
+    };
 }
 
 function make(tag, className, text) {
@@ -129,6 +145,7 @@ export async function mount() {
         sending: false, editing: '', results: [], galleryIssue: '', settingsIssue: '', draft: null,
     };
     const fields = refs.targetForm.elements;
+    let delivery;
 
     function visibleImages() {
         const folder = refs.folders.value;
@@ -244,11 +261,15 @@ export async function mount() {
         actions.edit.disabled = true;
         renderGallery();
         renderSelection();
-        const [gallery, settings] = await Promise.allSettled([fetchGallery(), request(`${apiRoot}/settings`)]);
+        const getSettings = async () => {
+            delivery ??= await openDelivery();
+            return delivery.getSettings();
+        };
+        const [gallery, settings] = await Promise.allSettled([fetchGallery(), getSettings()]);
         state.loading = false;
         actions.refresh.disabled = false;
-        actions.add.disabled = false;
-        actions.edit.disabled = false;
+        actions.add.disabled = settings.status === 'rejected';
+        actions.edit.disabled = settings.status === 'rejected';
         if (gallery.status === 'fulfilled') {
             const { images, groups, failed } = gallery.value;
             state.images = images;
@@ -267,7 +288,6 @@ export async function mount() {
             state.webhooks = settings.value.webhooks;
             state.settingsIssue = '';
         } else state.settingsIssue = niceError(settings.reason);
-        refs.serverInstall.hidden = settings.status !== 'rejected' || settings.reason.status !== 404;
         showMessage(refs.notice, state.settingsIssue, 'warning');
         renderGallery();
         renderTargets();
@@ -316,8 +336,8 @@ export async function mount() {
         showMessage(refs.formStatus, deleting ? '正在移除配置…' : '正在验证并保存…');
         try {
             const result = deleting
-                ? await request(`${apiRoot}/targets/${encodeURIComponent(state.editing)}`, { method: 'DELETE' })
-                : await request(`${apiRoot}/targets`, { method: 'POST', data: { id: state.editing, ...Object.fromEntries(formData) } });
+                ? await delivery.deleteTarget(state.editing)
+                : await delivery.saveTarget({ id: state.editing, ...Object.fromEntries(formData) });
             state.targets = result.targets;
             state.webhooks = result.webhooks;
             state.settingsIssue = '';
@@ -417,9 +437,9 @@ export async function mount() {
                 let results;
                 try {
                     if (batch.length === 1) {
-                        results = [await request(`${apiRoot}/send`, { method: 'POST', data: { ...destination, ...images[0] } })];
+                        results = [await delivery.send({ ...destination, ...images[0] })];
                     } else {
-                        ({ results } = await request(`${apiRoot}/send-batch`, { method: 'POST', data: { ...destination, images } }));
+                        ({ results } = await delivery.sendBatch({ ...destination, images }));
                     }
                     if (!Array.isArray(results) || results.length !== batch.length) throw new Error('酒馆返回的上传结果不完整，请打开帖子核对。');
                 } catch (error) {
@@ -441,7 +461,7 @@ export async function mount() {
                     }
                     if (result.status) state.selected.delete(item.image.src);
                     state.results.unshift({ ...item, ...result, stripMetadata, pending: result.code === 'pending' });
-                    if (result.httpStatus === 429) stopped = true;
+                    if (result.httpStatus === 429 || result.code === 'pending') stopped = true;
                 });
                 completed += batch.length;
                 renderSelection();
