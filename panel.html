@@ -13,7 +13,14 @@
     <section class="bd-gallery" aria-labelledby="bd-gallery-title">
       <div class="bd-section-top">
         <div><h2 id="bd-gallery-title">柏宝绘图库</h2><p class="bd-muted" data-ref="galleryInfo" role="status"></p></div>
-        <button type="button" class="bd-button bd-subtle" data-action="select-page" disabled>选中已显示图片</button>
+        <details class="bd-select-menu" data-ref="selectMenu">
+          <summary class="bd-button bd-subtle">全选 <i class="fa-solid fa-chevron-down" aria-hidden="true"></i></summary>
+          <div class="bd-select-options">
+            <button type="button" class="bd-button bd-subtle" data-action="select-new" disabled>全选仅未上传</button>
+            <button type="button" class="bd-button bd-subtle" data-action="select-all" disabled>全选含已上传</button>
+            <p>适用于当前筛选结果</p>
+          </div>
+        </details>
       </div>
       <div class="bd-filters">
         <label class="bd-search"><i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i><input type="search" data-ref="search" aria-label="搜索图片" placeholder="搜索角色或文件名"></label>
@@ -27,6 +34,10 @@
       <div class="bd-section-top">
         <h2 id="bd-delivery-title"><i class="fa-solid fa-location-arrow" aria-hidden="true"></i> 发送到</h2>
         <button type="button" class="bd-button bd-subtle" data-action="add"><i class="fa-solid fa-plus" aria-hidden="true"></i> 添加帖子</button>
+      </div>
+      <div class="bd-config-actions">
+        <button type="button" class="bd-text" data-action="webhooks" disabled>管理 Webhook</button>
+        <button type="button" class="bd-text" data-action="import" disabled>批量添加帖子</button>
       </div>
       <div class="bd-target">
         <label class="bd-field" data-ref="targetField">目标帖子<select data-ref="targets"></select></label>
@@ -59,9 +70,35 @@
     <label class="bd-field">自动分发角色 <span class="bd-muted">可选</span><select name="folder"><option value="">仅手动选择此帖</option></select></label>
     <label class="bd-field">发帖 Webhook<select name="webhookId"></select></label>
     <label class="bd-field" data-ref="webhookField">Webhook 地址<input name="webhookUrl" type="password" maxlength="500" autocomplete="off" spellcheck="false" placeholder="粘贴 Discord 复制的 Webhook URL"></label>
+    <label class="bd-field" data-ref="webhookAlias">Webhook 备注名 <span class="bd-muted">可选</span><input name="webhookAlias" maxlength="60" placeholder="例如：立绘分享区"></label>
     <details class="bd-help"><summary>在哪里找到 Webhook？</summary><p>请在帖子所在的论坛频道打开「编辑频道 → 整合 → Webhook」，新建后复制 URL。同一论坛频道的其他帖子可以选用已保存的 Webhook。</p></details>
     <p data-ref="formStatus" class="bd-notice" role="status" hidden></p>
     <div class="bd-form-actions"><button type="button" class="bd-text bd-delete" data-action="delete" hidden>移除此配置</button><button class="bd-button bd-primary" type="submit">保存帖子</button></div>
+  </form>
+</dialog>
+
+<dialog class="bd bd-modal" data-dialog="webhook" aria-labelledby="bd-webhook-title">
+  <header class="bd-modal-header"><h2 id="bd-webhook-title">管理 Webhook</h2><button type="button" class="bd-icon" data-action="close-webhook" aria-label="关闭 Webhook 设置"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></header>
+  <form class="bd-form" data-ref="webhookForm">
+    <label class="bd-field">已保存的 Webhook<select name="id"></select></label>
+    <label class="bd-field">备注名 <span class="bd-muted">可选</span><input name="alias" maxlength="60" placeholder="例如：立绘分享区"></label>
+    <label class="bd-field">Webhook 地址<input name="webhookUrl" type="password" maxlength="500" autocomplete="off" spellcheck="false"></label>
+    <p class="bd-muted">备注名仅在当前浏览器显示。保存后可在多个帖子中复用。</p>
+    <a data-ref="webhookForum" target="_blank" rel="noopener noreferrer" hidden>在 Discord 打开所属频道 <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></a>
+    <p data-ref="webhookStatus" class="bd-notice" role="status" hidden></p>
+    <div class="bd-form-actions"><button type="button" class="bd-text bd-delete" data-action="remove-webhook" hidden>移除 Webhook</button><button type="submit" class="bd-button bd-primary">保存 Webhook</button></div>
+  </form>
+</dialog>
+
+<dialog class="bd bd-modal" data-dialog="import" aria-labelledby="bd-import-title">
+  <header class="bd-modal-header"><h2 id="bd-import-title">批量添加帖子</h2><button type="button" class="bd-icon" data-action="close-import" aria-label="关闭批量添加"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></header>
+  <form class="bd-form" data-ref="importForm">
+    <label class="bd-field">发帖 Webhook<select name="webhookId" required></select></label>
+    <a data-ref="importForum" target="_blank" rel="noopener noreferrer" hidden>在 Discord 打开所属频道 <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></a>
+    <label class="bd-field">帖子链接<textarea name="links" rows="6" maxlength="26000" required aria-describedby="bd-import-help" placeholder="每行一个帖子链接，可在链接前写备注名"></textarea></label>
+    <p class="bd-muted" id="bd-import-help">请从同一频道复制帖子链接。添加一次后，上传时可直接从目标列表选择。</p>
+    <p data-ref="importStatus" class="bd-notice" role="status" hidden></p>
+    <div class="bd-form-actions"><button type="submit" class="bd-button bd-primary">添加到目标列表</button></div>
   </form>
 </dialog>
 

@@ -50,7 +50,7 @@ function parseWebhook(input) {
 function publicSettings({ targets, webhooks }) {
     return {
         targets,
-        webhooks: Object.values(webhooks).map(({ id, name, channelId, guildId }) => ({ id, name, channelId, guildId })),
+        webhooks: Object.values(webhooks).map(({ id, name, alias, channelId, guildId }) => ({ id, name, alias, channelId, guildId })),
     };
 }
 
@@ -175,16 +175,19 @@ function splitBatchError() {
 
 async function prepareImage(fetchGallery, reference, stripMetadata) {
     const { folder, fileName } = reference ?? {};
-    const image = await readGalleryImage(fetchGallery, folder, fileName);
-    if (stripMetadata) {
-        try {
-            image.bytes = stripGenerationMetadata(image.bytes, image.mime);
-        } catch (error) {
-            if (!(error instanceof SyntaxError || error instanceof RangeError)) throw error;
+    const { bytes, mime } = await readGalleryImage(fetchGallery, folder, fileName);
+    let clean = bytes;
+    try {
+        clean = stripGenerationMetadata(bytes, mime);
+    } catch (error) {
+        if (!(error instanceof SyntaxError || error instanceof RangeError)) throw error;
+        if (stripMetadata) {
             throw new RequestError(415, '这张图的文件结构无法无损清理参数，附件未发送。若确定可以发送原文件，请取消勾选后重试。');
         }
     }
-    return { ...image, fileName };
+    const hash = await imageHash(clean);
+    const rawHash = clean === bytes ? hash : await imageHash(bytes);
+    return { bytes: stripMetadata ? clean : bytes, mime, fileName, hash, rawHash };
 }
 
 function failedImage(error) {
@@ -192,7 +195,7 @@ function failedImage(error) {
 }
 
 async function saveTarget({ state, save }, body, fetchDiscord) {
-    const { id, label, link, folder, webhookId, webhookUrl } = body;
+    const { id, label, link, folder, webhookId, webhookUrl, webhookAlias } = body;
     if (typeof label !== 'string' || !label.trim() || label.trim().length > 60) throw new RequestError(400, '请给帖子填一个 1–60 字的名称。');
     if (folder && (!safeName(folder) || !folder.startsWith(folderPrefix) || folder === '柏宝绘_画师串')) throw new RequestError(400, '选中的角色目录无效。');
     const destination = parseThread(link);
@@ -202,29 +205,88 @@ async function saveTarget({ state, save }, body, fetchDiscord) {
     if (folder && state.targets.some(item => item.id !== id && item.folder === folder)) {
         throw new RequestError(409, '这个角色已绑定帖子。请编辑原有设置后再试。');
     }
-    const webhook = webhookUrl ? await verifyWebhook(webhookUrl, fetchDiscord)
-        : (idPattern.test(webhookId) && state.webhooks[webhookId]);
+    const webhook = webhookUrl ? await namedWebhook(state, { webhookUrl, alias: webhookAlias }, fetchDiscord)
+        : state.webhooks[webhookId];
     if (!webhook) throw new RequestError(400, '请选择已保存的 Webhook，或添加一个新的。');
-    if (webhook.guildId !== destination.guildId) throw new RequestError(400, 'Webhook 和帖子属于不同的 Discord 服务器。');
-    if (webhook.channelId === destination.threadId) throw new RequestError(400, '你填的是论坛频道链接，请打开具体帖子，复制帖子的链接。');
-    if (state.webhooks[webhook.id] && (state.webhooks[webhook.id].channelId !== webhook.channelId || state.webhooks[webhook.id].guildId !== webhook.guildId)) {
-        throw new RequestError(400, '此 Webhook 已移动到其他频道，请先删除引用旧频道的帖子配置。');
-    }
+    checkDestination(webhook, destination);
     const target = { id: previous?.id ?? newId(), label: label.trim(), folder: folder || '', ...destination, webhookId: webhook.id };
     state.webhooks[webhook.id] = webhook;
     state.targets = previous ? state.targets.map(item => item.id === target.id ? target : item) : [...state.targets, target];
-    for (const key of Object.keys(state.webhooks)) {
-        if (!state.targets.some(item => item.webhookId === key)) delete state.webhooks[key];
-    }
     await save();
     return { ...publicSettings(state), selectedId: target.id };
+}
+
+function checkDestination(webhook, destination) {
+    if (webhook.guildId !== destination.guildId) throw new RequestError(400, 'Webhook 和帖子属于不同的 Discord 服务器。');
+    if (webhook.channelId === destination.threadId) throw new RequestError(400, '你填的是论坛频道链接，请打开具体帖子，复制帖子的链接。');
+}
+
+async function namedWebhook(state, { id, webhookUrl, alias }, fetchDiscord) {
+    const provided = webhookUrl?.trim();
+    const webhook = provided ? await verifyWebhook(provided, fetchDiscord) : state.webhooks[id];
+    if (!webhook) throw new RequestError(400, '请填写 Webhook 地址。');
+    const old = state.webhooks[webhook.id];
+    if (id && id !== webhook.id) throw new RequestError(400, '这是一个不同的 Webhook，请选择「添加新的 Webhook」。');
+    if (old && (old.channelId !== webhook.channelId || old.guildId !== webhook.guildId)
+        && state.targets.some(target => target.webhookId === webhook.id)) {
+        throw new RequestError(400, '此 Webhook 已移动到其他频道，请先删除引用旧频道的帖子配置。');
+    }
+    const customName = alias?.trim();
+    if (customName?.length > 60) throw new RequestError(400, 'Webhook 名称最多 60 字。');
+    return { ...webhook, alias: customName || (!id ? old?.alias : undefined) };
+}
+
+async function saveWebhook({ state, save }, body, fetchDiscord) {
+    const webhook = await namedWebhook(state, body, fetchDiscord);
+    state.webhooks[webhook.id] = webhook;
+    await save();
+    return { ...publicSettings(state), webhookId: webhook.id };
+}
+
+async function deleteWebhook({ state, save }, id) {
+    if (state.targets.some(target => target.webhookId === id)) {
+        throw new RequestError(409, '这个 Webhook 仍有帖子在使用。请先更换对应帖子的 Webhook。');
+    }
+    delete state.webhooks[id];
+    await save();
+    return publicSettings(state);
+}
+
+async function importTargets({ state, save }, { webhookId, entries }) {
+    const webhook = state.webhooks[webhookId];
+    if (!webhook) throw new RequestError(400, '请先选择已保存的 Webhook。');
+    const targets = [];
+    const errors = [];
+    const existing = new Set(state.targets.map(target => target.threadId));
+    let duplicates = 0;
+    for (const { label, link, line } of entries) {
+        try {
+            const destination = parseThread(link);
+            checkDestination(webhook, destination);
+            if (existing.has(destination.threadId)) {
+                duplicates++;
+                continue;
+            }
+            if (state.targets.length + targets.length >= 50) throw new RequestError(400, '最多可保存 50 个帖子。');
+            existing.add(destination.threadId);
+            targets.push({ id: newId(), label: label?.trim().slice(0, 60) || `帖子 · …${destination.threadId.slice(-6)}`,
+                folder: '', ...destination, webhookId });
+        } catch (error) {
+            if (!(error instanceof RequestError)) throw error;
+            errors.push({ line, message: error.message });
+        }
+    }
+    if (targets.length) {
+        state.targets.push(...targets);
+        await save();
+    }
+    return { ...publicSettings(state), selectedId: targets[0]?.id, added: targets.length, duplicates, errors };
 }
 
 async function deleteTarget({ state, save }, id) {
     const previous = state.targets.find(target => target.id === id);
     if (!previous) throw new RequestError(404, '这个帖子配置已经删除。');
     state.targets = state.targets.filter(target => target.id !== previous.id);
-    if (!state.targets.some(target => target.webhookId === previous.webhookId)) delete state.webhooks[previous.webhookId];
     await save();
     return publicSettings(state);
 }
@@ -248,12 +310,13 @@ async function sendImages({ state, save }, body, references, fetchGallery, fetch
             results[index] = failedImage(error);
             continue;
         }
-        const hash = await imageHash(image.bytes);
-        const key = `${target.threadId}:${hash}`;
+        const key = `${target.threadId}:${image.hash}`;
         const receipt = state.receipts[key];
-        if (receipt?.messageId) {
-            results[index] = { status: 'duplicate', link: messageLink(receipt.messageId) };
-        } else if (receipt && retryPending !== true) {
+        const rawReceipt = state.receipts[`${target.threadId}:${image.rawHash}`];
+        const previousMessage = receipt?.messageId ?? rawReceipt?.messageId;
+        if (previousMessage) {
+            results[index] = { status: 'duplicate', link: messageLink(previousMessage) };
+        } else if ((receipt || rawReceipt) && retryPending !== true) {
             results[index] = failedImage(pendingError());
         } else if (pending.has(key)) {
             pending.get(key).indices.push(index);
@@ -333,6 +396,29 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
     }
     return {
         getSettings: () => publicSettings(read()),
+        saveWebhook: body => write(context => saveWebhook(context, body, fetchDiscord)),
+        deleteWebhook: id => write(context => deleteWebhook(context, id)),
+        importTargets: body => write(context => importTargets(context, body)),
+        async findUploaded(items) {
+            const { receipts } = read();
+            const sentThreads = new Set(Object.keys(receipts).filter(key => receipts[key].messageId).map(key => key.split(':', 1)[0]));
+            const uploaded = new Set();
+            let unreadable = 0;
+            const candidates = items.filter(({ target }) => target && sentThreads.has(target.threadId));
+            for (let offset = 0; offset < candidates.length; offset += 4) {
+                await Promise.all(candidates.slice(offset, offset + 4).map(async ({ image, target }) => {
+                    const hasReceipt = async bytes => Boolean(receipts[`${target.threadId}:${await imageHash(bytes)}`]?.messageId);
+                    try {
+                        const { bytes, mime } = await readGalleryImage(fetchGallery, image.folder, image.fileName);
+                        if (await hasReceipt(bytes)) return uploaded.add(image.src);
+                        if (await hasReceipt(stripGenerationMetadata(bytes, mime))) uploaded.add(image.src);
+                    } catch {
+                        unreadable++;
+                    }
+                }));
+            }
+            return { uploaded, unreadable };
+        },
         saveTarget: body => write(context => saveTarget(context, body, fetchDiscord)),
         deleteTarget: id => write(context => deleteTarget(context, id)),
         async send(body) {

@@ -20,6 +20,18 @@ https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery
 3. 在图库投递中点「添加帖子」，粘贴帖子链接和 Webhook URL。同一论坛频道的其他帖子可以复用该 Webhook。
 4. 选择图片，点「核对并上传」。上传后点「查看」可打开相应的 Discord 回复。Discord 会显示为 Webhook 的身份。
 
+## Webhook 和目标帖子
+
+- 「管理 Webhook」可以单独保存 Webhook、修改本地备注名、替换已更新的地址，或打开它所属的 Discord 频道。同一个频道的帖子可复用已保存的 Webhook。
+- 「批量添加帖子」可以为同一个 Webhook 一次添加多个帖子。每行粘贴一个帖子链接，链接前可加备注名。重复帖子会跳过，失败的行仍留在输入框中。添加后直接在「目标帖子」列表里选择。
+- 传入 Webhook 可以上传到已知帖子。Discord 为列出频道帖子要求额外的读取授权。批量添加支持从频道中复制的链接。
+
+## 选图
+
+- 可以点选多张图。在电脑上按住 Shift 点击，可从上次点选的位置连续选中一段。
+- 「全选含已上传」会选择当前筛选结果中的所有图片，包括尚未加载到页面的图片。发送时同一帖子内的已上传记录仍用于去重。
+- 「全选仅未上传」按当前目标帖子核对当前浏览器的插件上传记录，选中当前筛选结果并排除已确认发送的图片。同一张图发过其他帖子仍然可选。Discord 上手动上传的图和 1.x 服务端的记录无法通过这个按钮核对。
+
 ## 评论方式
 
 - **逐张发送**按选图顺序排队，每张图发一条评论。
@@ -32,4 +44,4 @@ https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery
 - 插件每张图限 20 MiB。Discord 频道可能有更低的附件限制。已发过的图片会显示此前的回复链接，失败的图片会留在选择列表。结果未确认时先到帖子核对，再用「核对后重试」。
 - 新设置按酒馆账号保存在当前浏览器。请在信任的酒馆地址填写 Webhook，换浏览器或清理站点数据后需重新添加帖子。已有 1.x 服务端并保存过目标帖子的用户可以继续沿用这些设置。
 
-[2.0.0 下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.0.0.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 扩展文档](https://docs.sillytavern.app/for-contributors/writing-extensions/)
+[2.1.0 下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.1.0.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 扩展文档](https://docs.sillytavern.app/for-contributors/writing-extensions/)

@@ -95,7 +95,7 @@
 .bd-section-top p { margin-top: 5px; }
 .bd-delivery h2 i { margin-inline-end: 4px; color: var(--bd-accent); font-size: 15px; }
 .bd-filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(125px, 27%); gap: 10px; margin-block: 17px; }
-.bd input, .bd select {
+.bd input, .bd select, .bd textarea {
     width: 100%;
     min-height: 42px;
     border-radius: 9px;
@@ -106,7 +106,26 @@
     padding: 8px 11px;
 }
 .bd select { appearance: auto; padding-inline-end: 12px; text-overflow: ellipsis; }
-.bd input::placeholder { color: var(--bd-muted); }
+.bd input::placeholder, .bd textarea::placeholder { color: var(--bd-muted); }
+.bd textarea { resize: vertical; }
+.bd-select-menu { position: relative; flex: none; }
+.bd-select-menu summary { display: flex; align-items: center; cursor: pointer; list-style: none; }
+.bd-select-menu summary::-webkit-details-marker { display: none; }
+.bd-select-options {
+    position: absolute;
+    z-index: 4;
+    inset: calc(100% + 6px) 0 auto auto;
+    width: max-content;
+    display: grid;
+    gap: 5px;
+    padding: 8px;
+    border: 1px solid var(--bd-input-line);
+    border-radius: 10px;
+    background: var(--bd-surface);
+    box-shadow: 0 8px 18px #0006;
+}
+.bd-select-options p { padding-inline: 7px; font-size: 12px; color: var(--bd-muted); }
+.bd-config-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-block: 8px 4px; }
 .bd-search { position: relative; display: block; }
 .bd-search i { position: absolute; top: 14px; left: 12px; color: var(--bd-muted); pointer-events: none; }
 .bd-search input { padding-inline-start: 34px; }
@@ -203,7 +222,7 @@
 .bd-modal-header h2 { font-size: 21px; }
 .bd-form { display: grid; gap: 12px; }
 .bd-field { display: grid; grid-template-columns: 1fr auto; gap: 5px 6px; font-weight: 590; }
-.bd-field input, .bd-field select { grid-column: 1 / -1; font-weight: 400; }
+.bd-field input, .bd-field select, .bd-field textarea { grid-column: 1 / -1; font-weight: 400; }
 .bd-help { color: var(--bd-muted); font-size: 13px; }
 .bd-help summary { cursor: pointer; color: var(--bd-accent); padding-block: 7px; }
 .bd-help p { padding-top: 4px; }
