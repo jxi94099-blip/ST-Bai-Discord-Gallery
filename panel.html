@@ -13,18 +13,37 @@
     <section class="bd-gallery" aria-labelledby="bd-gallery-title">
       <div class="bd-section-top">
         <div><h2 id="bd-gallery-title">柏宝绘图库</h2><p class="bd-muted" data-ref="galleryInfo" role="status"></p></div>
-        <details class="bd-select-menu" data-ref="selectMenu">
-          <summary class="bd-button bd-subtle">全选 <i class="fa-solid fa-chevron-down" aria-hidden="true"></i></summary>
-          <div class="bd-select-options">
-            <button type="button" class="bd-button bd-subtle" data-action="select-new" disabled>全选仅未上传</button>
-            <button type="button" class="bd-button bd-subtle" data-action="select-all" disabled>全选含已上传</button>
-            <p>适用于当前筛选结果</p>
-          </div>
-        </details>
+        <div class="bd-bulk-actions">
+          <details class="bd-select-menu" data-ref="selectMenu">
+            <summary class="bd-button bd-subtle">全选 <i class="fa-solid fa-chevron-down" aria-hidden="true"></i></summary>
+            <div class="bd-select-options">
+              <button type="button" class="bd-button bd-subtle" data-action="select-new" disabled>全选仅未上传</button>
+              <button type="button" class="bd-button bd-subtle" data-action="select-all" disabled>全选含已上传</button>
+              <p>适用于当前筛选结果</p>
+            </div>
+          </details>
+          <details class="bd-select-menu" data-ref="deleteMenu">
+            <summary class="bd-button bd-subtle">删除 <i class="fa-solid fa-chevron-down" aria-hidden="true"></i></summary>
+            <div class="bd-select-options">
+              <button type="button" class="bd-button bd-subtle bd-danger-text" data-action="delete-uploaded" disabled>删除已上传的</button>
+              <button type="button" class="bd-button bd-subtle bd-danger-text" data-action="delete-all" disabled>删除全部</button>
+              <p>仅针对当前筛选结果</p>
+            </div>
+          </details>
+        </div>
       </div>
       <div class="bd-filters">
         <label class="bd-search"><i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i><input type="search" data-ref="search" aria-label="搜索图片" placeholder="搜索角色或文件名"></label>
-        <select data-ref="folders" aria-label="筛选角色"><option value="">全部角色</option></select>
+        <div class="bd-role-picker" data-ref="galleryRolePicker">
+          <select data-ref="folders" hidden><option value="">全部角色</option></select>
+          <details>
+            <summary class="bd-button bd-subtle"><span data-role-choice>全部角色</span><i class="fa-solid fa-chevron-down" aria-hidden="true"></i></summary>
+            <div class="bd-role-options">
+              <input type="search" aria-label="搜索筛选角色" placeholder="搜索角色名">
+              <div class="bd-role-list"></div>
+            </div>
+          </details>
+        </div>
       </div>
       <div class="bd-empty" data-ref="empty" hidden></div>
       <div class="bd-grid" data-ref="grid" aria-label="图片列表"></div>
@@ -36,6 +55,7 @@
         <button type="button" class="bd-button bd-subtle" data-action="add"><i class="fa-solid fa-plus" aria-hidden="true"></i> 添加帖子</button>
       </div>
       <div class="bd-config-actions">
+        <button type="button" class="bd-text" data-action="new-post" disabled><i class="fa-solid fa-plus" aria-hidden="true"></i> 新建帖子</button>
         <button type="button" class="bd-text" data-action="webhooks" disabled>管理 Webhook</button>
         <button type="button" class="bd-text" data-action="import" disabled>批量添加帖子</button>
       </div>
@@ -65,15 +85,47 @@
 <dialog class="bd bd-modal" data-dialog="target" aria-labelledby="bd-target-title">
   <header class="bd-modal-header"><h2 id="bd-target-title" data-ref="formTitle">添加帖子</h2><button type="button" class="bd-icon" data-action="close-target" aria-label="关闭帖子设置"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></header>
   <form class="bd-form" data-ref="targetForm">
-    <label class="bd-field">帖子名称<input name="label" maxlength="60" required placeholder="例如：角色 A 的立绘帖" autofocus></label>
+    <label class="bd-field">帖子备注<input name="label" maxlength="100" required placeholder="例如：角色 A 的立绘帖" autofocus></label>
     <label class="bd-field">Discord 帖子链接<input name="link" type="url" maxlength="500" required placeholder="https://discord.com/channels/…"></label>
-    <label class="bd-field">自动分发角色 <span class="bd-muted">可选</span><select name="folder"><option value="">仅手动选择此帖</option></select></label>
+    <div class="bd-field">自动分发角色 <span class="bd-muted">可选</span>
+      <div class="bd-role-picker bd-role-picker-form" data-ref="targetRolePicker">
+        <select name="folder" hidden><option value="">仅手动选择此帖</option></select>
+        <details>
+          <summary class="bd-button bd-subtle"><span data-role-choice>仅手动选择此帖</span><i class="fa-solid fa-chevron-down" aria-hidden="true"></i></summary>
+          <div class="bd-role-options">
+            <input type="search" aria-label="搜索自动分发角色" placeholder="搜索角色名">
+            <div class="bd-role-list"></div>
+          </div>
+        </details>
+      </div>
+    </div>
     <label class="bd-field">发帖 Webhook<select name="webhookId"></select></label>
     <label class="bd-field" data-ref="webhookField">Webhook 地址<input name="webhookUrl" type="password" maxlength="500" autocomplete="off" spellcheck="false" placeholder="粘贴 Discord 复制的 Webhook URL"></label>
     <label class="bd-field" data-ref="webhookAlias">Webhook 备注名 <span class="bd-muted">可选</span><input name="webhookAlias" maxlength="60" placeholder="例如：立绘分享区"></label>
     <details class="bd-help"><summary>在哪里找到 Webhook？</summary><p>请在帖子所在的论坛频道打开「编辑频道 → 整合 → Webhook」，新建后复制 URL。同一论坛频道的其他帖子可以选用已保存的 Webhook。</p></details>
     <p data-ref="formStatus" class="bd-notice" role="status" hidden></p>
     <div class="bd-form-actions"><button type="button" class="bd-text bd-delete" data-action="delete" hidden>移除此配置</button><button class="bd-button bd-primary" type="submit">保存帖子</button></div>
+  </form>
+</dialog>
+
+<dialog class="bd bd-modal" data-dialog="new-post" aria-labelledby="bd-new-post-title">
+  <header class="bd-modal-header"><h2 id="bd-new-post-title">新建 Discord 帖子</h2><button type="button" class="bd-icon" data-action="close-new-post" aria-label="关闭新建帖子"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></header>
+  <form class="bd-form" data-ref="newPostForm">
+    <label class="bd-field">发到哪个频道<select name="webhookId" required></select></label>
+    <a data-ref="newPostForum" target="_blank" rel="noopener noreferrer">在 Discord 打开所属频道 <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></a>
+    <label class="bd-field">帖子标题<input name="title" maxlength="100" required autofocus></label>
+    <label class="bd-field">首楼正文<textarea name="content" rows="3" maxlength="2000" placeholder="也可以用图片作为首楼"></textarea></label>
+    <label class="bd-field" data-ref="newPostImages">首楼图片<select name="imageCount" aria-describedby="bd-new-post-images-help"></select></label>
+    <p class="bd-muted" id="bd-new-post-images-help" data-ref="newPostImagesHelp"></p>
+    <label class="bd-privacy" data-ref="newPostPrivacy"><input type="checkbox" name="stripMetadata" checked><span>移除生图参数<span class="bd-muted">保留画质，仅清理上传附件里的生图元数据。</span></span></label>
+    <details class="bd-help" data-ref="newPostTags">
+      <summary>论坛标签</summary>
+      <label class="bd-field">标签 ID <span class="bd-muted">频道要求时填写</span><input name="tags" maxlength="110" placeholder="填写一个或多个 ID，用空格隔开"></label>
+      <p>最多 5 个，可向频道管理员索取标签 ID。</p>
+    </details>
+    <label class="bd-privacy" data-ref="newPostRetry" hidden><input type="checkbox" name="retryPending"><span>已检查该频道，确认前一次没有建帖</span></label>
+    <p class="bd-notice" data-ref="newPostStatus" role="status" hidden></p>
+    <div class="bd-form-actions"><button type="submit" class="bd-button bd-primary" data-ref="newPostSubmit">创建并加入目标</button></div>
   </form>
 </dialog>
 
@@ -124,8 +176,28 @@
   </form>
 </dialog>
 
+<dialog class="bd bd-modal" data-dialog="delete-images" aria-labelledby="bd-delete-images-title" aria-describedby="bd-delete-images-help">
+  <header class="bd-modal-header"><h2 id="bd-delete-images-title" data-ref="deleteTitle">删除图库原图</h2></header>
+  <div class="bd-delete-details">
+    <p data-ref="deleteSummary"></p>
+    <p class="bd-muted" id="bd-delete-images-help">这会永久删除酒馆里的原图。聊天中引用的原图可能无法显示，Discord 里的附件仍会保留。</p>
+  </div>
+  <form method="dialog" class="bd-form-actions">
+    <button value="cancel" class="bd-button bd-subtle" autofocus>取消</button>
+    <button value="delete" class="bd-button bd-danger" data-ref="deleteButton">删除原图</button>
+  </form>
+</dialog>
+
 <dialog class="bd bd-preview" data-dialog="preview" aria-labelledby="bd-preview-title">
   <header class="bd-modal-header"><h2 id="bd-preview-title">图片预览</h2><form method="dialog"><button class="bd-icon" aria-label="关闭图片预览"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></form></header>
-  <img data-ref="previewImage" alt="柏宝绘图片预览">
-  <div class="bd-preview-footer"><span data-ref="previewLabel"></span><button type="button" class="bd-button bd-primary" data-action="preview-select"></button></div>
+  <img data-ref="previewImage" alt="" draggable="false">
+  <div class="bd-preview-footer">
+    <span class="bd-preview-label" data-ref="previewLabel"></span>
+    <div class="bd-preview-nav" aria-label="切换图片">
+      <button type="button" class="bd-icon" data-action="preview-prev" aria-label="上一张"><i class="fa-solid fa-chevron-left" aria-hidden="true"></i></button>
+      <span data-ref="previewCount" aria-live="polite"></span>
+      <button type="button" class="bd-icon" data-action="preview-next" aria-label="下一张"><i class="fa-solid fa-chevron-right" aria-hidden="true"></i></button>
+    </div>
+    <label class="bd-preview-check"><input type="checkbox" data-ref="previewSelected"> 选中图片</label>
+  </div>
 </dialog>

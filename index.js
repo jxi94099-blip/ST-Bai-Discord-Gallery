@@ -1,4 +1,4 @@
-import { connectBrowserDelivery } from './browser-delivery.js';
+import { connectBrowserDelivery, galleryImagePath } from './browser-delivery.js';
 
 const legacyApi = '/api/plugins/bai-discord';
 const folderPrefix = '柏宝绘_';
@@ -62,6 +62,7 @@ async function openDelivery() {
         async saveWebhook(data) { return combined(await browser.saveWebhook(data)); },
         async deleteWebhook(id) { return combined(await browser.deleteWebhook(id)); },
         async importTargets(data) { return combined(await browser.importTargets(data)); },
+        async createPost(data) { return combined(await browser.createPost(data)); },
         async findUploaded(items) {
             const eligible = items.filter(item => !isLegacy(item.target?.id));
             return { ...await browser.findUploaded(eligible), unavailable: items.length - eligible.length };
@@ -97,6 +98,88 @@ function setOptions(select, options, value) {
     if (options.some(([key]) => key === value)) select.value = value;
 }
 
+function createRolePicker(container) {
+    const select = container.querySelector('select');
+    const details = container.querySelector('details');
+    const summary = details.querySelector('summary');
+    const choice = summary.querySelector('[data-role-choice]');
+    const search = details.querySelector('input');
+    const list = details.querySelector('.bd-role-list');
+    let disabled = false;
+    function render() {
+        const query = search.value.trim().toLowerCase();
+        const fragment = document.createDocumentFragment();
+        const matches = [...select.options].filter(option => !option.value || option.text.toLowerCase().includes(query));
+        for (const option of matches) {
+            const button = make('button', 'bd-button bd-subtle', option.text);
+            button.type = 'button';
+            button.setAttribute('aria-pressed', String(option.selected));
+            button.addEventListener('click', () => {
+                select.value = option.value;
+                select.dispatchEvent(new Event('change', { bubbles: true }));
+                details.open = false;
+                summary.focus();
+            });
+            fragment.append(button);
+        }
+        if (query && !matches.some(option => option.value)) fragment.append(make('p', 'bd-muted', '没有匹配的角色'));
+        list.replaceChildren(fragment);
+    }
+    function sync() {
+        choice.textContent = select.selectedOptions[0]?.textContent ?? '';
+        if (details.open) render();
+    }
+    summary.addEventListener('click', event => { if (disabled) event.preventDefault(); });
+    summary.addEventListener('keydown', event => {
+        if (event.key !== 'ArrowDown' || disabled) return;
+        event.preventDefault();
+        details.open = true;
+        search.focus();
+    });
+    details.addEventListener('toggle', () => {
+        if (details.open) {
+            search.value = '';
+            render();
+            search.focus();
+        }
+    });
+    details.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && details.open) {
+            event.preventDefault();
+            event.stopPropagation();
+            details.open = false;
+            summary.focus();
+        } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            const buttons = [...list.querySelectorAll('button')];
+            const index = buttons.indexOf(event.target);
+            const next = index + (event.key === 'ArrowDown' ? 1 : -1);
+            if (event.target === search || index >= 0) {
+                event.preventDefault();
+                (next < 0 ? search : buttons[Math.min(next, buttons.length - 1)])?.focus();
+            }
+        }
+    });
+    search.addEventListener('input', render);
+    search.addEventListener('keydown', event => {
+        if (event.key !== 'Enter' || event.isComposing) return;
+        event.preventDefault();
+        const buttons = [...list.querySelectorAll('button')];
+        (search.value.trim() ? buttons[1] : buttons[0])?.click();
+    });
+    container.addEventListener('focusout', event => {
+        if (!container.contains(event.relatedTarget)) details.open = false;
+    });
+    select.addEventListener('change', sync);
+    return {
+        sync,
+        setDisabled(value) {
+            disabled = value;
+            summary.setAttribute('aria-disabled', String(disabled));
+            if (disabled) details.open = false;
+        },
+    };
+}
+
 function showMessage(element, message = '', tone = '') {
     element.textContent = message;
     element.dataset.tone = tone;
@@ -129,7 +212,12 @@ async function fetchGallery() {
             const folder = batch[index];
             for (const fileName of entry.value) {
                 if (typeof fileName !== 'string' || !/\.(png|jpe?g|webp|gif)$/i.test(fileName)) continue;
-                const src = `/user/images/${encodeURIComponent(folder)}/${encodeURIComponent(fileName)}`;
+                let src;
+                try {
+                    src = galleryImagePath(folder, fileName);
+                } catch {
+                    continue;
+                }
                 images.push({ folder, fileName, src, role: roleName(folder) });
             }
         });
@@ -171,12 +259,18 @@ export async function mount() {
     const actions = Object.fromEntries([...container.querySelectorAll('[data-action]')].map(node => [node.dataset.action, node]));
     const state = {
         groups: [], images: [], targets: [], webhooks: [], selected: new Map(), limit: pageSize, loading: false,
-        sending: false, checking: false, anchor: '', editing: '', results: [], galleryIssue: '', settingsIssue: '', draft: null,
+        sending: false, checking: false, anchor: '', editing: '', results: [], galleryIssue: '', settingsIssue: '', draft: null, deleteDraft: null,
     };
     const fields = refs.targetForm.elements;
     const hookFields = refs.webhookForm.elements;
     const importFields = refs.importForm.elements;
+    const newPostFields = refs.newPostForm.elements;
+    const galleryRolePicker = createRolePicker(refs.galleryRolePicker);
+    const targetRolePicker = createRolePicker(refs.targetRolePicker);
     let delivery;
+    let previewImages = [];
+    let previewIndex = -1;
+    let swipeStart;
 
     function visibleImages() {
         const folder = refs.folders.value;
@@ -240,7 +334,8 @@ export async function mount() {
         refs.targetLinks.hidden = !target;
         if (target) refs.targetLink.href = threadLink(target);
         refs.targetHint.textContent = target ? (target.folder ? `自动分发角色 · ${roleName(target.folder)}` : '已选图片会发到这个帖子的回复区。')
-            : refs.targets.value === autoTarget ? '每张图会按图库角色发到对应帖子。' : '粘贴帖子链接，使用该频道的 Webhook 验证一次。';
+            : refs.targets.value === autoTarget ? '每张图会按图库角色发到对应帖子。'
+                : browserHooks().length ? '新建帖子，或添加一个已有的 Discord 帖子。' : '先保存论坛频道的 Webhook，再新建或添加帖子。';
         actions.review.disabled = !state.selected.size || !refs.targets.value || state.sending || state.loading || state.checking;
     }
 
@@ -266,6 +361,9 @@ export async function mount() {
         const canSelect = Boolean(visibleImages().length) && !inactive;
         actions['select-all'].disabled = !canSelect;
         actions['select-new'].disabled = !canSelect;
+        actions['delete-uploaded'].disabled = !canSelect;
+        actions['delete-all'].disabled = !canSelect;
+        if (dialogs.preview.open) syncPreviewSelection();
         syncTarget();
     }
 
@@ -286,7 +384,6 @@ export async function mount() {
         state.anchor = image.src;
         showMessage(refs.notice);
         renderSelection();
-        if (dialogs.preview.open) actions['preview-select'].textContent = state.selected.has(image.src) ? '取消选择' : '选中图片';
     }
 
     async function selectAll(onlyNew) {
@@ -300,12 +397,7 @@ export async function mount() {
             return;
         }
         if (!delivery || !refs.targets.value) return showMessage(refs.notice, '先选目标帖子，再核对哪些图片已上传。', 'warning');
-        state.checking = true;
-        refs.targets.disabled = true;
-        actions.refresh.disabled = true;
-        refs.folders.disabled = true;
-        refs.search.disabled = true;
-        renderSelection();
+        setGalleryChecking(true);
         showMessage(refs.notice, `正在核对 ${images.length} 张图的发送记录…`);
         try {
             const { uploaded, unreadable, unavailable } = await delivery.findUploaded(planned(images));
@@ -318,28 +410,132 @@ export async function mount() {
         } catch (error) {
             showMessage(refs.notice, niceError(error), 'warning');
         } finally {
-            state.checking = false;
-            actions.refresh.disabled = false;
-            refs.targets.disabled = !state.targets.length;
-            refs.folders.disabled = false;
-            refs.search.disabled = false;
-            renderSelection();
+            setGalleryChecking(false);
         }
     }
 
+    function setGalleryChecking(checking) {
+        state.checking = checking;
+        actions.refresh.disabled = checking;
+        refs.targets.disabled = checking || !state.targets.length;
+        refs.folders.disabled = checking;
+        galleryRolePicker.setDisabled(checking);
+        refs.search.disabled = checking;
+        renderSelection();
+    }
+
+    async function reviewDeletion(onlyUploaded) {
+        refs.deleteMenu.open = false;
+        let images = visibleImages();
+        if (state.sending || state.checking || state.loading || !images.length) return;
+        let items = [];
+        let scope = '当前筛选结果里的全部图片';
+        let unchecked = 0;
+        if (onlyUploaded) {
+            if (!delivery || !refs.targets.value) return showMessage(refs.notice, '先选目标帖子，再核对哪些图片已上传。', 'warning');
+            setGalleryChecking(true);
+            items = planned(images);
+            showMessage(refs.notice, `正在核对 ${images.length} 张图的发送记录…`);
+            try {
+                const { uploaded, unreadable, unavailable } = await delivery.findUploaded(items);
+                unchecked = unreadable + (unavailable ?? 0);
+                images = images.filter(image => uploaded.has(image.src));
+                items = items.filter(item => uploaded.has(item.image.src));
+            } catch (error) {
+                showMessage(refs.notice, niceError(error), 'warning');
+                return;
+            } finally {
+                setGalleryChecking(false);
+            }
+            const target = refs.targets.selectedOptions[0]?.textContent ?? '';
+            scope = `当前筛选结果里已有「${target}」成功发送记录的图片`;
+        }
+        if (!images.length) {
+            const message = unchecked ? `没有核对到可删除的已上传图。另有 ${unchecked} 张记录无法核对，已保留。` : '当前筛选结果里没有可删除的已上传图。';
+            return showMessage(refs.notice, message, 'warning');
+        }
+        showMessage(refs.notice);
+        refs.deleteTitle.textContent = onlyUploaded ? '删除已上传图片' : '删除全部图片';
+        refs.deleteSummary.textContent = `${scope}，共 ${images.length} 张。${unchecked ? `另有 ${unchecked} 张记录无法核对，会保留。` : ''}`;
+        refs.deleteButton.textContent = `删除 ${images.length} 张原图`;
+        state.deleteDraft = { images, items };
+        dialogs['delete-images'].returnValue = '';
+        dialogs['delete-images'].showModal();
+    }
+
+    async function deleteImages(draft) {
+        if (state.sending || state.checking || state.loading) return;
+        setGalleryChecking(true);
+        let removed = 0;
+        let failed = 0;
+        let skipped = 0;
+        try {
+            const { deleteMediaFromServer } = await import('/scripts/chats.js');
+            let { images } = draft;
+            if (draft.items.length) {
+                showMessage(refs.notice, '正在重新核对已上传的图片…');
+                const { uploaded } = await delivery.findUploaded(draft.items);
+                images = images.filter(image => uploaded.has(image.src));
+                skipped = draft.images.length - images.length;
+            }
+            for (const [index, image] of images.entries()) {
+                showMessage(refs.notice, `正在删除 ${index + 1} / ${images.length} 张原图…`);
+                const path = galleryImagePath(image.folder, image.fileName, false);
+                if (await deleteMediaFromServer(path, true)) {
+                    removed++;
+                    state.selected.delete(image.src);
+                } else failed++;
+            }
+        } catch (error) {
+            showMessage(refs.notice, niceError(error), 'warning');
+            return;
+        } finally {
+            setGalleryChecking(false);
+        }
+        await refresh();
+        const summary = [`已删除 ${removed} 张原图`, failed && `${failed} 张删除失败`, skipped && `${skipped} 张复核未通过，已保留`].filter(Boolean).join(' · ');
+        showMessage(refs.notice, summary, failed || skipped ? 'warning' : 'success');
+    }
+
     function openPreview(image) {
-        state.preview = image;
-        refs.previewImage.src = image.src;
-        refs.previewLabel.textContent = `${image.role} · ${image.fileName}`;
-        actions['preview-select'].textContent = state.selected.has(image.src) ? '取消选择' : '选中图片';
-        actions['preview-select'].disabled = state.sending;
+        previewImages = visibleImages();
+        previewIndex = previewImages.findIndex(item => item.src === image.src);
+        if (previewIndex < 0) return;
+        showPreviewImage();
         dialogs.preview.showModal();
+    }
+
+    function showPreviewImage() {
+        const image = previewImages[previewIndex];
+        refs.previewImage.src = image.src;
+        refs.previewImage.alt = image.fileName;
+        refs.previewLabel.textContent = `${image.role} · ${image.fileName}`;
+        refs.previewCount.textContent = `${previewIndex + 1} / ${previewImages.length}`;
+        const focused = document.activeElement;
+        actions['preview-prev'].disabled = previewIndex === 0;
+        actions['preview-next'].disabled = previewIndex === previewImages.length - 1;
+        if (focused?.disabled && focused === actions['preview-prev']) actions['preview-next'].focus();
+        if (focused?.disabled && focused === actions['preview-next']) actions['preview-prev'].focus();
+        syncPreviewSelection();
+    }
+
+    function syncPreviewSelection() {
+        const image = previewImages[previewIndex];
+        refs.previewSelected.checked = Boolean(image && state.selected.has(image.src));
+        refs.previewSelected.disabled = !image || state.sending || state.loading || state.checking;
+    }
+
+    function movePreview(direction) {
+        const next = previewIndex + direction;
+        if (next < 0 || next >= previewImages.length) return;
+        previewIndex = next;
+        showPreviewImage();
     }
 
     async function refresh() {
         if (state.loading || state.sending || state.checking) return;
         state.loading = true;
-        for (const action of ['refresh', 'add', 'edit', 'webhooks', 'import']) actions[action].disabled = true;
+        for (const action of ['refresh', 'add', 'edit', 'webhooks', 'import', 'new-post']) actions[action].disabled = true;
         renderGallery();
         renderSelection();
         const getSettings = async () => {
@@ -356,6 +552,7 @@ export async function mount() {
             state.groups = groups;
             state.galleryIssue = failed ? `${failed} 个目录读取失败` : '';
             setOptions(refs.folders, [['', '全部角色'], ...groups.map(folder => [folder, roleName(folder)])], refs.folders.value);
+            galleryRolePicker.sync();
             if (!failed) {
                 const available = new Set(images.map(image => image.src));
                 for (const key of state.selected.keys()) if (!available.has(key)) state.selected.delete(key);
@@ -368,7 +565,7 @@ export async function mount() {
             state.webhooks = settings.value.webhooks;
             state.settingsIssue = '';
         } else state.settingsIssue = niceError(settings.reason);
-        actions.import.disabled = Boolean(state.settingsIssue) || !browserHooks().length;
+        syncPostActions();
         showMessage(refs.notice, state.settingsIssue, 'warning');
         renderGallery();
         renderTargets();
@@ -388,11 +585,13 @@ export async function mount() {
         state.editing = target?.id ?? '';
         refs.targetForm.reset();
         refs.formTitle.textContent = target ? '编辑帖子' : '添加帖子';
+        fields.label.maxLength = state.editing.startsWith('legacy:') ? 60 : 100;
         fields.label.value = target?.label ?? '';
         fields.link.value = target ? threadLink(target) : '';
         const folders = [...new Set([...state.groups, ...(target?.folder ? [target.folder] : [])])];
         const available = folders.filter(folder => !state.targets.some(item => item.id !== target?.id && item.folder === folder));
         setOptions(fields.folder, [['', '仅手动选择此帖'], ...available.map(folder => [folder, roleName(folder)])], target?.folder ?? refs.folders.value);
+        targetRolePicker.sync();
         const webhooks = state.webhooks.filter(hook => !target || hook.id.startsWith('legacy:') === target.id.startsWith('legacy:'))
             .map(hook => [hook.id, hookLabel(hook)]);
         if (target?.webhookId || webhooks.length === 1) webhooks.push(['', '添加新的 Webhook']);
@@ -416,6 +615,7 @@ export async function mount() {
         const formData = new FormData(refs.targetForm);
         const disabledFields = [...refs.targetForm.querySelectorAll('button, input, select'), actions['close-target']];
         for (const control of disabledFields) control.disabled = true;
+        targetRolePicker.setDisabled(true);
         showMessage(refs.formStatus, deleting ? '正在移除配置…' : '正在验证并保存…');
         try {
             const result = deleting
@@ -429,6 +629,7 @@ export async function mount() {
             showMessage(refs.formStatus, niceError(error), 'warning');
         } finally {
             for (const control of disabledFields) control.disabled = false;
+            targetRolePicker.setDisabled(false);
         }
     }
 
@@ -436,12 +637,16 @@ export async function mount() {
         state.targets = result.targets;
         state.webhooks = result.webhooks;
         state.settingsIssue = '';
-        actions.import.disabled = !browserHooks().length;
+        syncPostActions();
         renderTargets(result.selectedId);
     }
 
     function browserHooks() {
         return state.webhooks.filter(hook => !hook.id.startsWith('legacy:'));
+    }
+
+    function syncPostActions() {
+        actions.import.disabled = actions['new-post'].disabled = state.sending || Boolean(state.settingsIssue) || !browserHooks().length;
     }
 
     function syncWebhookManager() {
@@ -480,6 +685,83 @@ export async function mount() {
         syncImport();
         showMessage(refs.importStatus);
         dialogs.import.showModal();
+    }
+
+    function syncNewPostChannel() {
+        const hook = browserHooks().find(item => item.id === newPostFields.webhookId.value);
+        if (hook) refs.newPostForum.href = forumLink(hook);
+        resetNewPostRetry();
+    }
+
+    function resetNewPostRetry() {
+        refs.newPostRetry.hidden = true;
+        newPostFields.retryPending.checked = false;
+    }
+
+    function syncNewPostImages() {
+        const attachCount = Number(newPostFields.imageCount.value);
+        newPostFields.content.required = !attachCount;
+        refs.newPostPrivacy.hidden = !attachCount;
+        const remaining = state.selected.size - attachCount;
+        refs.newPostImagesHelp.textContent = state.selected.size
+            ? remaining ? `剩余 ${remaining} 张仍保留在选择中，可以在建帖后发到回复区。` : ''
+            : '可先从图库选图，再把图片附在首楼。';
+        refs.newPostImagesHelp.hidden = !refs.newPostImagesHelp.textContent;
+    }
+
+    function openNewPost() {
+        if (state.loading || state.sending || state.checking || !delivery || !browserHooks().length) return;
+        refs.newPostForm.reset();
+        const preferred = state.targets.find(target => target.id === refs.targets.value)?.webhookId;
+        setOptions(newPostFields.webhookId, browserHooks().map(hook => [hook.id, hookLabel(hook)]), preferred);
+        syncNewPostChannel();
+        const count = Math.min(state.selected.size, maxAttachments);
+        const amounts = Array.from({ length: count }, (_, index) => [String(index + 1), `附上选中的前 ${index + 1} 张`]);
+        if (count) amounts[count - 1][1] = count === state.selected.size ? `附上已选的 ${count} 张` : amounts[count - 1][1];
+        setOptions(newPostFields.imageCount, [['0', '仅发正文'], ...amounts], String(count));
+        refs.newPostImages.hidden = !count;
+        syncNewPostImages();
+        refs.newPostTags.open = false;
+        refs.newPostSubmit.hidden = false;
+        showMessage(refs.newPostStatus);
+        dialogs['new-post'].showModal();
+    }
+
+    function submitNewPost(event) {
+        event.preventDefault();
+        if (refs.newPostSubmit.hidden || refs.newPostSubmit.disabled) return;
+        const images = [];
+        const count = Number(newPostFields.imageCount.value);
+        for (const image of state.selected.values()) {
+            if (images.length === count) break;
+            images.push(image);
+        }
+        const { webhookId, title, content, tags, stripMetadata, retryPending } = newPostFields;
+        const data = { webhookId: webhookId.value, title: title.value, content: content.value, tags: tags.value,
+            stripMetadata: stripMetadata.checked, retryPending: retryPending.checked,
+            images: images.map(({ folder, fileName }) => ({ folder, fileName })) };
+        return handleConfig(refs.newPostForm, actions['close-new-post'], refs.newPostStatus, '正在创建 Discord 帖子…', async () => {
+            try {
+                const result = await delivery.createPost(data);
+                applySettings(result);
+                for (const image of images) state.selected.delete(image.src);
+                renderSelection();
+                dialogs['new-post'].close();
+                showMessage(refs.notice, '帖子已创建并加入目标。', 'success');
+                refs.notice.append(' ', link('打开新帖', result.link));
+            } catch (error) {
+                showMessage(refs.newPostStatus, niceError(error), 'warning');
+                if (error.code === 'post-pending') {
+                    refs.newPostRetry.hidden = false;
+                    newPostFields.retryPending.checked = false;
+                }
+                if (error.code === 'post-not-saved') {
+                    refs.newPostSubmit.hidden = true;
+                    refs.newPostStatus.append(' ', link('打开新帖', error.link));
+                }
+                if (error.discordCode === 40067) refs.newPostTags.open = true;
+            }
+        });
     }
 
     async function handleConfig(form, close, status, text, action) {
@@ -598,7 +880,7 @@ export async function mount() {
     function setSending(sending) {
         state.sending = sending;
         for (const action of ['add', 'edit', 'refresh', 'webhooks']) actions[action].disabled = sending;
-        actions.import.disabled = sending || !browserHooks().length;
+        syncPostActions();
         refs.targets.disabled = sending || !state.targets.length;
         renderSelection();
         renderResults();
@@ -667,6 +949,7 @@ export async function mount() {
     actions.refresh.addEventListener('click', refresh);
     actions.webhooks.addEventListener('click', openWebhookManager);
     actions.import.addEventListener('click', openImport);
+    actions['new-post'].addEventListener('click', openNewPost);
     actions.add.addEventListener('click', () => openTarget());
     actions.edit.addEventListener('click', () => openTarget(state.targets.find(target => target.id === refs.targets.value)));
     actions.delete.addEventListener('click', () => updateTarget());
@@ -675,7 +958,7 @@ export async function mount() {
     dialogs.target.addEventListener('close', () => { fields.webhookUrl.value = ''; });
     refs.targetForm.addEventListener('submit', updateTarget);
     fields.webhookId.addEventListener('change', syncWebhook);
-    for (const name of ['webhook', 'import']) {
+    for (const name of ['webhook', 'import', 'new-post']) {
         const close = actions[`close-${name}`];
         close.addEventListener('click', () => dialogs[name].close());
         dialogs[name].addEventListener('cancel', event => { if (close.disabled) event.preventDefault(); });
@@ -686,6 +969,10 @@ export async function mount() {
     actions['remove-webhook'].addEventListener('click', () => updateWebhook());
     refs.importForm.addEventListener('submit', importPosts);
     importFields.webhookId.addEventListener('change', syncImport);
+    refs.newPostForm.addEventListener('submit', submitNewPost);
+    newPostFields.webhookId.addEventListener('change', syncNewPostChannel);
+    newPostFields.imageCount.addEventListener('change', syncNewPostImages);
+    newPostFields.title.addEventListener('input', resetNewPostRetry);
     refs.targets.addEventListener('change', syncTarget);
     for (const [element, event] of [[refs.search, 'input'], [refs.folders, 'change']]) {
         element.addEventListener(event, () => { state.anchor = ''; state.limit = pageSize; renderGallery(); renderSelection(); });
@@ -694,7 +981,41 @@ export async function mount() {
     actions.more.addEventListener('click', () => { state.limit += pageSize; renderGallery(); renderSelection(); });
     actions['select-all'].addEventListener('click', () => selectAll(false));
     actions['select-new'].addEventListener('click', () => selectAll(true));
-    actions['preview-select'].addEventListener('click', () => toggleImage(state.preview));
+    actions['delete-uploaded'].addEventListener('click', () => reviewDeletion(true));
+    actions['delete-all'].addEventListener('click', () => reviewDeletion(false));
+    dialogs['delete-images'].addEventListener('close', () => {
+        const draft = state.deleteDraft;
+        state.deleteDraft = null;
+        if (dialogs['delete-images'].returnValue === 'delete' && draft) void deleteImages(draft);
+    });
+    actions['preview-prev'].addEventListener('click', () => movePreview(-1));
+    actions['preview-next'].addEventListener('click', () => movePreview(1));
+    refs.previewSelected.addEventListener('change', () => {
+        const image = previewImages[previewIndex];
+        if (image) toggleImage(image);
+    });
+    dialogs.preview.addEventListener('keydown', event => {
+        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+        event.preventDefault();
+        movePreview(event.key === 'ArrowLeft' ? -1 : 1);
+    });
+    refs.previewImage.addEventListener('pointerdown', event => {
+        if (event.pointerType === 'touch' && event.isPrimary) swipeStart = { id: event.pointerId, x: event.clientX, y: event.clientY };
+    });
+    refs.previewImage.addEventListener('pointercancel', () => { swipeStart = undefined; });
+    refs.previewImage.addEventListener('pointerup', event => {
+        if (event.pointerId !== swipeStart?.id) return;
+        const dx = event.clientX - swipeStart.x;
+        const dy = event.clientY - swipeStart.y;
+        swipeStart = undefined;
+        if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) movePreview(dx < 0 ? 1 : -1);
+    });
+    dialogs.preview.addEventListener('close', () => {
+        if (dialogs.preview.open) return;
+        previewImages = [];
+        previewIndex = -1;
+        swipeStart = undefined;
+    });
     actions.review.addEventListener('click', () => review(planned()));
     refs.deliveryMode.addEventListener('change', () => { refs.batchHint.hidden = !usesBatchMode(); });
     dialogs.confirm.addEventListener('close', () => {
