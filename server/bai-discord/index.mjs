@@ -1,0 +1,282 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, open, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { stripGenerationMetadata } from './image-metadata.mjs';
+
+export const info = {
+    id: 'bai-discord',
+    name: '柏宝绘 · Discord 图库投递',
+    description: '将选中的柏宝绘图片发到指定的 Discord 帖子。',
+};
+
+const idPattern = /^\d{17,20}$/;
+const imageTypes = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
+const maxImageBytes = 20 * 1024 * 1024;
+const discordHosts = new Set(['discord.com', 'www.discord.com', 'discordapp.com', 'ptb.discord.com', 'canary.discord.com']);
+const apiBase = 'https://discord.com/api/v10/webhooks';
+const folderPrefix = '柏宝绘_';
+
+class RequestError extends Error {
+    constructor(status, message, code) {
+        super(message);
+        this.status = status;
+        this.code = code;
+    }
+}
+
+function parseDiscordUrl(input) {
+    if (typeof input !== 'string' || input.length > 500) return null;
+    try {
+        const url = new URL(input.trim());
+        if (url.protocol === 'https:' && discordHosts.has(url.hostname) && !url.port && !url.username && !url.password) return url;
+    } catch {
+        // Invalid inputs are handled by the route validators.
+    }
+    return null;
+}
+
+function parseThread(input) {
+    const parts = parseDiscordUrl(input)?.pathname.match(/^\/channels\/(\d{17,20})\/(\d{17,20})(?:\/\d{17,20})?\/?$/);
+    if (!parts) throw new RequestError(400, '请在 Discord 对帖子点「复制链接」，再粘贴完整链接。');
+    return { guildId: parts[1], threadId: parts[2] };
+}
+
+function parseWebhook(input) {
+    const parts = parseDiscordUrl(input)?.pathname.match(/^\/api(?:\/v\d+)?\/webhooks\/(\d{17,20})\/([\w-]{30,150})\/?$/);
+    if (!parts) throw new RequestError(400, '请粘贴 Discord「复制 Webhook URL」得到的完整地址。');
+    return { id: parts[1], token: parts[2] };
+}
+
+function publicSettings({ targets, webhooks }) {
+    return {
+        targets,
+        webhooks: Object.values(webhooks).map(({ id, name, channelId, guildId }) => ({ id, name, channelId, guildId })),
+    };
+}
+
+async function loadState(file) {
+    try {
+        return JSON.parse(await readFile(file, 'utf8'));
+    } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        return { targets: [], webhooks: {}, receipts: {} };
+    }
+}
+
+async function saveState(file, state) {
+    await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+    const temporary = `${file}.${randomUUID()}.tmp`;
+    try {
+        await writeFile(temporary, JSON.stringify(state), { flag: 'wx', mode: 0o600 });
+        await rename(temporary, file);
+    } finally {
+        await rm(temporary, { force: true }).catch(() => {});
+    }
+}
+
+function safeName(value) {
+    return typeof value === 'string' && value.length > 0 && value.length <= 255
+        && !/[\\/:\x00-\x1f]/.test(value) && value !== '.' && value !== '..' && !/[. ]$/.test(value);
+}
+
+function isImage(bytes, mime) {
+    if (mime === 'image/png') return bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'));
+    if (mime === 'image/jpeg') return bytes.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex'));
+    if (mime === 'image/gif') return /^(GIF87a|GIF89a)$/.test(bytes.toString('ascii', 0, 6));
+    return bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP';
+}
+
+async function readGalleryImage(userImages, folder, fileName) {
+    if (!safeName(folder) || !folder.startsWith(folderPrefix) || folder === '柏宝绘_画师串' || !safeName(fileName)) {
+        throw new RequestError(400, '只能发送柏宝绘图库内的图片。');
+    }
+    const mime = imageTypes[extname(fileName).toLowerCase()];
+    if (!mime) throw new RequestError(415, '仅支持 PNG、JPEG、WebP 和 GIF。');
+    try {
+        const root = await realpath(userImages);
+        const source = await realpath(join(root, folder, fileName));
+        const relativePath = relative(root, source);
+        if (isAbsolute(relativePath) || relativePath !== `${folder}${sep}${fileName}`) {
+            throw new RequestError(400, '图片路径超出柏宝绘图库。');
+        }
+        const file = await open(source, 'r');
+        try {
+            const stat = await file.stat();
+            if (!stat.isFile()) throw new RequestError(400, '该路径不是图片文件。');
+            if (stat.size > maxImageBytes) throw new RequestError(413, '单张图片超过 20 MiB，请缩小后再上传。');
+            const bytes = await file.readFile();
+            if (bytes.length > maxImageBytes) throw new RequestError(413, '单张图片超过 20 MiB，请缩小后再上传。');
+            if (!isImage(bytes, mime)) throw new RequestError(415, '文件内容与图片格式不符。');
+            return { bytes, mime };
+        } finally {
+            await file.close();
+        }
+    } catch (error) {
+        if (['ENOENT', 'ENOTDIR'].includes(error.code)) throw new RequestError(404, '图片已移动或删除，请刷新图库。');
+        throw error;
+    }
+}
+
+function webhookEndpoint({ id, token }) {
+    return `${apiBase}/${id}/${token}`;
+}
+
+async function verifyWebhook(input, fetchDiscord) {
+    const webhook = parseWebhook(input);
+    let response;
+    try {
+        response = await fetchDiscord(webhookEndpoint(webhook), { redirect: 'error', signal: AbortSignal.timeout(12_000) });
+    } catch {
+        throw new RequestError(502, '酒馆服务器连不上 Discord，请检查服务器网络。');
+    }
+    if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        if ([401, 403, 404].includes(response.status)) throw new RequestError(400, 'Discord 无法识别这个 Webhook，请检查是否已删除或重新生成。');
+        throw new RequestError(502, `Discord 暂时无法验证 Webhook（HTTP ${response.status}）。`);
+    }
+    const result = await response.json().catch(() => null);
+    if (result?.id !== webhook.id || result.type !== 1 || !idPattern.test(result.channel_id) || !idPattern.test(result.guild_id)) {
+        throw new RequestError(400, '请使用帖子所在频道创建的传入 Webhook。');
+    }
+    return { ...webhook, name: result.name || 'Discord Webhook', channelId: result.channel_id, guildId: result.guild_id };
+}
+
+function sendError(status, discordCode) {
+    if (status === 429) return 'Discord 限流，请稍后再试。';
+    if (status === 413 || discordCode === 40005) return '图片超过目标 Discord 频道允许的附件大小。';
+    if ([401, 404].includes(status) && discordCode === 10015) return 'Webhook 已失效，请编辑帖子并更换 Webhook。';
+    if ([400, 403, 404].includes(status)) return 'Discord 拒绝发帖，请检查帖子是否存在、是否锁定，以及 Webhook 是否属于该帖子所在的频道。';
+    return `Discord 拒绝了这次上传（HTTP ${status}）。`;
+}
+
+async function postImage(target, webhook, image, fileName, fetchDiscord) {
+    const endpoint = `${webhookEndpoint(webhook)}?wait=true&thread_id=${target.threadId}`;
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const form = new FormData();
+        form.set('payload_json', JSON.stringify({ allowed_mentions: { parse: [] } }));
+        form.set('files[0]', new Blob([image.bytes], { type: image.mime }), fileName);
+        const response = await fetchDiscord(endpoint, { method: 'POST', body: form, redirect: 'error', signal: AbortSignal.timeout(45_000) });
+        const result = await response.json().catch(() => null);
+        if (response.ok && idPattern.test(result?.id) && result.channel_id === target.threadId) return result.id;
+        if (response.ok || response.status >= 500 || response.status === 408) throw pendingError();
+        const wait = Number(result?.retry_after ?? response.headers.get('retry-after'));
+        if (response.status === 429 && attempt === 0 && wait > 0 && wait <= 5) {
+            await delay(Math.ceil(wait * 1000));
+            continue;
+        }
+        throw new RequestError(response.status === 429 ? 429 : 422, sendError(response.status, result?.code), 'rejected');
+    }
+}
+
+function pendingError() {
+    return new RequestError(409, 'Discord 的发送结果未确认。请先打开帖子查看，再决定是否重试。', 'pending');
+}
+
+export async function init(router, {
+    fetchDiscord = globalThis.fetch,
+    storageDirectory = fileURLToPath(new URL('./data/', import.meta.url)),
+} = {}) {
+    const active = new Set();
+
+    function route(method, path, action) {
+        router[method](path, async (request, response) => {
+            response.set('Cache-Control', 'no-store');
+            const directories = request.user?.directories;
+            if (!directories?.root || !directories?.userImages) return response.status(401).json({ error: '请先登录酒馆。' });
+            const profile = createHash('sha256').update(directories.root).digest('hex');
+            const file = join(storageDirectory, `${profile}.json`);
+            const writes = method !== 'get';
+            if (writes && active.has(profile)) return response.status(409).json({ error: '酒馆正在处理另一项投递操作，请稍后重试。' });
+            if (writes) active.add(profile);
+            try {
+                const state = await loadState(file);
+                const result = await action({ request, state, save: () => saveState(file, state) });
+                return response.json(result);
+            } catch (error) {
+                if (error instanceof RequestError) return response.status(error.status).json({ error: error.message, code: error.code });
+                return response.status(500).json({ error: '酒馆服务端处理失败，请检查插件数据目录的读写权限后重试。' });
+            } finally {
+                if (writes) active.delete(profile);
+            }
+        });
+    }
+
+    route('get', '/settings', ({ state }) => publicSettings(state));
+
+    route('post', '/targets', async ({ request, state, save }) => {
+        const { id, label, link, folder, webhookId, webhookUrl } = request.body ?? {};
+        if (typeof label !== 'string' || !label.trim() || label.trim().length > 60) throw new RequestError(400, '请给帖子填一个 1–60 字的名称。');
+        if (folder && (!safeName(folder) || !folder.startsWith(folderPrefix) || folder === '柏宝绘_画师串')) throw new RequestError(400, '选中的角色目录无效。');
+        const destination = parseThread(link);
+        const previous = state.targets.find(target => target.id === id);
+        if (id && !previous) throw new RequestError(404, '这个帖子配置已被删除，请刷新后重试。');
+        if (!previous && state.targets.length >= 50) throw new RequestError(400, '最多可保存 50 个帖子。');
+        if (folder && state.targets.some(item => item.id !== id && item.folder === folder)) {
+            throw new RequestError(409, '这个角色已绑定帖子。请编辑原有设置后再试。');
+        }
+        const webhook = webhookUrl ? await verifyWebhook(webhookUrl, fetchDiscord)
+            : (idPattern.test(webhookId) && state.webhooks[webhookId]);
+        if (!webhook) throw new RequestError(400, '请选择已保存的 Webhook，或添加一个新的。');
+        if (webhook.guildId !== destination.guildId) throw new RequestError(400, 'Webhook 和帖子属于不同的 Discord 服务器。');
+        if (webhook.channelId === destination.threadId) throw new RequestError(400, '你填的是论坛频道链接，请打开具体帖子，复制帖子的链接。');
+        if (state.webhooks[webhook.id] && (state.webhooks[webhook.id].channelId !== webhook.channelId || state.webhooks[webhook.id].guildId !== webhook.guildId)) {
+            throw new RequestError(400, '此 Webhook 已移动到其他频道，请先删除引用旧频道的帖子配置。');
+        }
+        const target = { id: previous?.id ?? randomUUID(), label: label.trim(), folder: folder || '', ...destination, webhookId: webhook.id };
+        state.webhooks[webhook.id] = webhook;
+        state.targets = previous ? state.targets.map(item => item.id === target.id ? target : item) : [...state.targets, target];
+        for (const key of Object.keys(state.webhooks)) {
+            if (!state.targets.some(item => item.webhookId === key)) delete state.webhooks[key];
+        }
+        await save();
+        return { ...publicSettings(state), selectedId: target.id };
+    });
+
+    route('delete', '/targets/:id', async ({ request, state, save }) => {
+        const previous = state.targets.find(target => target.id === request.params.id);
+        if (!previous) throw new RequestError(404, '这个帖子配置已经删除。');
+        state.targets = state.targets.filter(target => target.id !== previous.id);
+        if (!state.targets.some(target => target.webhookId === previous.webhookId)) delete state.webhooks[previous.webhookId];
+        await save();
+        return publicSettings(state);
+    });
+
+    route('post', '/send', async ({ request, state, save }) => {
+        const { targetId, threadId, folder, fileName, retryPending, stripMetadata } = request.body ?? {};
+        const target = state.targets.find(item => item.id === targetId && item.threadId === threadId);
+        if (!target) throw new RequestError(409, '目标帖子配置已变更，请刷新后重新选择。');
+        const webhook = state.webhooks[target.webhookId];
+        if (!webhook) throw new RequestError(400, '请先为目标帖子配置 Webhook。');
+        const image = await readGalleryImage(request.user.directories.userImages, folder, fileName);
+        if (stripMetadata !== false) {
+            try {
+                image.bytes = stripGenerationMetadata(image.bytes, image.mime);
+            } catch (error) {
+                if (!(error instanceof SyntaxError)) throw error;
+                throw new RequestError(415, '这张图的文件结构无法无损清理参数，附件未发送。若确定可以发送原文件，请取消勾选后重试。');
+            }
+        }
+        const hash = createHash('sha256').update(image.bytes).digest('hex');
+        const key = `${target.threadId}:${hash}`;
+        const receipt = state.receipts[key];
+        const messageLink = messageId => `https://discord.com/channels/${target.guildId}/${target.threadId}/${messageId}`;
+        if (receipt?.messageId) return { status: 'duplicate', link: messageLink(receipt.messageId) };
+        if (receipt && retryPending !== true) throw pendingError();
+        state.receipts[key] = { pending: true };
+        await save();
+        let messageId;
+        try {
+            messageId = await postImage(target, webhook, image, fileName, fetchDiscord);
+        } catch (error) {
+            if (!(error instanceof RequestError) || error.code !== 'rejected') throw pendingError();
+            if (!receipt) delete state.receipts[key];
+            await save();
+            throw error;
+        }
+        state.receipts[key] = { messageId };
+        await save().catch(() => { throw pendingError(); });
+        return { status: 'sent', link: messageLink(messageId) };
+    });
+}

@@ -1,0 +1,9 @@
+{
+  "display_name": "柏宝绘 · Discord 图库投递",
+  "loading_order": 100,
+  "js": "index.js",
+  "css": "style.css",
+  "author": "Codex",
+  "version": "1.1.0",
+  "auto_update": false
+}

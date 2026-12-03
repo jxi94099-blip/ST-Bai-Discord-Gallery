@@ -1,0 +1,86 @@
+<dialog class="bd bd-main" aria-labelledby="bd-title">
+  <header class="bd-header">
+    <div class="bd-heading">
+      <span class="bd-brand" aria-hidden="true"><i class="fa-solid fa-paper-plane"></i></span>
+      <div><span class="bd-brandname">柏宝绘 <span>·</span> Discord</span><h1 id="bd-title" tabindex="-1">图库投递</h1></div>
+    </div>
+    <div class="bd-head-actions">
+      <button type="button" class="bd-button bd-subtle" data-action="refresh"><i class="fa-solid fa-rotate" aria-hidden="true"></i> 刷新图库</button>
+      <form method="dialog"><button class="bd-icon" aria-label="关闭图库投递" title="关闭"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></form>
+    </div>
+  </header>
+  <div class="bd-workspace">
+    <section class="bd-gallery" aria-labelledby="bd-gallery-title">
+      <div class="bd-section-top">
+        <div><h2 id="bd-gallery-title">柏宝绘图库</h2><p class="bd-muted" data-ref="galleryInfo" role="status"></p></div>
+        <button type="button" class="bd-button bd-subtle" data-action="select-page" disabled>选中已显示图片</button>
+      </div>
+      <div class="bd-filters">
+        <label class="bd-search"><i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i><input type="search" data-ref="search" aria-label="搜索图片" placeholder="搜索角色或文件名"></label>
+        <select data-ref="folders" aria-label="筛选角色"><option value="">全部角色</option></select>
+      </div>
+      <div class="bd-empty" data-ref="empty" hidden></div>
+      <div class="bd-grid" data-ref="grid" aria-label="图片列表"></div>
+      <button type="button" class="bd-button bd-more" data-action="more" hidden>显示更多图片</button>
+    </section>
+    <aside class="bd-delivery" aria-labelledby="bd-delivery-title">
+      <div class="bd-section-top">
+        <h2 id="bd-delivery-title"><i class="fa-solid fa-location-arrow" aria-hidden="true"></i> 发送到</h2>
+        <button type="button" class="bd-button bd-subtle" data-action="add"><i class="fa-solid fa-plus" aria-hidden="true"></i> 添加帖子</button>
+      </div>
+      <div class="bd-target">
+        <label class="bd-field" data-ref="targetField">目标帖子<select data-ref="targets"></select></label>
+        <p data-ref="targetHint" class="bd-muted"></p>
+        <div class="bd-target-links" data-ref="targetLinks" hidden>
+          <a data-ref="targetLink" target="_blank" rel="noopener noreferrer">打开帖子 <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></a>
+          <button type="button" class="bd-text" data-action="edit">编辑</button>
+        </div>
+      </div>
+      <section class="bd-selection" aria-labelledby="bd-selection-title">
+        <div class="bd-section-top"><h3 id="bd-selection-title" data-ref="count" aria-live="polite">已选 0 张</h3><button type="button" class="bd-text" data-action="clear" disabled>清空</button></div>
+        <div class="bd-strip" data-ref="strip"></div>
+        <p class="bd-muted" data-ref="selectionHint">点选图库中的图片，将它加入待发送列表。</p>
+      </section>
+      <button type="button" class="bd-button bd-primary bd-send" data-action="review" disabled><i class="fa-solid fa-paper-plane" aria-hidden="true"></i> 核对并上传</button>
+      <p class="bd-notice" data-ref="notice" role="status" hidden></p>
+      <section class="bd-results" data-ref="resultsSection" aria-labelledby="bd-results-title" hidden>
+        <h3 id="bd-results-title">发送记录</h3>
+        <ul data-ref="results"></ul>
+      </section>
+    </aside>
+  </div>
+</dialog>
+
+<dialog class="bd bd-modal" data-dialog="target" aria-labelledby="bd-target-title">
+  <header class="bd-modal-header"><h2 id="bd-target-title" data-ref="formTitle">添加帖子</h2><button type="button" class="bd-icon" data-action="close-target" aria-label="关闭帖子设置"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></header>
+  <form class="bd-form" data-ref="targetForm">
+    <label class="bd-field">帖子名称<input name="label" maxlength="60" required placeholder="例如：角色 A 的立绘帖" autofocus></label>
+    <label class="bd-field">Discord 帖子链接<input name="link" type="url" maxlength="500" required placeholder="https://discord.com/channels/…"></label>
+    <label class="bd-field">自动分发角色 <span class="bd-muted">可选</span><select name="folder"><option value="">仅手动选择此帖</option></select></label>
+    <label class="bd-field">发帖 Webhook<select name="webhookId"></select></label>
+    <label class="bd-field" data-ref="webhookField">Webhook 地址<input name="webhookUrl" type="password" maxlength="500" autocomplete="off" spellcheck="false" placeholder="粘贴 Discord 复制的 Webhook URL"></label>
+    <details class="bd-help"><summary>在哪里找到 Webhook？</summary><p>请在帖子所在的论坛频道打开「编辑频道 → 整合 → Webhook」，新建后复制 URL。同一论坛频道的其他帖子可以选用已保存的 Webhook。</p></details>
+    <p data-ref="formStatus" class="bd-notice" role="status" hidden></p>
+    <div class="bd-form-actions"><button type="button" class="bd-text bd-delete" data-action="delete" hidden>移除此配置</button><button class="bd-button bd-primary" type="submit">保存帖子</button></div>
+  </form>
+</dialog>
+
+<dialog class="bd bd-modal" data-dialog="confirm" aria-labelledby="bd-confirm-title">
+  <header class="bd-modal-header"><h2 id="bd-confirm-title">确认上传</h2><form method="dialog"><button class="bd-icon" aria-label="关闭确认窗口"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></form></header>
+  <p class="bd-muted" data-ref="confirmText"></p>
+  <ul class="bd-destination-list" data-ref="confirmList"></ul>
+  <form method="dialog" data-ref="confirmForm" class="bd-form-actions">
+    <label class="bd-privacy" data-ref="metadataOption">
+      <input type="checkbox" data-ref="stripMetadata" checked aria-describedby="bd-metadata-help">
+      <span>移除生图参数<span class="bd-muted" id="bd-metadata-help">清理附件里的提示词和工作流等元数据，保留画质。</span></span>
+    </label>
+    <button value="cancel" class="bd-button bd-subtle" autofocus>返回</button>
+    <button value="send" class="bd-button bd-primary" data-ref="confirmButton">上传</button>
+  </form>
+</dialog>
+
+<dialog class="bd bd-preview" data-dialog="preview" aria-labelledby="bd-preview-title">
+  <header class="bd-modal-header"><h2 id="bd-preview-title">图片预览</h2><form method="dialog"><button class="bd-icon" aria-label="关闭图片预览"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></form></header>
+  <img data-ref="previewImage" alt="柏宝绘图片预览">
+  <div class="bd-preview-footer"><span data-ref="previewLabel"></span><button type="button" class="bd-button bd-primary" data-action="preview-select"></button></div>
+</dialog>
