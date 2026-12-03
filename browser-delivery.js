@@ -1,4 +1,5 @@
 import { stripGenerationMetadata } from './image-metadata.js';
+import { createCloudConfiguration } from './cloud-configuration.js';
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const decoder = new TextDecoder('latin1');
@@ -434,8 +435,9 @@ async function sendImages({ state, save }, body, references, fetchGallery, fetch
     return results;
 }
 
-export function createBrowserDelivery({ account, storage = globalThis.localStorage, fetchGallery = globalThis.fetch, fetchDiscord = globalThis.fetch, locks = globalThis.navigator?.locks }) {
+export function createBrowserDelivery({ account, storage = globalThis.localStorage, fetchGallery = globalThis.fetch, fetchDiscord = globalThis.fetch, locks = globalThis.navigator?.locks, syncRequest, syncFetch }) {
     const key = namespace + String(account);
+    const cloud = syncRequest && createCloudConfiguration({ request: syncRequest, storage, keyPrefix: key, fetchFile: syncFetch });
     let active = false;
     function read() {
         try {
@@ -445,23 +447,20 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
             throw new RequestError(500, '浏览器无法读取图库投递配置。请检查站点是否允许本地存储。');
         }
     }
+    function cache(state, required = false) {
+        try {
+            storage.setItem(key, JSON.stringify(state));
+        } catch {
+            if (required) throw new RequestError(500, '浏览器无法保存投递记录。请检查该站点的存储空间和权限。');
+        }
+    }
     const busy = () => new RequestError(409, '此浏览器正在处理另一项投递操作，请稍后重试。');
-    async function write(action) {
+    async function exclusive(action) {
         async function run() {
             if (active) throw busy();
             active = true;
             try {
-                const state = read();
-                return await action({
-                    state,
-                    async save() {
-                        try {
-                            storage.setItem(key, JSON.stringify(state));
-                        } catch {
-                            throw new RequestError(500, '浏览器无法保存投递记录。请检查该站点的存储空间和权限。');
-                        }
-                    },
-                });
+                return await action();
             } finally {
                 active = false;
             }
@@ -471,14 +470,48 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
             return run();
         }) : run();
     }
+    function write(action) {
+        return exclusive(async () => {
+            const update = await cloud?.start();
+            const state = update?.state ?? read();
+            return action({
+                state,
+                async save() {
+                    if (update) await update.save(state);
+                    cache(state, !update);
+                },
+            });
+        });
+    }
     return {
-        getSettings: () => publicSettings(read()),
+        async getSettings() {
+            try {
+                const update = await cloud?.start();
+                if (!update) return publicSettings(read());
+                cache(update.state);
+                return publicSettings(update.state);
+            } catch (error) {
+                if (!error.code?.startsWith('sync-')) throw error;
+                return { ...publicSettings(read()), syncWarning: error.message };
+            }
+        },
+        syncStatus: () => cloud.status(),
+        connectSync: ({ password, setup }) => exclusive(async () => {
+            const state = await cloud.connect(password, read(), setup);
+            cache(state);
+            return publicSettings(state);
+        }),
+        disconnectSync: () => exclusive(async () => {
+            cloud.disconnect();
+            return publicSettings(read());
+        }),
         saveWebhook: body => write(context => saveWebhook(context, body, fetchDiscord)),
         deleteWebhook: id => write(context => deleteWebhook(context, id)),
         importTargets: body => write(context => importTargets(context, body)),
         createPost: body => write(context => createPost(context, body, fetchGallery, fetchDiscord)),
         async findUploaded(items) {
-            const { receipts } = read();
+            const update = await cloud?.start();
+            const { receipts } = update?.state ?? read();
             const sentThreads = new Set(Object.keys(receipts).filter(key => receipts[key].messageId).map(key => key.split(':', 1)[0]));
             const uploaded = new Set();
             let unreadable = 0;
@@ -516,15 +549,21 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
 export async function connectBrowserDelivery(request) {
     const context = globalThis.SillyTavern.getContext();
     const profile = await request('/api/users/me', { signal: AbortSignal.timeout(5_000) }).catch(() => null);
-    if (typeof profile?.handle === 'string' && profile.handle) return createBrowserDelivery({ account: profile.handle });
+    const key = namespace + 'account-id';
+    const fallback = context.accountStorage?.getItem(key);
+    if (typeof profile?.handle === 'string' && profile.handle) {
+        const currentKey = namespace + profile.handle;
+        const old = fallback && localStorage.getItem(namespace + fallback);
+        if (old && !localStorage.getItem(currentKey)) localStorage.setItem(currentKey, old);
+        return createBrowserDelivery({ account: profile.handle, syncRequest: request });
+    }
 
     // Older hosts can still isolate credentials per account through a random settings key.
     if (!context.accountStorage) throw new RequestError(401, '无法识别当前酒馆账号，请刷新或重新登录。');
-    const key = namespace + 'account-id';
-    let account = context.accountStorage.getItem(key);
+    let account = fallback;
     if (!account) {
         account = newId();
         context.accountStorage.setItem(key, account);
     }
-    return createBrowserDelivery({ account });
+    return createBrowserDelivery({ account, syncRequest: request });
 }
