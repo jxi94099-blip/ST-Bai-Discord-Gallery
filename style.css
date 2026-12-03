@@ -244,6 +244,7 @@
 .bd-modal-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; }
 .bd-modal-header h2 { font-size: 21px; }
 .bd-form { display: grid; gap: 12px; }
+.bd-sync-form, .bd-sync-pause { margin-top: 14px; }
 .bd-field { display: grid; grid-template-columns: 1fr auto; gap: 5px 6px; font-weight: 590; }
 .bd-field input, .bd-field select, .bd-field textarea { grid-column: 1 / -1; font-weight: 400; }
 .bd-help { color: var(--bd-muted); font-size: 13px; }

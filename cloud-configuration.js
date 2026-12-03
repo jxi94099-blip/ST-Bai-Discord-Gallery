@@ -1,0 +1,195 @@
+const filename = 'bai-discord-sync-v1.txt';
+const remotePath = `/user/files/${filename}`;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder('utf-8', { fatal: true });
+const iterations = 600_000;
+const MAX_FILE_LENGTH = 8 * 1024 * 1024;
+
+const random = size => globalThis.crypto.getRandomValues(new Uint8Array(size));
+const pack = bytes => {
+    let text = '';
+    for (let offset = 0; offset < bytes.length; offset += 16_384) text += String.fromCharCode(...bytes.subarray(offset, offset + 16_384));
+    return btoa(text);
+};
+const unpack = value => Uint8Array.from(atob(value), letter => letter.charCodeAt(0));
+
+function error(message, code) {
+    return Object.assign(new Error(message), { code });
+}
+
+async function deriveKey(password, salt, subtle) {
+    const secret = encoder.encode(password);
+    if (subtle) {
+        const material = await subtle.importKey('raw', secret, 'PBKDF2', false, ['deriveBits']);
+        return new Uint8Array(await subtle.deriveBits({ name: 'PBKDF2', salt, iterations, hash: 'SHA-256' }, material, 256));
+    }
+    const { deriveFallback } = await import('./sync-crypto-fallback.js');
+    return deriveFallback(secret, salt, iterations);
+}
+
+async function protect(operation, key, iv, aad, bytes, subtle) {
+    if (subtle) {
+        const material = await subtle.importKey('raw', key, 'AES-GCM', false, [operation]);
+        return new Uint8Array(await subtle[operation]({ name: 'AES-GCM', iv, additionalData: aad }, material, bytes));
+    }
+    const { protectFallback } = await import('./sync-crypto-fallback.js');
+    return protectFallback(operation, key, iv, aad, bytes);
+}
+
+function documentHeader(record) {
+    return encoder.encode(`bai-discord:1:${record.salt}:${record.revision}`);
+}
+
+function validRecord(record) {
+    return record?.v === 1 && typeof record.salt === 'string' && typeof record.iv === 'string'
+        && typeof record.revision === 'string' && typeof record.data === 'string'
+        && unpack(record.salt).length === 16 && unpack(record.iv).length === 12 && unpack(record.revision).length === 16
+        && record.data.length <= MAX_FILE_LENGTH;
+}
+
+function mergeLocal(remote, local) {
+    const threads = new Set(remote.targets.map(target => `${target.guildId}:${target.threadId}`));
+    const ids = new Set(remote.targets.map(target => target.id));
+    const folders = new Set(remote.targets.map(target => target.folder).filter(Boolean));
+    const targets = [...remote.targets];
+    const webhooks = { ...local.webhooks, ...remote.webhooks };
+    for (const target of local.targets) {
+        const destination = `${target.guildId}:${target.threadId}`;
+        if (threads.has(destination)) continue;
+        if (targets.length === 50) throw error('两台设备的目标合计超过 50 个。请先调整本机目标列表，再开启同步。', 'sync-too-many-targets');
+        const currentHook = webhooks[target.webhookId];
+        const localHook = local.webhooks[target.webhookId];
+        if (currentHook?.channelId !== localHook?.channelId || currentHook?.guildId !== localHook?.guildId) {
+            throw error('同一个 Webhook 在两台设备上配置了不同频道。请先修改本机配置，再继续同步。', 'sync-hook-conflict');
+        }
+        const folder = folders.has(target.folder) ? '' : target.folder;
+        const id = ids.has(target.id) ? pack(random(16)) : target.id;
+        targets.push({ ...target, id, folder });
+        threads.add(destination);
+        ids.add(id);
+        if (folder) folders.add(folder);
+    }
+    const receipts = { ...remote.receipts };
+    for (const [key, receipt] of Object.entries(local.receipts)) {
+        if (!receipts[key] || (receipt.messageId && !receipts[key].messageId)) receipts[key] = receipt;
+    }
+    return { targets, webhooks, receipts, pendingPosts: { ...local.pendingPosts, ...remote.pendingPosts } };
+}
+
+export function createCloudConfiguration({ request, storage, keyPrefix, fetchFile = globalThis.fetch, subtle = globalThis.crypto.subtle }) {
+    const connectionKey = `${keyPrefix}/sync`;
+    function connection() {
+        try {
+            const saved = storage.getItem(connectionKey);
+            if (!saved) return null;
+            const value = JSON.parse(saved);
+            const raw = unpack(value.key);
+            return raw.length === 32 ? { key: raw, salt: value.salt } : null;
+        } catch {
+            return null;
+        }
+    }
+
+    async function fetchVault() {
+        let response;
+        try {
+            response = await fetchFile(remotePath, { cache: 'no-store', credentials: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(8_000) });
+        } catch {
+            throw error('暂时无法连接酒馆的同步存储，请稍后重试。', 'sync-offline');
+        }
+        if (response.status === 404) return null;
+        if (!response.ok) throw error('酒馆未能读取同步配置，请检查登录状态。', 'sync-offline');
+        try {
+            if (Number(response.headers.get('content-length')) > MAX_FILE_LENGTH) throw new Error();
+            const raw = await response.text();
+            if (raw.length > MAX_FILE_LENGTH) throw new Error();
+            const data = JSON.parse(raw);
+            if (!validRecord(data)) throw new Error();
+            return data;
+        } catch {
+            throw error('酒馆里的同步配置无法读取。请保留本机配置，并检查同步文件。', 'sync-invalid');
+        }
+    }
+
+    async function decrypt(record, key) {
+        try {
+            const plain = await protect('decrypt', key, unpack(record.iv), documentHeader(record), unpack(record.data), subtle);
+            const data = JSON.parse(decoder.decode(plain));
+            if (!Array.isArray(data?.targets) || !data.webhooks || !data.receipts) throw new Error();
+            return data;
+        } catch {
+            throw error('无法解锁同步配置，请确认同步口令。', 'sync-password');
+        }
+    }
+
+    async function upload(state, key, salt, previous) {
+        const record = { v: 1, salt, revision: pack(random(16)), iv: pack(random(12)) };
+        record.data = pack(await protect('encrypt', key, unpack(record.iv), documentHeader(record), encoder.encode(JSON.stringify(state)), subtle));
+        const raw = JSON.stringify(record);
+        if (raw.length > MAX_FILE_LENGTH) throw error('同步文件已达到大小上限，请整理配置后重试。', 'sync-too-large');
+        const current = await fetchVault();
+        if (current?.revision !== previous?.revision) {
+            throw error('另一台设备刚更新了配置。请刷新图库，再重试这项操作。', 'sync-conflict');
+        }
+        try {
+            const result = await request('/api/files/upload', {
+                method: 'POST', data: { name: filename, data: pack(encoder.encode(raw)) }, signal: AbortSignal.timeout(12_000),
+            });
+            if (result?.path?.replace(/^\//, '') !== remotePath.slice(1)) throw new Error();
+        } catch {
+            const confirmed = await fetchVault().catch(() => null);
+            if (confirmed?.revision !== record.revision) throw error('酒馆未确认本次同步保存，请刷新后核对。', 'sync-offline');
+        }
+        const confirmed = await fetchVault();
+        if (confirmed?.revision !== record.revision) throw error('另一台设备同时写入了配置，请刷新图库后核对。', 'sync-conflict');
+        return record;
+    }
+
+    return {
+        async status() {
+            const device = connection();
+            try {
+                const record = await fetchVault();
+                return { exists: Boolean(record), connected: Boolean(record && device?.salt === record.salt), paired: Boolean(device) };
+            } catch (error) {
+                return { issue: error.message, paired: Boolean(device) };
+            }
+        },
+        async connect(password, local, setup) {
+            if (typeof password !== 'string' || password.length > 256 || (setup ? password.trim().length < 10 : !password.length)) {
+                throw error(setup ? '请输入至少 10 位的同步口令。' : '请输入已设置的同步口令。', 'sync-password');
+            }
+            const remote = await fetchVault();
+            if (setup === Boolean(remote)) throw error('同步状态已在另一台设备变更，请重新打开同步设置。', 'sync-conflict');
+            const salt = remote?.salt || pack(random(16));
+            const key = await deriveKey(password, unpack(salt), subtle);
+            const saved = remote ? await decrypt(remote, key) : null;
+            const hasLocalData = local.targets.length || Object.keys(local.webhooks).length
+                || Object.keys(local.receipts).length || Object.keys(local.pendingPosts ?? {}).length;
+            const state = saved && hasLocalData ? mergeLocal(saved, local) : saved ?? local;
+            if (!saved || JSON.stringify(saved) !== JSON.stringify(state)) await upload(state, key, salt, remote);
+            try {
+                storage.setItem(connectionKey, JSON.stringify({ salt, key: pack(key) }));
+            } catch {
+                throw error('云端配置已保存，但浏览器无法记住本机的同步口令。', 'sync-local-storage');
+            }
+            return state;
+        },
+        disconnect() {
+            storage.removeItem(connectionKey);
+        },
+        async start() {
+            const device = connection();
+            if (!device) return null;
+            let record = await fetchVault();
+            if (!record || device.salt !== record.salt) throw error('本机的同步凭据需要更新，请重新打开「跨设备同步」并解锁。', 'sync-locked');
+            const state = await decrypt(record, device.key);
+            return {
+                state,
+                async save(value) {
+                    record = await upload(value, device.key, device.salt, record);
+                },
+            };
+        },
+    };
+}

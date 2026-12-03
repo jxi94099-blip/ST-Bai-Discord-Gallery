@@ -60,7 +60,7 @@ test('browser reuses a named Webhook and identifies uploaded images per destinat
     await assert.rejects(reopened.deleteWebhook(webhookId), { status: 409 });
     await reopened.deleteTarget(targetA.id);
     await reopened.deleteTarget(targetB.id);
-    assert.equal(reopened.getSettings().webhooks[0].alias, '画廊');
+    assert.equal((await reopened.getSettings()).webhooks[0].alias, '画廊');
     assert.deepEqual((await reopened.deleteWebhook(webhookId)).webhooks, []);
 });
 
@@ -94,7 +94,7 @@ test('new forum posts use the full title as the saved label and track first-post
     await assert.rejects(delivery.createPost({ webhookId, title }), { status: 400 });
     mode = 'tag';
     await assert.rejects(delivery.createPost(data), { status: 422, discordCode: 40067 });
-    assert.equal(delivery.getSettings().targets.length, 0);
+    assert.equal((await delivery.getSettings()).targets.length, 0);
     mode = 'unknown';
     await assert.rejects(delivery.createPost({ ...data, tags: tag }), { code: 'post-pending' });
     const reopened = connect();

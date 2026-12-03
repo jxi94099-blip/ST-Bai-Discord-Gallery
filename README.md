@@ -47,6 +47,15 @@ https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery
 
 - 「移除生图参数」默认开启。支持 PNG、JPEG、WebP 和 GIF，清理附件里常见的提示词、工作流、EXIF、XMP 等元数据，保留原始压缩图像数据、色彩配置和显示方向。酒馆的原图不受影响。写进像素的隐写参数和图上的文字仍会保留。
 - 插件每张图限 20 MiB。Discord 频道可能有更低的附件限制。已发过的图片会显示此前的回复链接，失败的图片会留在选择列表。结果未确认时先到帖子核对，再用「核对后重试」。
-- 新设置按酒馆账号保存在当前浏览器。请在信任的酒馆地址填写 Webhook，换浏览器或清理站点数据后需重新添加帖子。已有 1.x 服务端并保存过目标帖子的用户可以继续沿用这些设置。
+- 配置默认保存在当前浏览器。已有 1.x 服务端并保存过目标帖子的用户可以继续沿用旧设置。
 
-[2.2.0 下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.2.0.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 扩展文档](https://docs.sillytavern.app/for-contributors/writing-extensions/)
+## 跨设备同步
+
+1. 在还能看到原来帖子和 Webhook 的设备上，打开「跨设备同步 → 开启同步」，设置至少 10 位的同步口令。
+2. 在另一台设备用同一个酒馆账号打开「跨设备同步」，输入同一个同步口令。之后打开图库或刷新即可读取共享配置。
+
+同步包括浏览器版的帖子、Webhook 和发送记录。首次解锁时会合并本机独有的帖子，同一个帖子优先用云端配置。配置在浏览器加密后存进酒馆账号的文件区。同步口令不会发送给酒馆，需自行保留。暂停此设备的同步会保留本机配置和已保存的云端配置。
+
+同步使用酒馆自带的用户文件接口。在 HTTP 环境下，扩展内的加密兼容代码来自 `@noble/ciphers` 和 `@noble/hashes` 2.4.0，许可证见 `sync-crypto.LICENSE.txt`。
+
+[2.3.0 下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.3.0.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 扩展文档](https://docs.sillytavern.app/for-contributors/writing-extensions/)

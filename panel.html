@@ -58,6 +58,7 @@
         <button type="button" class="bd-text" data-action="new-post" disabled><i class="fa-solid fa-plus" aria-hidden="true"></i> 新建帖子</button>
         <button type="button" class="bd-text" data-action="webhooks" disabled>管理 Webhook</button>
         <button type="button" class="bd-text" data-action="import" disabled>批量添加帖子</button>
+        <button type="button" class="bd-text" data-action="sync" disabled>跨设备同步</button>
       </div>
       <div class="bd-target">
         <label class="bd-field" data-ref="targetField">目标帖子<select data-ref="targets"></select></label>
@@ -152,6 +153,18 @@
     <p data-ref="importStatus" class="bd-notice" role="status" hidden></p>
     <div class="bd-form-actions"><button type="submit" class="bd-button bd-primary">添加到目标列表</button></div>
   </form>
+</dialog>
+
+<dialog class="bd bd-modal" data-dialog="sync" aria-labelledby="bd-sync-title">
+  <header class="bd-modal-header"><h2 id="bd-sync-title">跨设备同步</h2><button type="button" class="bd-icon" data-action="close-sync" aria-label="关闭同步设置"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></header>
+  <p class="bd-muted" data-ref="syncIntro"></p>
+  <form class="bd-form bd-sync-form" data-ref="syncForm" hidden>
+    <label class="bd-field">同步口令<input type="password" name="password" required maxlength="256" autocomplete="current-password"></label>
+    <label class="bd-field" data-ref="syncConfirmField">再次输入口令<input type="password" name="confirm" maxlength="256" autocomplete="new-password"></label>
+    <div class="bd-form-actions"><button type="submit" class="bd-button bd-primary" data-ref="syncSubmit">开启同步</button></div>
+  </form>
+  <p class="bd-notice" data-ref="syncStatus" role="status" hidden></p>
+  <button type="button" class="bd-text bd-sync-pause" data-ref="syncPause" hidden>暂停此设备的同步</button>
 </dialog>
 
 <dialog class="bd bd-modal" data-dialog="confirm" aria-labelledby="bd-confirm-title">

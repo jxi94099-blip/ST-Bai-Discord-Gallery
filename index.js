@@ -36,12 +36,15 @@ async function openDelivery() {
     const prefix = 'legacy:';
     const isLegacy = id => id?.startsWith(prefix);
     const unwrap = id => isLegacy(id) ? id.slice(prefix.length) : id;
-    const combined = (settings = browser.getSettings(), selectedId = settings.selectedId) => ({
-        ...settings,
-        selectedId,
-        targets: [...settings.targets, ...previous.targets.map(target => ({ ...target, id: prefix + target.id, webhookId: prefix + target.webhookId }))],
-        webhooks: [...settings.webhooks, ...previous.webhooks.map(hook => ({ ...hook, id: prefix + hook.id }))],
-    });
+    const combined = async (settings, selectedId) => {
+        settings ??= await browser.getSettings();
+        return {
+            ...settings,
+            selectedId: selectedId ?? settings.selectedId,
+            targets: [...settings.targets, ...previous.targets.map(target => ({ ...target, id: prefix + target.id, webhookId: prefix + target.webhookId }))],
+            webhooks: [...settings.webhooks, ...previous.webhooks.map(hook => ({ ...hook, id: prefix + hook.id }))],
+        };
+    };
     const saveLegacy = async (path, options) => {
         previous = await request(legacyApi + path, options);
         return combined(undefined, previous.selectedId ? prefix + previous.selectedId : undefined);
@@ -63,6 +66,8 @@ async function openDelivery() {
         async deleteWebhook(id) { return combined(await browser.deleteWebhook(id)); },
         async importTargets(data) { return combined(await browser.importTargets(data)); },
         async createPost(data) { return combined(await browser.createPost(data)); },
+        async connectSync(data) { return combined(await browser.connectSync(data)); },
+        async disconnectSync() { return combined(await browser.disconnectSync()); },
         async findUploaded(items) {
             const eligible = items.filter(item => !isLegacy(item.target?.id));
             return { ...await browser.findUploaded(eligible), unavailable: items.length - eligible.length };
@@ -265,6 +270,7 @@ export async function mount() {
     const hookFields = refs.webhookForm.elements;
     const importFields = refs.importForm.elements;
     const newPostFields = refs.newPostForm.elements;
+    const syncFields = refs.syncForm.elements;
     const galleryRolePicker = createRolePicker(refs.galleryRolePicker);
     const targetRolePicker = createRolePicker(refs.targetRolePicker);
     let delivery;
@@ -535,7 +541,7 @@ export async function mount() {
     async function refresh() {
         if (state.loading || state.sending || state.checking) return;
         state.loading = true;
-        for (const action of ['refresh', 'add', 'edit', 'webhooks', 'import', 'new-post']) actions[action].disabled = true;
+        for (const action of ['refresh', 'add', 'edit', 'webhooks', 'import', 'new-post', 'sync']) actions[action].disabled = true;
         renderGallery();
         renderSelection();
         const getSettings = async () => {
@@ -545,7 +551,7 @@ export async function mount() {
         const [gallery, settings] = await Promise.allSettled([fetchGallery(), getSettings()]);
         state.loading = false;
         actions.refresh.disabled = false;
-        for (const action of ['add', 'edit', 'webhooks']) actions[action].disabled = settings.status === 'rejected';
+        for (const action of ['add', 'edit', 'webhooks', 'sync']) actions[action].disabled = settings.status === 'rejected';
         if (gallery.status === 'fulfilled') {
             const { images, groups, failed } = gallery.value;
             state.images = images;
@@ -566,7 +572,7 @@ export async function mount() {
             state.settingsIssue = '';
         } else state.settingsIssue = niceError(settings.reason);
         syncPostActions();
-        showMessage(refs.notice, state.settingsIssue, 'warning');
+        showMessage(refs.notice, state.settingsIssue || settings.value?.syncWarning, 'warning');
         renderGallery();
         renderTargets();
         renderSelection();
@@ -685,6 +691,74 @@ export async function mount() {
         syncImport();
         showMessage(refs.importStatus);
         dialogs.import.showModal();
+    }
+
+    async function openSync() {
+        if (state.loading || state.sending || state.checking || !delivery) return;
+        refs.syncForm.reset();
+        refs.syncForm.hidden = true;
+        refs.syncPause.hidden = true;
+        refs.syncIntro.textContent = '';
+        showMessage(refs.syncStatus, '正在检查酒馆账号的同步配置…');
+        dialogs.sync.showModal();
+        try {
+            const status = await delivery.syncStatus();
+            if (!dialogs.sync.open) return;
+            if (status.issue) {
+                refs.syncPause.hidden = !status.paired;
+                showMessage(refs.syncStatus, status.issue, 'warning');
+                return;
+            }
+            refs.syncPause.hidden = !status.paired;
+            if (status.connected) {
+                refs.syncIntro.textContent = '此设备已开启同步。帖子、Webhook 和上传记录会随账号更新。';
+            } else {
+                const setup = !status.exists;
+                refs.syncIntro.textContent = setup
+                    ? '在保有原配置的设备上开启同步。设置口令后，帖子、Webhook 和发送记录会加密保存到当前酒馆账号。'
+                    : '输入首次开启时设置的同步口令，此设备就能读取同一酒馆账号的配置。';
+                refs.syncForm.hidden = false;
+                refs.syncConfirmField.hidden = !setup;
+                syncFields.confirm.required = setup;
+                syncFields.password.minLength = setup ? 10 : 1;
+                syncFields.password.autocomplete = setup ? 'new-password' : 'current-password';
+                refs.syncSubmit.textContent = setup ? '开启同步' : '解锁并同步';
+                syncFields.password.focus();
+            }
+            showMessage(refs.syncStatus);
+        } catch (error) {
+            if (dialogs.sync.open) showMessage(refs.syncStatus, niceError(error), 'warning');
+        }
+    }
+
+    function submitSync(event) {
+        event.preventDefault();
+        const password = syncFields.password.value;
+        const setup = !refs.syncConfirmField.hidden;
+        if (setup && password !== syncFields.confirm.value) {
+            showMessage(refs.syncStatus, '两次输入的同步口令不同。', 'warning');
+            syncFields.confirm.focus();
+            return;
+        }
+        return handleConfig(refs.syncForm, actions['close-sync'], refs.syncStatus, '正在加密并同步配置…', async () => {
+            const result = await delivery.connectSync({ password, setup });
+            applySettings(result);
+            dialogs.sync.close();
+            showMessage(refs.notice, '此设备已开启跨设备同步。', 'success');
+        });
+    }
+
+    async function pauseSync() {
+        refs.syncPause.disabled = true;
+        try {
+            applySettings(await delivery.disconnectSync());
+            dialogs.sync.close();
+            showMessage(refs.notice, '此设备已暂停同步，仍可使用本机配置。', 'success');
+        } catch (error) {
+            showMessage(refs.syncStatus, niceError(error), 'warning');
+        } finally {
+            refs.syncPause.disabled = false;
+        }
     }
 
     function syncNewPostChannel() {
@@ -879,7 +953,7 @@ export async function mount() {
 
     function setSending(sending) {
         state.sending = sending;
-        for (const action of ['add', 'edit', 'refresh', 'webhooks']) actions[action].disabled = sending;
+        for (const action of ['add', 'edit', 'refresh', 'webhooks', 'sync']) actions[action].disabled = sending;
         syncPostActions();
         refs.targets.disabled = sending || !state.targets.length;
         renderSelection();
@@ -950,6 +1024,7 @@ export async function mount() {
     actions.webhooks.addEventListener('click', openWebhookManager);
     actions.import.addEventListener('click', openImport);
     actions['new-post'].addEventListener('click', openNewPost);
+    actions.sync.addEventListener('click', openSync);
     actions.add.addEventListener('click', () => openTarget());
     actions.edit.addEventListener('click', () => openTarget(state.targets.find(target => target.id === refs.targets.value)));
     actions.delete.addEventListener('click', () => updateTarget());
@@ -958,7 +1033,7 @@ export async function mount() {
     dialogs.target.addEventListener('close', () => { fields.webhookUrl.value = ''; });
     refs.targetForm.addEventListener('submit', updateTarget);
     fields.webhookId.addEventListener('change', syncWebhook);
-    for (const name of ['webhook', 'import', 'new-post']) {
+    for (const name of ['webhook', 'import', 'new-post', 'sync']) {
         const close = actions[`close-${name}`];
         close.addEventListener('click', () => dialogs[name].close());
         dialogs[name].addEventListener('cancel', event => { if (close.disabled) event.preventDefault(); });
@@ -969,6 +1044,9 @@ export async function mount() {
     actions['remove-webhook'].addEventListener('click', () => updateWebhook());
     refs.importForm.addEventListener('submit', importPosts);
     importFields.webhookId.addEventListener('change', syncImport);
+    refs.syncForm.addEventListener('submit', submitSync);
+    refs.syncPause.addEventListener('click', pauseSync);
+    dialogs.sync.addEventListener('close', () => refs.syncForm.reset());
     refs.newPostForm.addEventListener('submit', submitNewPost);
     newPostFields.webhookId.addEventListener('change', syncNewPostChannel);
     newPostFields.imageCount.addEventListener('change', syncNewPostImages);
