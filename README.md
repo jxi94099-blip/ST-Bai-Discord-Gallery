@@ -23,6 +23,8 @@ https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery
 ## Webhook 和目标帖子
 
 - 「管理 Webhook」可以单独保存 Webhook、修改本地备注名、替换已更新的地址，或打开它所属的 Discord 频道。同一个频道的帖子可复用已保存的 Webhook。
+- 「新建帖子」使用已保存的论坛频道 Webhook。填写标题，输入首楼正文或附上已选图片，首楼最多 10 张。创建成功后，新帖自动加入目标列表，备注为完整帖子标题。余下的已选图可以发到新帖的回复区。
+- 若频道要求标签，请在「论坛标签」填写该频道的有效标签 ID。Discord 未确认建帖结果时，先打开频道核对，再决定是否重试。
 - 「批量添加帖子」可以为同一个 Webhook 一次添加多个帖子。每行粘贴一个帖子链接，链接前可加备注名。重复帖子会跳过，失败的行仍留在输入框中。添加后直接在「目标帖子」列表里选择。
 - 传入 Webhook 可以上传到已知帖子。Discord 为列出频道帖子要求额外的读取授权。批量添加支持从频道中复制的链接。
 
@@ -31,6 +33,9 @@ https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery
 - 可以点选多张图。在电脑上按住 Shift 点击，可从上次点选的位置连续选中一段。
 - 「全选含已上传」会选择当前筛选结果中的所有图片，包括尚未加载到页面的图片。发送时同一帖子内的已上传记录仍用于去重。
 - 「全选仅未上传」按当前目标帖子核对当前浏览器的插件上传记录，选中当前筛选结果并排除已确认发送的图片。同一张图发过其他帖子仍然可选。Discord 上手动上传的图和 1.x 服务端的记录无法通过这个按钮核对。
+- 点开图片预览，可以用左右按钮、方向键或触屏横滑浏览当前筛选结果。预览底部可勾选或取消选择当前图。
+- 图库的角色筛选和帖子的自动分发角色下拉框都支持按角色名搜索。
+- 图库「删除」菜单可以删除当前筛选结果里已上传到目标帖子的原图，或删除当前筛选结果里的全部原图。确认前会显示张数。删除的是酒馆原图，聊天里引用的原图可能无法显示。Discord 附件会保留。
 
 ## 评论方式
 
@@ -44,4 +49,4 @@ https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery
 - 插件每张图限 20 MiB。Discord 频道可能有更低的附件限制。已发过的图片会显示此前的回复链接，失败的图片会留在选择列表。结果未确认时先到帖子核对，再用「核对后重试」。
 - 新设置按酒馆账号保存在当前浏览器。请在信任的酒馆地址填写 Webhook，换浏览器或清理站点数据后需重新添加帖子。已有 1.x 服务端并保存过目标帖子的用户可以继续沿用这些设置。
 
-[2.1.0 下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.1.0.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 扩展文档](https://docs.sillytavern.app/for-contributors/writing-extensions/)
+[2.2.0 下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.2.0.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 扩展文档](https://docs.sillytavern.app/for-contributors/writing-extensions/)

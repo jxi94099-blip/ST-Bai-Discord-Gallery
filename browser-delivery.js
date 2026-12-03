@@ -67,13 +67,18 @@ function signatureMatches(bytes, mime) {
     return head.startsWith('RIFF') && decoder.decode(bytes.subarray(8, 12)) === 'WEBP';
 }
 
-async function readGalleryImage(fetchGallery, folder, fileName) {
+export function galleryImagePath(folder, fileName, encode = true) {
     if (!safeName(folder) || !folder.startsWith(folderPrefix) || folder === '柏宝绘_画师串' || !safeName(fileName)) {
-        throw new RequestError(400, '只能发送柏宝绘图库内的图片。');
+        throw new RequestError(400, '该文件不属于柏宝绘图库。');
     }
     const mime = imageTypes[fileName.match(/\.[a-z]+$/i)?.[0].toLowerCase()];
     if (!mime) throw new RequestError(415, '仅支持 PNG、JPEG、WebP 和 GIF。');
-    const imagePath = `/user/images/${encodeURIComponent(folder)}/${encodeURIComponent(fileName)}`;
+    return encode ? `/user/images/${encodeURIComponent(folder)}/${encodeURIComponent(fileName)}` : `user/images/${folder}/${fileName}`;
+}
+
+async function readGalleryImage(fetchGallery, folder, fileName) {
+    const imagePath = galleryImagePath(folder, fileName);
+    const mime = imageTypes[fileName.slice(fileName.lastIndexOf('.')).toLowerCase()];
     let response;
     try {
         response = await fetchGallery(imagePath, { credentials: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(30_000) });
@@ -133,40 +138,55 @@ async function verifyWebhook(input, fetchDiscord) {
     return { ...webhook, name: result.name || 'Discord Webhook', channelId: result.channel_id, guildId: result.guild_id };
 }
 
-function sendError(status, discordCode) {
+function sendError(status, discordCode, creating) {
     if (status === 429) return 'Discord 限流，请稍后再试。';
     if (status === 413 || [40005, 50045].includes(discordCode)) return '图片超过目标 Discord 频道允许的附件大小。';
     if ([401, 404].includes(status) && discordCode === 10015) return 'Webhook 已失效，请编辑帖子并更换 Webhook。';
+    if (creating) {
+        if (discordCode === 40067) return '这个频道建帖必须带标签。请填写有效的 Discord 标签 ID。';
+        if (discordCode === 40066) return '这个频道没有可供 Webhook 使用的标签，请联系 Discord 频道管理员。';
+        if ([400, 403, 404].includes(status)) return 'Discord 拒绝了建帖。请确认 Webhook 属于论坛频道，帖子内容及标签符合频道要求。';
+    }
     if ([400, 403, 404].includes(status)) return 'Discord 拒绝发帖，请检查帖子是否存在、是否锁定，以及 Webhook 是否属于该帖子所在的频道。';
     return `Discord 拒绝了这次上传（HTTP ${status}）。`;
 }
 
-async function postImages(target, webhook, images, fetchDiscord) {
-    const endpoint = `${webhookEndpoint(webhook)}?wait=true&thread_id=${target.threadId}`;
+async function executeWebhook(webhook, { threadId, payload, images }, fetchDiscord) {
+    const endpoint = `${webhookEndpoint(webhook)}?wait=true${threadId ? `&thread_id=${threadId}` : ''}`;
+    const creating = !threadId;
     for (let attempt = 0; attempt < 2; attempt++) {
         const form = new FormData();
-        form.set('payload_json', JSON.stringify({ allowed_mentions: { parse: [] } }));
+        form.set('payload_json', JSON.stringify({ ...payload, allowed_mentions: { parse: [] } }));
         images.forEach(({ bytes, mime, fileName }, index) => {
             form.set(`files[${index}]`, new Blob([bytes], { type: mime }), fileName);
         });
         const response = await fetchDiscord(endpoint, { method: 'POST', body: form, credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', signal: AbortSignal.timeout(45_000) });
         const result = await response.json().catch(() => null);
-        if (response.ok && idPattern.test(result?.id) && result.channel_id === target.threadId) return result.id;
-        if (response.ok || response.status >= 500 || response.status === 408) throw pendingError();
+        const expectedChannel = creating
+            ? idPattern.test(result?.channel_id) && result.channel_id !== webhook.channelId && (!result.guild_id || result.guild_id === webhook.guildId)
+            : result?.channel_id === threadId;
+        if (response.ok && expectedChannel && idPattern.test(result?.id)) return result;
+        if (response.ok || response.status >= 500 || response.status === 408) throw creating ? pendingPostError() : pendingError();
         const wait = Number(result?.retry_after ?? response.headers.get('retry-after'));
         if (response.status === 429 && attempt === 0 && wait > 0 && wait <= 5) {
             await delay(Math.ceil(wait * 1000));
             continue;
         }
-        if (images.length > 1 && (response.status === 413 || [30015, 40005, 50045].includes(result?.code))) {
+        if (!creating && images.length > 1 && (response.status === 413 || [30015, 40005, 50045].includes(result?.code))) {
             throw splitBatchError();
         }
-        throw new RequestError(response.status === 429 ? 429 : 422, sendError(response.status, result?.code), 'rejected');
+        const error = new RequestError(response.status === 429 ? 429 : 422, sendError(response.status, result?.code, creating), 'rejected');
+        if (creating) error.discordCode = result?.code;
+        throw error;
     }
 }
 
 function pendingError() {
     return new RequestError(409, 'Discord 的发送结果未确认。请先打开帖子查看，再决定是否重试。', 'pending');
+}
+
+function pendingPostError() {
+    return new RequestError(409, 'Discord 建帖结果未确认。请打开频道核对，确认还没有同名帖子后再试。', 'post-pending');
 }
 
 function splitBatchError() {
@@ -196,7 +216,7 @@ function failedImage(error) {
 
 async function saveTarget({ state, save }, body, fetchDiscord) {
     const { id, label, link, folder, webhookId, webhookUrl, webhookAlias } = body;
-    if (typeof label !== 'string' || !label.trim() || label.trim().length > 60) throw new RequestError(400, '请给帖子填一个 1–60 字的名称。');
+    if (typeof label !== 'string' || !label.trim() || label.trim().length > 100) throw new RequestError(400, '请给帖子填一个 1–100 字的名称。');
     if (folder && (!safeName(folder) || !folder.startsWith(folderPrefix) || folder === '柏宝绘_画师串')) throw new RequestError(400, '选中的角色目录无效。');
     const destination = parseThread(link);
     const previous = state.targets.find(target => target.id === id);
@@ -269,7 +289,7 @@ async function importTargets({ state, save }, { webhookId, entries }) {
             }
             if (state.targets.length + targets.length >= 50) throw new RequestError(400, '最多可保存 50 个帖子。');
             existing.add(destination.threadId);
-            targets.push({ id: newId(), label: label?.trim().slice(0, 60) || `帖子 · …${destination.threadId.slice(-6)}`,
+            targets.push({ id: newId(), label: label?.trim().slice(0, 100) || `帖子 · …${destination.threadId.slice(-6)}`,
                 folder: '', ...destination, webhookId });
         } catch (error) {
             if (!(error instanceof RequestError)) throw error;
@@ -281,6 +301,62 @@ async function importTargets({ state, save }, { webhookId, entries }) {
         await save();
     }
     return { ...publicSettings(state), selectedId: targets[0]?.id, added: targets.length, duplicates, errors };
+}
+
+async function createPost({ state, save }, body, fetchGallery, fetchDiscord) {
+    const { webhookId, stripMetadata, retryPending, title: postTitle = '', content: postContent = '', tags: tagIds = '', images: references = [] } = body;
+    const webhook = idPattern.test(webhookId) && state.webhooks[webhookId];
+    if (!webhook) throw new RequestError(400, '请先保存帖子所在频道的 Webhook。');
+    if (state.targets.length >= 50) throw new RequestError(400, '目标列表最多可保存 50 个帖子。请先移除一个目标。');
+    const title = postTitle.trim();
+    const content = postContent.trim();
+    const tags = [...new Set(tagIds.split(/[\s,，]+/).filter(Boolean))];
+    if (!title || title.length > 100) throw new RequestError(400, '请填写 1–100 字的帖子标题。');
+    if (content.length > 2000) throw new RequestError(400, '首楼正文最多 2000 字。');
+    if (tags.length > 5 || tags.some(tag => !idPattern.test(tag))) throw new RequestError(400, '请填写有效的标签 ID，每个帖子最多 5 个标签。');
+    if (!content && !references.length) throw new RequestError(400, '请填写首楼正文，或添加至少一张图片。');
+    if (references.length > maxAttachments) throw new RequestError(400, '首楼最多可附 10 张图片。');
+
+    const pending = state.pendingPosts ??= {};
+    const key = JSON.stringify([webhookId, title]);
+    const previouslyPending = pending[key];
+    if (previouslyPending && !retryPending) throw pendingPostError();
+
+    const images = [];
+    let bytes = 0;
+    for (const reference of references) {
+        const image = await prepareImage(fetchGallery, reference, stripMetadata !== false);
+        bytes += image.bytes.length;
+        if (bytes > maxBatchBytes) throw new RequestError(413, '首楼附件总大小超过限制。请减少首楼图片数量，其余图片可在建帖后回复。');
+        images.push(image);
+    }
+    const id = newId();
+    const payload = { thread_name: title };
+    if (content) payload.content = content;
+    if (tags.length) payload.applied_tags = tags;
+    pending[key] = true;
+    await save();
+
+    let message;
+    try {
+        message = await executeWebhook(webhook, { payload, images }, fetchDiscord);
+    } catch (error) {
+        if (error.code !== 'rejected') throw pendingPostError();
+        if (!previouslyPending) delete pending[key];
+        await save();
+        throw error;
+    }
+    const target = { id, label: title, folder: '', guildId: webhook.guildId, threadId: message.channel_id, webhookId };
+    const link = `https://discord.com/channels/${target.guildId}/${target.threadId}`;
+    delete pending[key];
+    state.targets.push(target);
+    for (const image of images) state.receipts[`${target.threadId}:${image.hash}`] = { messageId: message.id };
+    try {
+        await save();
+    } catch {
+        throw Object.assign(new RequestError(500, 'Discord 帖子已创建，本浏览器保存失败。打开新帖后可复制链接，再用「添加帖子」保存。', 'post-not-saved'), { link });
+    }
+    return { ...publicSettings(state), selectedId: id, link };
 }
 
 async function deleteTarget({ state, save }, id) {
@@ -331,7 +407,8 @@ async function sendImages({ state, save }, body, references, fetchGallery, fetch
     await save();
     let messageId;
     try {
-        messageId = await postImages(target, webhook, [...pending.values()].map(entry => entry.image), fetchDiscord);
+        const images = [...pending.values()].map(entry => entry.image);
+        ({ id: messageId } = await executeWebhook(webhook, { threadId: target.threadId, images }, fetchDiscord));
     } catch (error) {
         const rejected = error instanceof RequestError && ['rejected', 'split-batch'].includes(error.code);
         if (rejected) {
@@ -399,6 +476,7 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         saveWebhook: body => write(context => saveWebhook(context, body, fetchDiscord)),
         deleteWebhook: id => write(context => deleteWebhook(context, id)),
         importTargets: body => write(context => importTargets(context, body)),
+        createPost: body => write(context => createPost(context, body, fetchGallery, fetchDiscord)),
         async findUploaded(items) {
             const { receipts } = read();
             const sentThreads = new Set(Object.keys(receipts).filter(key => receipts[key].messageId).map(key => key.split(':', 1)[0]));
