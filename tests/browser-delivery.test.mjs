@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createBrowserDelivery } from '../browser-delivery.js';
+import { createBrowserDelivery, galleryImagePath } from '../browser-delivery.js';
 
 const guild = '111111111111111111';
 const channel = '222222222222222222';
@@ -62,4 +62,58 @@ test('browser reuses a named Webhook and identifies uploaded images per destinat
     await reopened.deleteTarget(targetB.id);
     assert.equal(reopened.getSettings().webhooks[0].alias, '画廊');
     assert.deepEqual((await reopened.deleteWebhook(webhookId)).webhooks, []);
+});
+
+test('new forum posts use the full title as the saved label and track first-post attachments', async () => {
+    const values = new Map();
+    const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
+    const original = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lR0AAAAASUVORK5CYII=', 'base64');
+    const title = '长标题'.repeat(30);
+    const tag = '777777777777777777';
+    const image = { src: 'fixture', folder: '柏宝绘_测试', fileName: '首楼 #1.png' };
+    const payloads = [];
+    let mode = 'ok';
+    const connect = () => createBrowserDelivery({
+        account: 'fixture', storage, fetchGallery: async () => new Response(original),
+        async fetchDiscord(url, options) {
+            if (url === webhookUrl) return Response.json({ id: webhookId, name: 'Discord name', guild_id: guild, channel_id: channel, type: 1 });
+            assert.equal(url, webhookUrl + '?wait=true');
+            assert.equal(options.method, 'POST');
+            const payload = JSON.parse(options.body.get('payload_json'));
+            const file = options.body.get('files[0]');
+            assert.equal(file?.name, image.fileName);
+            payloads.push(payload);
+            if (mode === 'tag') return Response.json({ code: 40067 }, { status: 400 });
+            if (mode === 'unknown') throw new TypeError('fixture connection dropped');
+            return Response.json({ id: '666666666666666666', channel_id: firstId });
+        },
+    });
+    const delivery = connect();
+    await delivery.saveWebhook({ webhookUrl });
+    const data = { webhookId, title, images: [image] };
+    await assert.rejects(delivery.createPost({ webhookId, title }), { status: 400 });
+    mode = 'tag';
+    await assert.rejects(delivery.createPost(data), { status: 422, discordCode: 40067 });
+    assert.equal(delivery.getSettings().targets.length, 0);
+    mode = 'unknown';
+    await assert.rejects(delivery.createPost({ ...data, tags: tag }), { code: 'post-pending' });
+    const reopened = connect();
+    mode = 'ok';
+    await assert.rejects(reopened.createPost({ ...data, tags: tag }), { code: 'post-pending' });
+    assert.equal(payloads.length, 2);
+    const result = await reopened.createPost({ ...data, tags: tag, retryPending: true });
+    assert.deepEqual(payloads[2], { thread_name: title, applied_tags: [tag], allowed_mentions: { parse: [] } });
+    assert.equal(result.link, first);
+    assert.equal(result.targets[0].label, title);
+    assert.equal(result.targets[0].id, result.selectedId);
+    assert.deepEqual([...(await reopened.findUploaded([{ image, target: result.targets[0] }])).uploaded], ['fixture']);
+});
+
+test('eligible gallery paths retain literal image names for deletion and reject external paths', () => {
+    assert.equal(galleryImagePath('柏宝绘_测试', '首楼 #1.png', false), 'user/images/柏宝绘_测试/首楼 #1.png');
+    assert.equal(galleryImagePath('柏宝绘_测试', '首楼 #1.png'), '/user/images/%E6%9F%8F%E5%AE%9D%E7%BB%98_%E6%B5%8B%E8%AF%95/%E9%A6%96%E6%A5%BC%20%231.png');
+    for (const folder of ['柏宝绘_画师串', '柏宝绘_试/../test', 'other']) {
+        assert.throws(() => galleryImagePath(folder, 'image.png', false), { status: 400 });
+    }
+    assert.throws(() => galleryImagePath('柏宝绘_测试', '..\\image.png', false), { status: 400 });
 });
