@@ -14,6 +14,9 @@ export const info = {
 const idPattern = /^\d{17,20}$/;
 const imageTypes = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
 const maxImageBytes = 20 * 1024 * 1024;
+const maxAttachments = 10;
+// Leave room for multipart headers below Discord's 25 MiB request limit.
+const maxBatchBytes = 25 * 1024 * 1024 - 32 * 1024;
 const discordHosts = new Set(['discord.com', 'www.discord.com', 'discordapp.com', 'ptb.discord.com', 'canary.discord.com']);
 const apiBase = 'https://discord.com/api/v10/webhooks';
 const folderPrefix = '柏宝绘_';
@@ -145,18 +148,20 @@ async function verifyWebhook(input, fetchDiscord) {
 
 function sendError(status, discordCode) {
     if (status === 429) return 'Discord 限流，请稍后再试。';
-    if (status === 413 || discordCode === 40005) return '图片超过目标 Discord 频道允许的附件大小。';
+    if (status === 413 || [40005, 50045].includes(discordCode)) return '图片超过目标 Discord 频道允许的附件大小。';
     if ([401, 404].includes(status) && discordCode === 10015) return 'Webhook 已失效，请编辑帖子并更换 Webhook。';
     if ([400, 403, 404].includes(status)) return 'Discord 拒绝发帖，请检查帖子是否存在、是否锁定，以及 Webhook 是否属于该帖子所在的频道。';
     return `Discord 拒绝了这次上传（HTTP ${status}）。`;
 }
 
-async function postImage(target, webhook, image, fileName, fetchDiscord) {
+async function postImages(target, webhook, images, fetchDiscord) {
     const endpoint = `${webhookEndpoint(webhook)}?wait=true&thread_id=${target.threadId}`;
     for (let attempt = 0; attempt < 2; attempt++) {
         const form = new FormData();
         form.set('payload_json', JSON.stringify({ allowed_mentions: { parse: [] } }));
-        form.set('files[0]', new Blob([image.bytes], { type: image.mime }), fileName);
+        images.forEach(({ bytes, mime, fileName }, index) => {
+            form.set(`files[${index}]`, new Blob([bytes], { type: mime }), fileName);
+        });
         const response = await fetchDiscord(endpoint, { method: 'POST', body: form, redirect: 'error', signal: AbortSignal.timeout(45_000) });
         const result = await response.json().catch(() => null);
         if (response.ok && idPattern.test(result?.id) && result.channel_id === target.threadId) return result.id;
@@ -166,12 +171,37 @@ async function postImage(target, webhook, image, fileName, fetchDiscord) {
             await delay(Math.ceil(wait * 1000));
             continue;
         }
+        if (images.length > 1 && (response.status === 413 || [30015, 40005, 50045].includes(result?.code))) {
+            throw splitBatchError();
+        }
         throw new RequestError(response.status === 429 ? 429 : 422, sendError(response.status, result?.code), 'rejected');
     }
 }
 
 function pendingError() {
     return new RequestError(409, 'Discord 的发送结果未确认。请先打开帖子查看，再决定是否重试。', 'pending');
+}
+
+function splitBatchError() {
+    return new RequestError(413, '这条评论的附件超过 Discord 限制，需要拆成多条发送。', 'split-batch');
+}
+
+async function prepareImage(userImages, reference, stripMetadata) {
+    const { folder, fileName } = reference ?? {};
+    const image = await readGalleryImage(userImages, folder, fileName);
+    if (stripMetadata) {
+        try {
+            image.bytes = stripGenerationMetadata(image.bytes, image.mime);
+        } catch (error) {
+            if (!(error instanceof SyntaxError)) throw error;
+            throw new RequestError(415, '这张图的文件结构无法无损清理参数，附件未发送。若确定可以发送原文件，请取消勾选后重试。');
+        }
+    }
+    return { ...image, fileName };
+}
+
+function failedImage(error) {
+    return { error: error.message, code: error.code, httpStatus: error.status };
 }
 
 export async function init(router, {
@@ -243,40 +273,81 @@ export async function init(router, {
         return publicSettings(state);
     });
 
-    route('post', '/send', async ({ request, state, save }) => {
-        const { targetId, threadId, folder, fileName, retryPending, stripMetadata } = request.body ?? {};
+    async function sendImages({ request, state, save }, references) {
+        const { targetId, threadId, retryPending, stripMetadata } = request.body ?? {};
         const target = state.targets.find(item => item.id === targetId && item.threadId === threadId);
         if (!target) throw new RequestError(409, '目标帖子配置已变更，请刷新后重新选择。');
         const webhook = state.webhooks[target.webhookId];
         if (!webhook) throw new RequestError(400, '请先为目标帖子配置 Webhook。');
-        const image = await readGalleryImage(request.user.directories.userImages, folder, fileName);
-        if (stripMetadata !== false) {
+        const messageLink = messageId => `https://discord.com/channels/${target.guildId}/${target.threadId}/${messageId}`;
+        const results = [];
+        const pending = new Map();
+        let bytes = 0;
+        for (const [index, reference] of references.entries()) {
+            let image;
             try {
-                image.bytes = stripGenerationMetadata(image.bytes, image.mime);
+                image = await prepareImage(request.user.directories.userImages, reference, stripMetadata !== false);
             } catch (error) {
-                if (!(error instanceof SyntaxError)) throw error;
-                throw new RequestError(415, '这张图的文件结构无法无损清理参数，附件未发送。若确定可以发送原文件，请取消勾选后重试。');
+                if (!(error instanceof RequestError)) throw error;
+                results[index] = failedImage(error);
+                continue;
+            }
+            const hash = createHash('sha256').update(image.bytes).digest('hex');
+            const key = `${target.threadId}:${hash}`;
+            const receipt = state.receipts[key];
+            if (receipt?.messageId) {
+                results[index] = { status: 'duplicate', link: messageLink(receipt.messageId) };
+            } else if (receipt && retryPending !== true) {
+                results[index] = failedImage(pendingError());
+            } else if (pending.has(key)) {
+                pending.get(key).indices.push(index);
+            } else {
+                bytes += image.bytes.length;
+                if (bytes > maxBatchBytes) throw splitBatchError();
+                pending.set(key, { image, receipt, indices: [index] });
             }
         }
-        const hash = createHash('sha256').update(image.bytes).digest('hex');
-        const key = `${target.threadId}:${hash}`;
-        const receipt = state.receipts[key];
-        const messageLink = messageId => `https://discord.com/channels/${target.guildId}/${target.threadId}/${messageId}`;
-        if (receipt?.messageId) return { status: 'duplicate', link: messageLink(receipt.messageId) };
-        if (receipt && retryPending !== true) throw pendingError();
-        state.receipts[key] = { pending: true };
+        if (!pending.size) return results;
+        for (const key of pending.keys()) state.receipts[key] = { pending: true };
         await save();
         let messageId;
         try {
-            messageId = await postImage(target, webhook, image, fileName, fetchDiscord);
+            messageId = await postImages(target, webhook, [...pending.values()].map(entry => entry.image), fetchDiscord);
         } catch (error) {
-            if (!(error instanceof RequestError) || error.code !== 'rejected') throw pendingError();
-            if (!receipt) delete state.receipts[key];
-            await save();
-            throw error;
+            const rejected = error instanceof RequestError && ['rejected', 'split-batch'].includes(error.code);
+            if (rejected) {
+                for (const [key, { receipt }] of pending) {
+                    if (!receipt) delete state.receipts[key];
+                }
+                await save();
+                if (error.code === 'split-batch') throw error;
+            }
+            const failure = failedImage(rejected ? error : pendingError());
+            for (const { indices } of pending.values()) {
+                for (const index of indices) results[index] = failure;
+            }
+            return results;
         }
-        state.receipts[key] = { messageId };
+        for (const [key, { indices }] of pending) {
+            state.receipts[key] = { messageId };
+            for (const [position, index] of indices.entries()) {
+                results[index] = { status: position === 0 ? 'sent' : 'duplicate', link: messageLink(messageId) };
+            }
+        }
         await save().catch(() => { throw pendingError(); });
-        return { status: 'sent', link: messageLink(messageId) };
+        return results;
+    }
+
+    route('post', '/send', async context => {
+        const [result] = await sendImages(context, [context.request.body]);
+        if (result.error) throw new RequestError(result.httpStatus, result.error, result.code);
+        return result;
+    });
+
+    route('post', '/send-batch', async context => {
+        const references = context.request.body?.images;
+        if (!Array.isArray(references) || !references.length) throw new RequestError(400, '请选择要一起发送的图片。');
+        if (references.length > maxAttachments) throw splitBatchError();
+        return { results: await sendImages(context, references) };
     });
 }

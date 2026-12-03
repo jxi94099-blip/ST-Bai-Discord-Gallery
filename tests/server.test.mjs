@@ -5,11 +5,12 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { init } from '../server/bai-discord/index.mjs';
 
-const ids = { hook: '111111111111111111', guild: '222222222222222222', parent: '333333333333333333', thread: '444444444444444444', other: '555555555555555555', message: '666666666666666666' };
+const ids = { hook: '111111111111111111', guild: '222222222222222222', parent: '333333333333333333', thread: '444444444444444444', other: '555555555555555555', message: '666666666666666666', batch: '777777777777777777' };
 const token = 'fixture-only-token-not-a-real-discord-credential';
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==', 'base64');
+const red = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z6D0HwAFRAIhkOgwuQAAAABJRU5ErkJggg==', 'base64');
 
-test('saves redacted routes, sends attachments, and prevents duplicates after uncertain responses', async t => {
+test('sends individual and grouped replies, persists receipts, and safely splits rejected batches', async t => {
     const directory = await mkdtemp(fileURLToPath(new URL('./.fixture-', import.meta.url)));
     t.after(() => rm(directory, { recursive: true, force: true }));
     const user = { directories: { root: join(directory, 'user'), userImages: join(directory, 'user', 'images') } };
@@ -24,6 +25,7 @@ test('saves redacted routes, sends attachments, and prevents duplicates after un
     text.copy(chunk, 8);
     const rawImage = Buffer.concat([png.subarray(0, -12), chunk, png.subarray(-12)]);
     await writeFile(join(user.directories.userImages, folder, '带参数.png'), rawImage);
+    await writeFile(join(user.directories.userImages, folder, '红色.png'), red);
     await writeFile(join(user.directories.userImages, folder, '伪装.png'), 'invalid');
     const routes = new Map();
     const methods = ['get', 'post', 'delete'];
@@ -31,6 +33,7 @@ test('saves redacted routes, sends attachments, and prevents duplicates after un
     let calls = 0;
     let verified = 0;
     let failure;
+    const posts = [];
     const fetchDiscord = async (url, options) => {
         const parsed = new URL(url);
         assert.equal(parsed.origin, 'https://discord.com');
@@ -43,12 +46,15 @@ test('saves redacted routes, sends attachments, and prevents duplicates after un
         calls++;
         const thread = parsed.searchParams.get('thread_id');
         assert.equal(parsed.searchParams.get('wait'), 'true');
-        assert.ok([ids.thread, ids.other].includes(thread));
-        const attachment = options.body.get('files[0]');
-        assert.ok(['示例.png', '带参数.png'].includes(attachment.name));
-        assert.equal(attachment.type, 'image/png');
-        const expected = calls === 5 ? rawImage : png;
-        assert.deepEqual(Buffer.from(await attachment.arrayBuffer()), expected);
+        assert.ok([ids.thread, ids.other, ids.batch].includes(thread));
+        const attachments = [...options.body.entries()].filter(([name]) => name.startsWith('files['));
+        posts.push(attachments.map(([, file]) => file.name));
+        for (const [index, [name, attachment]] of attachments.entries()) {
+            assert.equal(name, `files[${index}]`);
+            assert.equal(attachment.type, 'image/png');
+            const expected = { '示例.png': png, '带参数.png': rawImage, '红色.png': red }[attachment.name];
+            assert.deepEqual(Buffer.from(await attachment.arrayBuffer()), expected);
+        }
         if (failure) return Response.json({ code: 0 }, { status: failure });
         return Response.json({ id: ids.message, channel_id: thread });
     };
@@ -101,6 +107,35 @@ test('saves redacted routes, sends attachments, and prevents duplicates after un
     assert.equal((await call('post', '/send', { ...attachment, fileName: '带参数.png' })).data.status, 'duplicate');
     assert.equal((await call('post', '/send', { ...attachment, fileName: '带参数.png', stripMetadata: false })).data.status, 'sent');
     assert.equal(calls, 5);
+
+    const third = await call('post', '/targets', { label: '合并帖', link: `https://discord.com/channels/${ids.guild}/${ids.batch}`, webhookId: ids.hook });
+    const batch = {
+        targetId: third.data.selectedId,
+        threadId: ids.batch,
+        images: ['示例.png', '伪装.png', '红色.png', '带参数.png'].map(fileName => ({ folder, fileName })),
+    };
+    const tooMany = await call('post', '/send-batch', { ...batch, images: Array(11).fill(batch.images[0]) });
+    assert.equal(tooMany.data.code, 'split-batch');
+    assert.equal(calls, 5);
+
+    failure = 413;
+    assert.equal((await call('post', '/send-batch', batch)).data.code, 'split-batch');
+    assert.equal(calls, 6);
+    failure = 502;
+    const uncertain = await call('post', '/send-batch', batch);
+    assert.deepEqual(uncertain.data.results.map(item => item.code ?? item.httpStatus), ['pending', 415, 'pending', 'pending']);
+    assert.equal(calls, 7);
+    failure = undefined;
+    assert.equal((await call('post', '/send-batch', batch)).data.results[0].code, 'pending');
+    assert.equal(calls, 7);
+    const together = await call('post', '/send-batch', { ...batch, retryPending: true });
+    assert.deepEqual(together.data.results.map(item => item.status ?? item.httpStatus), ['sent', 415, 'sent', 'duplicate']);
+    assert.equal(together.data.results[0].link, together.data.results[2].link);
+    assert.equal(calls, 8);
+    assert.deepEqual(posts.slice(0, 5).map(post => post.length), [1, 1, 1, 1, 1]);
+    assert.deepEqual(posts.slice(5), Array(3).fill(['示例.png', '红色.png']));
+
+    await call('delete', '/targets/:id', null, user, { id: third.data.selectedId });
 
     await call('delete', '/targets/:id', null, user, { id: first.data.selectedId });
     assert.equal((await call('get', '/settings')).data.webhooks.length, 1);

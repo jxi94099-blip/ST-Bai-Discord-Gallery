@@ -3,6 +3,7 @@ const folderPrefix = '柏宝绘_';
 const previewFolder = '柏宝绘_画师串';
 const pageSize = 36;
 const selectionLimit = 60;
+const maxAttachments = 10;
 const autoTarget = '@auto';
 const threadLink = target => `https://discord.com/channels/${target.guildId}/${target.threadId}`;
 const roleName = folder => folder.slice(folderPrefix.length) || '未命名角色';
@@ -89,6 +90,27 @@ async function fetchGallery() {
         });
     }
     return { groups, images, failed };
+}
+
+function groupByThread(items) {
+    const destinations = new Map();
+    for (const item of items) {
+        const { threadId } = item.target;
+        if (!destinations.has(threadId)) destinations.set(threadId, []);
+        destinations.get(threadId).push(item);
+    }
+    return destinations;
+}
+
+function makeBatches(items, together) {
+    if (!together) return items.map(item => [item]);
+    const batches = [];
+    for (const threadItems of groupByThread(items).values()) {
+        for (let start = 0; start < threadItems.length; start += maxAttachments) {
+            batches.push(threadItems.slice(start, start + maxAttachments));
+        }
+    }
+    return batches;
 }
 
 export async function mount() {
@@ -316,24 +338,25 @@ export async function mount() {
             const names = [...new Set(missing.map(item => item.image.role))];
             return showMessage(refs.notice, `这些角色还没配置唯一的帖子：${names.join('、')}。请添加对应帖子，或为本次上传手动选择一个帖子。`, 'warning');
         }
-        const destinations = new Map();
-        for (const { target } of items) {
-            const entry = destinations.get(target.threadId) ?? { target, total: 0 };
-            entry.total++;
-            destinations.set(target.threadId, entry);
-        }
-        refs.confirmList.replaceChildren(...[...destinations.values()].map(({ target, total }) => {
+        refs.confirmList.replaceChildren(...[...groupByThread(items).values()].map(threadItems => {
+            const { target } = threadItems[0];
             const item = make('li');
-            item.append(link(target.label, threadLink(target)), make('span', '', `${total} 张`));
+            item.append(link(target.label, threadLink(target)), make('span', '', `${threadItems.length} 张`));
             return item;
         }));
         refs.confirmText.textContent = retry ? '如果已在帖子里看到这张图，请返回。确认帖子里没有这张图后，可以重试。' : '下面的图片会作为回复发到对应的 Discord 帖子。';
         refs.confirmButton.textContent = retry ? '确认重试' : `上传 ${items.length} 张`;
+        refs.deliveryMode.hidden = retry || items.length < 2;
+        refs.batchHint.hidden = !usesBatchMode();
         refs.metadataOption.hidden = retry;
         refs.stripMetadata.checked = retry ? items[0].stripMetadata : true;
         state.draft = { items, retry };
         dialogs.confirm.returnValue = '';
         dialogs.confirm.showModal();
+    }
+
+    function usesBatchMode() {
+        return !refs.deliveryMode.hidden && refs.confirmForm.elements.deliveryMode.value === 'batch';
     }
 
     function planned() {
@@ -372,40 +395,61 @@ export async function mount() {
         renderResults();
     }
 
-    async function upload({ items, retry, stripMetadata }) {
+    async function upload({ items, retry, stripMetadata, together }) {
         if (state.sending) return;
         state.results = retry ? state.results.filter(item => item !== items[0]) : [];
         setSending(true);
         let successful = 0;
         let duplicates = 0;
+        let completed = 0;
         let stopped = false;
+        const replies = new Set();
+        const batches = makeBatches(items, together);
         try {
-            for (const [index, item] of items.entries()) {
-                const { target, image } = item;
-                showMessage(refs.notice, `正在处理 ${index + 1} / ${items.length} · ${target.label}`);
+            for (let index = 0; index < batches.length && !stopped; index++) {
+                const batch = batches[index];
+                const { target } = batch[0];
+                const range = batch.length === 1 ? `${completed + 1}` : `${completed + 1}–${completed + batch.length}`;
+                showMessage(refs.notice, `正在处理 ${range} / ${items.length} · ${target.label}`);
+                const images = batch.map(({ image }) => ({ folder: image.folder, fileName: image.fileName }));
+                const destination = { targetId: target.id, threadId: target.threadId, retryPending: retry, stripMetadata };
+                let results;
                 try {
-                    const result = await request(`${apiRoot}/send`, {
-                        method: 'POST',
-                        data: { targetId: target.id, threadId: target.threadId, folder: image.folder, fileName: image.fileName, retryPending: retry, stripMetadata },
-                    });
-                    if (result.status === 'duplicate') duplicates++;
-                    else successful++;
-                    state.selected.delete(image.src);
-                    state.results.unshift({ ...item, ...result });
-                } catch (error) {
-                    state.results.unshift({ ...item, stripMetadata, error: niceError(error), pending: error.code === 'pending' });
-                    if (error.code !== 'pending' && (error.name === 'TimeoutError' || error instanceof TypeError || error.status === 429)) {
-                        stopped = true;
-                        break;
+                    if (batch.length === 1) {
+                        results = [await request(`${apiRoot}/send`, { method: 'POST', data: { ...destination, ...images[0] } })];
+                    } else {
+                        ({ results } = await request(`${apiRoot}/send-batch`, { method: 'POST', data: { ...destination, images } }));
                     }
+                    if (!Array.isArray(results) || results.length !== batch.length) throw new Error('酒馆返回的上传结果不完整，请打开帖子核对。');
+                } catch (error) {
+                    if (error.code === 'split-batch' && batch.length > 1) {
+                        const middle = Math.ceil(batch.length / 2);
+                        batches.splice(index, 1, batch.slice(0, middle), batch.slice(middle));
+                        index--;
+                        continue;
+                    }
+                    results = batch.map(() => ({ error: niceError(error), code: error.code, httpStatus: error.status }));
+                    stopped = error.name === 'TimeoutError' || error instanceof TypeError;
                 }
+                results.forEach((result, position) => {
+                    const item = batch[position];
+                    if (result.status === 'duplicate') duplicates++;
+                    if (result.status === 'sent') {
+                        successful++;
+                        replies.add(result.link);
+                    }
+                    if (result.status) state.selected.delete(item.image.src);
+                    state.results.unshift({ ...item, ...result, stripMetadata, pending: result.code === 'pending' });
+                    if (result.httpStatus === 429) stopped = true;
+                });
+                completed += batch.length;
                 renderSelection();
                 renderResults();
             }
         } finally {
             setSending(false);
             const failed = items.length - successful - duplicates;
-            const summary = [successful && `已发送 ${successful} 张`, duplicates && `已发过 ${duplicates} 张`, failed && `${failed} 张未完成${stopped ? '，其余图片仍保留在选择列表' : ''}`].filter(Boolean).join(' · ');
+            const summary = [successful && `已发送 ${successful} 张，${replies.size} 条评论`, duplicates && `已发过 ${duplicates} 张`, failed && `${failed} 张未完成${stopped ? '，其余图片仍保留在选择列表' : ''}`].filter(Boolean).join(' · ');
             showMessage(refs.notice, summary, failed ? 'warning' : 'success');
         }
     }
@@ -437,8 +481,9 @@ export async function mount() {
     });
     actions['preview-select'].addEventListener('click', () => toggleImage(state.preview));
     actions.review.addEventListener('click', () => review(planned()));
+    refs.deliveryMode.addEventListener('change', () => { refs.batchHint.hidden = !usesBatchMode(); });
     dialogs.confirm.addEventListener('close', () => {
-        if (dialogs.confirm.returnValue === 'send' && state.draft) void upload({ ...state.draft, stripMetadata: refs.stripMetadata.checked });
+        if (dialogs.confirm.returnValue === 'send' && state.draft) void upload({ ...state.draft, stripMetadata: refs.stripMetadata.checked, together: usesBatchMode() });
         state.draft = null;
     });
 

@@ -70,6 +70,14 @@
   <p class="bd-muted" data-ref="confirmText"></p>
   <ul class="bd-destination-list" data-ref="confirmList"></ul>
   <form method="dialog" data-ref="confirmForm" class="bd-form-actions">
+    <fieldset class="bd-delivery-mode" data-ref="deliveryMode">
+      <legend>评论发送方式</legend>
+      <div class="bd-mode-options">
+        <label class="bd-privacy"><input type="radio" name="deliveryMode" value="single" checked><span>逐张发送<span class="bd-muted">按选图顺序，每张图一条评论。</span></span></label>
+        <label class="bd-privacy"><input type="radio" name="deliveryMode" value="batch"><span>合并发送<span class="bd-muted">同一帖子里的图片尽量发在一条评论。</span></span></label>
+      </div>
+      <p class="bd-muted" data-ref="batchHint" hidden>每条评论最多 10 张。达到 Discord 的附件限制时会自动分成多条。</p>
+    </fieldset>
     <label class="bd-privacy" data-ref="metadataOption">
       <input type="checkbox" data-ref="stripMetadata" checked aria-describedby="bd-metadata-help">
       <span>移除生图参数<span class="bd-muted" id="bd-metadata-help">清理附件里的提示词和工作流等元数据，保留画质。</span></span>
