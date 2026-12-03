@@ -191,6 +191,7 @@
 .bd-notice { border-left: 2px solid var(--bd-accent); background: var(--bd-bg); padding: 7px 9px; margin-top: 12px !important; border-radius: 4px; font-size: 13px; overflow-wrap: anywhere; }
 .bd-notice[data-tone='warning'] { color: var(--bd-warning); border-color: var(--bd-warning); }
 .bd-notice[data-tone='success'] { color: var(--bd-success); border-color: var(--bd-success); }
+.bd .bd-server-install { margin-top: 9px; }
 .bd-results { margin-top: 17px; border-top: 1px solid var(--bd-line); padding-top: 16px; }
 .bd-results ul, .bd-destination-list { list-style: none; padding: 0; }
 .bd-results li { border-bottom: 1px solid var(--bd-line); padding-block: 7px; overflow-wrap: anywhere; display: flex; flex-wrap: wrap; gap: 2px 9px; align-items: center; font-size: 13px; }

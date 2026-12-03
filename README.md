@@ -4,10 +4,19 @@
 
 ## 安装
 
-本扩展由一个界面扩展和一个服务端插件组成。
+本扩展包含酒馆界面和上传服务端。
 
-- **通过仓库网址安装界面扩展**。在 SillyTavern 的「扩展 → 安装扩展」粘贴本仓库地址。服务端组件在 `server/bai-discord`，解压完整安装包后按下表复制并重启酒馆。
-- **下载完整安装包**。可下载 [1.2.0 ZIP](downloads/st-bai-discord-gallery-1.2.0.zip?raw=true)。以下路径以 SillyTavern 安装目录为起点。
+### Windows 一键安装服务端
+
+1. 界面扩展从酒馆「扩展 → 安装扩展」安装，地址是 [项目仓库](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery)。已安装的用户可以在酒馆更新扩展。
+2. 下载并解压 [1.3.0 完整安装包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-1.3.0.zip?raw=true)，在运行酒馆的电脑上双击 `Install-Server.cmd`。如果提示选择目录，粘贴包含 `server.js` 的酒馆根目录。
+3. 看到安装成功后，重启酒馆，再从魔法棒菜单打开「柏宝绘 · 图库投递」。
+
+安装器也随 GitHub 扩展一同安装。可在已安装的扩展文件夹直接双击 `Install-Server.cmd`，它会自动定位酒馆根目录。安装器复制服务端程序并开启 `enableServerPlugins`。如果要修改现有 `config.yaml`，它会先备份该文件。原有的帖子、发送记录和 Webhook 配置保存在 `plugins/bai-discord/data`，升级后可以继续使用。
+
+### 手动安装
+
+以下路径以 SillyTavern 安装目录为起点。也可以运行 `node install-server.cjs "酒馆根目录"` 安装服务端，界面仍可在酒馆中安装。
 
 | 安装包内目录 | 复制后的目录 |
 | --- | --- |

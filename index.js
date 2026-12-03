@@ -20,8 +20,8 @@ async function request(path, { method = 'GET', data, signal } = {}) {
     });
     const body = await response.json().catch(() => null);
     if (response.ok && body !== null) return body;
-    const message = response.status === 404 && !body && path.startsWith(apiRoot)
-        ? '酒馆投递后端尚未启用。请安装服务端插件、开启 enableServerPlugins，然后重启酒馆。'
+    const message = response.status === 404 && path === `${apiRoot}/settings`
+        ? '酒馆投递后端尚未启用。下载并运行一键安装器后，重启酒馆。'
         : body?.error ?? `酒馆请求失败（HTTP ${response.status}）。`;
     throw Object.assign(new Error(message), { code: body?.code, status: response.status });
 }
@@ -267,6 +267,7 @@ export async function mount() {
             state.webhooks = settings.value.webhooks;
             state.settingsIssue = '';
         } else state.settingsIssue = niceError(settings.reason);
+        refs.serverInstall.hidden = settings.status !== 'rejected' || settings.reason.status !== 404;
         showMessage(refs.notice, state.settingsIssue, 'warning');
         renderGallery();
         renderTargets();
