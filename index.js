@@ -1,7 +1,7 @@
 import { connectBrowserDelivery, galleryImagePath } from './browser-delivery.js';
 import { attachedRole, explicitRoleTarget, galleryRoles, gallerySource, matchingRole, matchingRoleTarget, matchingTarget, previewFolder, roleName } from './role-routing.js';
 import { importStarmapChatImages, importStarmapFiles } from './starmap-gallery.js';
-import { addMarks, clearMarks, collectTrackedMarks, marksFor, planMarkedBatch, trackRole } from './marked-queues.js';
+import { addMarks, cancelDisabledCleanup, clearMarks, collectTrackedMarks, forgetCleanup, marksFor, planMarkedBatch, readyForCleanup, rememberSentForCleanup, removeTrackedRule, trackRole } from './marked-queues.js';
 
 const legacyApi = '/api/plugins/bai-discord';
 const pageSize = 36;
@@ -713,6 +713,7 @@ export async function mount() {
             try {
                 await delivery.withMarkedQueues((queues, save) => {
                     for (const queue of queues) queue.images = queue.images.filter(image => !deletedPaths.has(image.src));
+                    forgetCleanup(queues, deletedPaths);
                     save(queues);
                     state.marked = queues;
                 });
@@ -1426,16 +1427,29 @@ export async function mount() {
             const option = [...markedFields.source.options].find(item => item.value === rule.source);
             const title = `${rule.role} · ${option?.textContent ?? rule.source}`;
             const row = make('li');
+            const controls = make('div', 'bd-marked-rule-controls');
+            const label = make('label', 'bd-muted');
+            const cleanup = make('input', 'bd-checkbox');
+            cleanup.type = 'checkbox';
+            cleanup.checked = rule.deleteAfterSend === true;
+            cleanup.disabled = state.queueBusy;
+            cleanup.setAttribute('aria-label', `${title}，发送成功后删除酒馆原图`);
+            const checkmark = make('span', 'bd-checkmark');
+            checkmark.setAttribute('aria-hidden', 'true');
+            label.append(cleanup, checkmark, make('span', '', '发送后删除原图'));
+            cleanup.addEventListener('change', () => void changeMarkedQueue('rule-delete', { ...rule, deleteAfterSend: cleanup.checked }));
             const remove = make('button', 'bd-text', '移除');
             remove.type = 'button';
             remove.disabled = state.queueBusy;
             remove.setAttribute('aria-label', `移除追踪规则 ${title}`);
             remove.addEventListener('click', () => void changeMarkedQueue('remove-rule', rule));
-            row.append(make('span', '', title), remove);
+            controls.append(label, remove);
+            row.append(make('span', '', title), controls);
             return row;
         });
         refs.markedRules.replaceChildren(...rules);
         refs.markedRules.hidden = !rules.length;
+        refs.markedDeleteHelp.hidden = !queue?.rules.some(rule => rule.deleteAfterSend);
         const rows = availableMarkedTargets().flatMap(item => {
             const listed = markedQueue(state.marked, item);
             if (!listed) return [];
@@ -1454,7 +1468,8 @@ export async function mount() {
         });
         refs.markedOverview.replaceChildren(...rows);
         refs.markedOverview.hidden = !rows.length;
-        refs.markedTracking.textContent = `${count} / ${maxAttachments} 张待发`;
+        const awaitingCleanup = queue?.cleanup?.length ?? 0;
+        refs.markedTracking.textContent = `${count} / ${maxAttachments} 张待发${awaitingCleanup ? ` · ${awaitingCleanup} 张待清理` : ''}`;
         markedFields.enabled.checked = queue?.enabled === true;
         for (const field of [markedFields.targetId, markedFields.source, markedFields.enabled]) field.disabled = state.queueBusy;
         dropdownPickers.get(markedFields.targetId)?.sync();
@@ -1481,7 +1496,7 @@ export async function mount() {
         dialogs.marked.showModal();
     }
 
-    async function changeMarkedQueue(action, ruleToRemove) {
+    async function changeMarkedQueue(action, changedRule) {
         const target = markedTarget();
         if (state.queueBusy || !target) return;
         const role = markedFields.role.value;
@@ -1515,8 +1530,14 @@ export async function mount() {
                         if (failed) throw new Error('角色图库尚未完整读取，请稍后重新开启追踪。');
                         message = trackRole(queue, role, source, images) ? `已开始追踪 ${role} 的新图。` : '已在追踪这个角色和图片来源。';
                     } else if (action === 'remove-rule') {
-                        queue.rules = queue.rules.filter(rule => rule.role !== ruleToRemove.role || rule.source !== ruleToRemove.source);
+                        removeTrackedRule(queue, changedRule);
                         message = '已移除追踪规则，已经标记的图片仍在队列里。';
+                    } else if (action === 'rule-delete') {
+                        const rule = queue.rules.find(item => item.role === changedRule.role && item.source === changedRule.source);
+                        if (!rule) throw new Error('这条追踪规则已移除。');
+                        rule.deleteAfterSend = changedRule.deleteAfterSend;
+                        cancelDisabledCleanup(queue);
+                        message = rule.deleteAfterSend ? '已开启发送后删除酒馆原图。' : '已关闭这条规则的自动删除。';
                     } else {
                         queue.enabled = enabled;
                         queue.issue = '';
@@ -1535,6 +1556,50 @@ export async function mount() {
         }
     }
 
+    async function completeMarkedCleanup(active, queues, save) {
+        const removed = new Set();
+        let issue = '';
+        let deleteMediaFromServer;
+        const interrupted = () => document.hidden || Object.values(dialogs).some(dialog => dialog.open);
+        for (const { target, queue } of active) {
+            if (interrupted()) break;
+            const candidates = readyForCleanup(queue, queues);
+            if (!candidates.length) continue;
+            try {
+                const { uploaded, unverified } = await delivery.findUploaded(candidates.map(image => ({ image, target })));
+                for (const image of candidates) {
+                    if (interrupted()) break;
+                    if (unverified.has(image.src)) continue;
+                    if (uploaded.has(image.src)) {
+                        deleteMediaFromServer ??= (await import('/scripts/chats.js')).deleteMediaFromServer;
+                        if (interrupted()) break;
+                        const path = galleryImagePath(image.folder, image.fileName, false);
+                        if (!await deleteMediaFromServer(path, true)) throw new Error('已发送到 Discord，删除原图失败。请核对图库后恢复队列。');
+                        removed.add(image.src);
+                        forgetCleanup(queues, new Set([image.src]));
+                    } else {
+                        // The current file no longer matches the receipt for this destination.
+                        forgetCleanup([queue], new Set([image.src]));
+                    }
+                    save(queues);
+                }
+            } catch (error) {
+                queue.enabled = false;
+                queue.issue = niceError(error);
+                issue = queue.issue;
+                save(queues);
+            }
+        }
+        if (removed.size) {
+            state.images = state.images.filter(image => !removed.has(image.src));
+            for (const src of removed) state.selected.delete(src);
+            updateRoleOptions();
+            renderTargets();
+            renderGallery();
+        }
+        if (issue || removed.size) showMessage(refs.notice, issue || `发送已确认，已删除 ${removed.size} 张酒馆原图。`, issue ? 'warning' : 'success');
+    }
+
     async function processMarkedQueues(rescan, manualTarget) {
         if (state.queueBusy || state.loading || state.sending || state.checking) return;
         if (Object.values(dialogs).some(dialog => dialog.open)) return;
@@ -1544,7 +1609,7 @@ export async function mount() {
             if (state.queueBusy || state.loading || state.sending || state.checking) return;
         }
         state.marked = readMarkedQueues();
-        if (!manualTarget && !state.marked.some(queue => queue.rules.length || (queue.enabled && queue.images.length >= maxAttachments))) return;
+        if (!manualTarget && !state.marked.some(queue => queue.rules.length || (queue.enabled && (queue.images.length >= maxAttachments || queue.cleanup?.length)))) return;
         state.queueBusy = true;
         renderSelection();
         try {
@@ -1560,15 +1625,17 @@ export async function mount() {
                 const roles = new Set(active.flatMap(({ queue }) => [...queue.rules.map(rule => rule.role), ...queue.images.map(image => image.folder)]));
                 const gallery = rescan && !manualTarget && roles.size ? await fetchGallery(roles) : { images: state.images };
                 const available = rescan && !gallery.failed ? new Set(gallery.images.map(image => image.src)) : null;
-                for (const { target, queue } of active) {
-                    if (!manualTarget && document.hidden) break;
-                    if (manualTarget && target.id !== manualTarget.id) continue;
+                for (const { queue } of active) {
                     if (available) {
                         const count = queue.images.length;
                         queue.images = queue.images.filter(image => available.has(image.src));
                         if (queue.images.length !== count) save(queues);
                     }
                     if (!manualTarget && collectTrackedMarks(queue, gallery.images)) save(queues);
+                }
+                for (const { target, queue } of active) {
+                    if (!manualTarget && document.hidden) break;
+                    if (manualTarget && target.id !== manualTarget.id) continue;
                     if (!manualTarget && !queue.enabled) continue;
                     try {
                         do {
@@ -1585,6 +1652,7 @@ export async function mount() {
                             if ((!manualTarget && document.hidden) || Object.values(dialogs).some(dialog => dialog.open)) break;
                             save(queues);
                             const outcome = await upload({ items, retry: false, stripMetadata: true, together: true, automatic: true });
+                            if (!manualTarget) rememberSentForCleanup(queue, outcome.results);
                             const finished = new Set(outcome.results.filter(result => result.status).map(result => result.image.src));
                             queue.images = queue.images.filter(image => !finished.has(image.src));
                             queue.issue = outcome.failed ? outcome.summary || '队列有图片未完成，请核对发送记录。' : '';
@@ -1599,6 +1667,7 @@ export async function mount() {
                         save(queues);
                     }
                 }
+                if (!manualTarget && !(rescan ? gallery.failed : state.galleryIssue)) await completeMarkedCleanup(active, queues, save);
                 state.marked = queues;
             });
         } catch (error) {

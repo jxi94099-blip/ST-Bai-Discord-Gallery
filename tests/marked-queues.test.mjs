@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createBrowserDelivery } from '../browser-delivery.js';
-import { addMarks, clearMarks, collectTrackedMarks, planMarkedBatch, trackRole } from '../marked-queues.js';
+import { addMarks, cancelDisabledCleanup, clearMarks, collectTrackedMarks, forgetCleanup, planMarkedBatch, readyForCleanup, rememberSentForCleanup, trackRole } from '../marked-queues.js';
 
 const image = (src, source = 'starmap', role = 'Eddie') => ({ src, source, role });
 const makeQueue = () => ({ images: [], rules: [] });
@@ -22,8 +22,8 @@ test('two posts can follow the same role independently with different sources', 
     assert.equal(collectTrackedMarks(a, after), true);
     assert.equal(collectTrackedMarks(a, after), false);
     assert.equal(collectTrackedMarks(b, after), true);
-    assert.deepEqual(a.images, [star]);
-    assert.deepEqual(b.images, [bai, harry]);
+    assert.deepEqual(a.images.map(image => image.src), [star.src]);
+    assert.deepEqual(b.images.map(image => image.src), [bai.src, harry.src]);
 });
 
 test('automatic batches wait for ten eligible images for the specific post', async () => {
@@ -58,7 +58,48 @@ test('clearing marks keeps tracking and automatic sending without re-collecting 
     assert.equal(queue.issue, '');
     assert.deepEqual(queue.images, []);
     collectTrackedMarks(queue, [old, next]);
-    assert.deepEqual(queue.images, [next]);
+    assert.deepEqual(queue.images.map(image => image.src), [next.src]);
+});
+
+test('automatic cleanup waits for every marked destination and requires an opted-in rule and confirmed send', () => {
+    const first = { ...makeQueue(), enabled: true };
+    const second = { ...makeQueue(), enabled: false };
+    const baseline = image('old');
+    const star = image('new');
+    const pending = image('pending');
+    const warning = image('receipt-warning');
+    const duplicate = image('duplicate');
+    trackRole(first, 'Eddie', 'starmap', [baseline]);
+    trackRole(second, 'Eddie', 'all', [baseline]);
+    addMarks(first, [baseline]);
+    collectTrackedMarks(first, [star, pending, warning, duplicate]);
+    collectTrackedMarks(second, [star]);
+    const byPath = new Map(first.images.map(image => [image.src, image]));
+    rememberSentForCleanup(first, [{ image: byPath.get('new'), status: 'sent' }]);
+    assert.deepEqual(first.cleanup ?? [], []);
+    first.rules[0].deleteAfterSend = true;
+    rememberSentForCleanup(first, [
+        { image: byPath.get('old'), status: 'sent' },
+        { image: byPath.get('new'), status: 'sent' },
+        { image: byPath.get('pending'), pending: true },
+        { image: byPath.get('receipt-warning'), status: 'sent', receiptWarning: true },
+        { image: byPath.get('duplicate'), status: 'duplicate' },
+    ]);
+    first.images = [];
+    assert.deepEqual(first.cleanup.map(image => image.src), ['new']);
+    assert.deepEqual(readyForCleanup(first, [first, second]), []);
+    second.images = [];
+    assert.deepEqual(readyForCleanup(first, [first, second]).map(image => image.src), ['new']);
+    first.enabled = false;
+    assert.deepEqual(readyForCleanup(first, [first, second]), []);
+    first.enabled = true;
+    first.rules[0].deleteAfterSend = false;
+    cancelDisabledCleanup(first);
+    assert.deepEqual(first.cleanup, []);
+    first.rules[0].deleteAfterSend = true;
+    rememberSentForCleanup(first, [{ image: byPath.get('new'), status: 'sent' }]);
+    forgetCleanup([first, second], new Set(['new']));
+    assert.deepEqual(first.cleanup, []);
 });
 
 test('marked queues persist locally under the current Tavern account', async () => {

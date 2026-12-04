@@ -20,17 +20,57 @@ export function trackRole(queue, role, source, images) {
     return true;
 }
 
+const ruleKey = rule => JSON.stringify([rule.role, rule.source]);
+const deletesAfterSend = (queue, image) => queue.rules.some(rule => rule.deleteAfterSend === true && image.trackedBy?.includes(ruleKey(rule)));
+
 export function collectTrackedMarks(queue, images) {
     let changed = false;
     for (const rule of queue.rules) {
         const seen = new Set(rule.seen);
         const fresh = marksFor(images, rule.source, rule.role).filter(image => !seen.has(image.src));
         if (!fresh.length) continue;
-        rule.seen.push(...fresh.map(image => image.src));
+        const paths = new Set(fresh.map(image => image.src));
+        rule.seen.push(...paths);
         addMarks(queue, fresh);
+        const key = ruleKey(rule);
+        queue.images = queue.images.map(image => paths.has(image.src)
+            ? { ...image, trackedBy: [...new Set([...(image.trackedBy ?? []), key])] } : image);
         changed = true;
     }
     return changed;
+}
+
+export function rememberSentForCleanup(queue, results) {
+    const candidates = new Map((queue.cleanup ?? []).map(image => [image.src, image]));
+    for (const result of results) {
+        if (result.status !== 'sent' || result.receiptWarning || !deletesAfterSend(queue, result.image)) continue;
+        candidates.set(result.image.src, result.image);
+    }
+    if (candidates.size) queue.cleanup = [...candidates.values()];
+}
+
+export function cancelDisabledCleanup(queue) {
+    if (queue.cleanup) queue.cleanup = queue.cleanup.filter(image => deletesAfterSend(queue, image));
+}
+
+export function removeTrackedRule(queue, removed) {
+    const key = ruleKey(removed);
+    queue.rules = queue.rules.filter(rule => ruleKey(rule) !== key);
+    queue.images = queue.images.map(image => image.trackedBy?.includes(key)
+        ? { ...image, trackedBy: image.trackedBy.filter(tracked => tracked !== key) } : image);
+    cancelDisabledCleanup(queue);
+}
+
+export function readyForCleanup(queue, queues) {
+    if (!queue.enabled) return [];
+    const waiting = new Set(queues.flatMap(item => item.images.map(image => image.src)));
+    return (queue.cleanup ?? []).filter(image => deletesAfterSend(queue, image) && !waiting.has(image.src));
+}
+
+export function forgetCleanup(queues, paths) {
+    for (const queue of queues) {
+        if (queue.cleanup) queue.cleanup = queue.cleanup.filter(image => !paths.has(image.src));
+    }
 }
 
 export function clearMarks(queue) {

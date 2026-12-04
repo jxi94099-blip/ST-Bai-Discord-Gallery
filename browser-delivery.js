@@ -115,7 +115,7 @@ async function readGalleryImage(fetchGallery, folder, fileName) {
     const mime = imageTypes[fileName.slice(fileName.lastIndexOf('.')).toLowerCase()];
     let response;
     try {
-        response = await fetchGallery(imagePath, { credentials: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(30_000) });
+        response = await fetchGallery(imagePath, { credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(30_000) });
     } catch {
         throw new RequestError(502, '浏览器没能读取这张图，请检查云酒馆的连接后重试。');
     }
