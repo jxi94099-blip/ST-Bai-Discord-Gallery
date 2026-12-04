@@ -19,9 +19,19 @@ const relayApi = '/api/plugins/bai-discord/relay';
 const managedApi = '/api/plugins/bai-discord/managed';
 const folderPrefix = '柏宝绘_';
 
-function canUseVps() {
+function requiresSealedRelay() {
     const site = globalThis.location;
-    return !site || site.protocol === 'https:' || ['localhost', '127.0.0.1', '[::1]'].includes(site.hostname);
+    return site && site.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(site.hostname);
+}
+
+function encodeBase64Url(bytes) {
+    let binary = '';
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+}
+
+function decodeBase64Url(value) {
+    return Uint8Array.from(atob(value.replaceAll('-', '+').replaceAll('_', '/')), character => character.charCodeAt(0));
 }
 
 class RequestError extends Error {
@@ -492,6 +502,41 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
     const routeKey = `${key}/network`;
     const initialMode = storage.getItem(routeKey);
     let mode = ['vps', 'managed'].includes(initialMode) ? initialMode : 'browser';
+    let sealKey;
+    let sealFetchedAt;
+    async function getSealKey(timeout = 8000) {
+        if (sealKey && Date.now() - sealFetchedAt < 90_000) return sealKey;
+        const keyInfo = await relayRequest?.(`${relayApi}/key`, { redirect: 'error', signal: AbortSignal.timeout(timeout) }).catch(() => null);
+        if (keyInfo?.version !== 1 || !/^[A-Za-z0-9_-]{43}$/.test(keyInfo.publicKey)
+            || !/^[A-Za-z0-9_-]{43}$/.test(keyInfo.binding) || !Number.isSafeInteger(keyInfo.expires)) {
+            throw new RequestError(503, '当前 HTTP 酒馆需要更新 VPS 转发服务端。', 'relay-not-sent');
+        }
+        sealKey = keyInfo;
+        sealFetchedAt = Date.now();
+        return sealKey;
+    }
+    async function sealedRequest(data, timeout) {
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const { publicKey, expires, binding } = await getSealKey();
+            const { default: nacl } = await import('./tweetnacl.js');
+            const random = length => crypto.getRandomValues(new Uint8Array(length));
+            const sender = nacl.box.keyPair.fromSecretKey(random(nacl.box.secretKeyLength));
+            const nonce = random(nacl.box.nonceLength);
+            const plaintext = new TextEncoder().encode(JSON.stringify({ expires, binding, data }));
+            const ciphertext = nacl.box(plaintext, nonce, decodeBase64Url(publicKey), sender.secretKey);
+            try {
+                return await relayRequest(`${relayApi}/sealed`, {
+                    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeout),
+                    data: { receiver: publicKey, sender: encodeBase64Url(sender.publicKey),
+                        nonce: encodeBase64Url(nonce), ciphertext: encodeBase64Url(ciphertext) },
+                });
+            } catch (error) {
+                if (error.code !== 'relay-key') throw error;
+                sealKey = undefined;
+                if (attempt) throw new RequestError(409, 'VPS 加密密钥正在更新，请稍后重试。', 'relay-not-sent');
+            }
+        }
+    }
     const managedRequest = (path, data) => relayRequest(managedApi + path, {
         method: data === undefined ? 'GET' : 'POST', data, redirect: 'error',
         signal: AbortSignal.timeout(path.startsWith('/send') ? 170_000 : path === '/check' ? 65_000 : 8_000),
@@ -511,12 +556,13 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
     fetchDiscord = async (url, options, data) => {
         if (mode === 'browser') return direct(url, options);
         if (mode === 'managed') throw new RequestError(400, '管理员转发只支持向已开放的帖子上传。', 'relay-not-sent');
-        if (!canUseVps()) throw new RequestError(400, '请用 HTTPS 打开云酒馆后再使用 VPS 发送。', 'relay-not-sent');
         let response;
         try {
             const { id, token } = data.webhook;
-            response = await relayRequest(relayApi, { method: 'POST', data: { ...data, webhook: { id, token } }, redirect: 'error',
-                signal: AbortSignal.timeout(data.operation === 'execute' ? 170_000 : 20_000) });
+            const body = { ...data, webhook: { id, token } };
+            const timeout = data.operation === 'execute' ? 170_000 : 20_000;
+            response = requiresSealedRelay() ? await sealedRequest(body, timeout)
+                : await relayRequest(relayApi, { method: 'POST', data: body, redirect: 'error', signal: AbortSignal.timeout(timeout) });
         } catch (error) {
             if (typeof error.code === 'string' && error.code.startsWith('relay-')) throw error;
             if ([401, 403, 404, 405].includes(error.status)) {
@@ -680,7 +726,7 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
             if (!['browser', 'vps', 'managed'].includes(value)) throw new RequestError(400, '请选择发送网络。');
             if (value === 'managed') await managedSettings();
             if (value === 'vps') {
-                if (!canUseVps()) throw new RequestError(400, '请用 HTTPS 打开云酒馆后再使用 VPS 发送。');
+                if (requiresSealedRelay()) await getSealKey();
                 const status = await relayRequest?.(`${relayApi}/status`, { redirect: 'error', signal: AbortSignal.timeout(8_000) }).catch(() => null);
                 if (status?.version !== 1) throw new RequestError(503, '当前云酒馆未启用兼容的 VPS 转发。请先按 GitHub 安装说明部署服务端。');
                 if (!status.connected) throw new RequestError(503, 'VPS 转发已启用，但服务器暂时连不上 Discord。');
@@ -690,6 +736,10 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         },
         async getSettings() {
             if (mode === 'managed') return managedSettings();
+            if (mode === 'browser' && requiresSealedRelay() && !storage.getItem(routeKey)) {
+                const available = await getSealKey(2000).catch(() => null);
+                if (available && !storage.getItem(routeKey)) mode = 'vps';
+            }
             try {
                 const update = await exclusive(syncedState);
                 if (!update) return publicSettings(read());

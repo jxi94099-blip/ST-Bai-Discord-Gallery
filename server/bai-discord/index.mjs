@@ -1,9 +1,10 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdir, open, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { stripGenerationMetadata } from './image-metadata.mjs';
+import nacl from './tweetnacl.cjs';
 
 export const info = {
     id: 'bai-discord',
@@ -290,6 +291,13 @@ export async function init(router, {
     storageDirectory = fileURLToPath(new URL('./data/', import.meta.url)),
 } = {}) {
     const active = new Set();
+    const relayKeys = nacl.box.keyPair.fromSecretKey(randomBytes(32));
+    const relayPublicKey = Buffer.from(relayKeys.publicKey).toString('base64url');
+    const bindingSecret = randomBytes(32);
+    const usedEnvelopes = new Map();
+    const envelopeLifetime = 120_000;
+    const clientBinding = (request, expires) => createHmac('sha256', bindingSecret)
+        .update(request.user.directories.root).update('\0').update(String(expires)).digest();
 
     function route(method, path, action, stateless = false) {
         router[method](path, async (request, response) => {
@@ -324,6 +332,46 @@ export async function init(router, {
         }
     }, true);
     route('post', '/relay', context => relayWebhook(context, fetchDiscord), true);
+
+    route('get', '/relay/key', ({ request }) => {
+        const expires = Date.now() + envelopeLifetime;
+        return { version: 1, publicKey: relayPublicKey, expires, binding: clientBinding(request, expires).toString('base64url') };
+    }, true);
+
+    route('post', '/relay/sealed', ({ request }) => {
+        const invalid = () => new RequestError(400, '加密转发请求无效，请刷新图库后重试。', 'relay-not-sent');
+        const { receiver, sender, nonce, ciphertext } = request.body ?? {};
+        if (receiver !== relayPublicKey) throw new RequestError(409, 'VPS 加密密钥已更新。', 'relay-key');
+        const decode = (value, limit) => {
+            if (typeof value !== 'string' || value.length > limit || !/^[A-Za-z0-9_-]+$/.test(value)) throw invalid();
+            return Buffer.from(value, 'base64url');
+        };
+        const publicKey = decode(sender, 43);
+        const nonceBytes = decode(nonce, 32);
+        if (publicKey.length !== nacl.box.publicKeyLength || nonceBytes.length !== nacl.box.nonceLength) throw invalid();
+        const opened = nacl.box.open(decode(ciphertext, 48_000), nonceBytes, publicKey, relayKeys.secretKey);
+        if (!opened) throw invalid();
+        let sealed;
+        try {
+            sealed = JSON.parse(Buffer.from(opened).toString('utf8'));
+        } catch {
+            throw invalid();
+        }
+        const { expires, binding, data } = sealed ?? {};
+        const now = Date.now();
+        if (!Number.isSafeInteger(expires) || expires > now + envelopeLifetime) throw invalid();
+        if (expires <= now) throw new RequestError(409, 'VPS 加密凭证已过期。', 'relay-key');
+        const proof = decode(binding, 43);
+        if (proof.length !== 32 || !timingSafeEqual(proof, clientBinding(request, expires))) throw invalid();
+        for (const [id, expiration] of usedEnvelopes) {
+            if (expiration <= now) usedEnvelopes.delete(id);
+        }
+        const replayId = createHash('sha256').update(publicKey).update(nonceBytes).digest('hex');
+        if (usedEnvelopes.has(replayId)) throw new RequestError(409, '这次发送已提交，先到 Discord 核对结果。', 'relay-pending');
+        if (usedEnvelopes.size >= 8192) throw new RequestError(503, 'VPS 正忙，请稍后再发送。', 'relay-not-sent');
+        usedEnvelopes.set(replayId, expires);
+        return relayWebhook({ request: { user: request.user, body: data } }, fetchDiscord);
+    }, true);
 
     async function managedSettings(request) {
         const handle = request.user.profile?.handle;

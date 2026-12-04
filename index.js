@@ -765,7 +765,9 @@ export async function mount() {
 
     function openNetwork() {
         if (state.loading || state.sending || state.checking || !delivery) return;
-        refs.networkForm.elements.mode.value = delivery.getNetworkMode();
+        const mode = delivery.getNetworkMode();
+        refs.networkForm.elements.mode.querySelector('option[value="managed"]').hidden = mode !== 'managed';
+        refs.networkForm.elements.mode.value = mode;
         showMessage(refs.networkStatus);
         dialogs.network.showModal();
     }

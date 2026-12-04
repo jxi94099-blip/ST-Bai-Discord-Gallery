@@ -94,6 +94,86 @@ test('VPS mode reuses browser settings, sends validated files and shares dedupli
     assert.ok(!JSON.stringify(checked).includes(token));
 });
 
+test('HTTP personal forwarding encrypts the request, supports saved and new posts, and refuses envelope replay', async t => {
+    const priorLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+    Object.defineProperty(globalThis, 'location', { configurable: true, value: new URL('http://tavern.example:8001/') });
+    t.after(() => {
+        if (priorLocation) Object.defineProperty(globalThis, 'location', priorLocation);
+        else delete globalThis.location;
+    });
+    const directory = await mkdtemp(fileURLToPath(new URL('./.sealed-fixture-', import.meta.url)));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const folder = '柏宝绘_角色';
+    const fileName = 'fixture.png';
+    const directories = { root: directory, userImages: join(directory, 'images') };
+    const user = { directories };
+    await mkdir(join(directories.userImages, folder), { recursive: true });
+    await writeFile(join(directories.userImages, folder, fileName), png);
+    const routes = new Map();
+    const router = Object.fromEntries(['get', 'post', 'delete'].map(method => [method, (path, fn) => routes.set(method + ' ' + path, fn)]));
+    const hook = `https://discord.com/api/v10/webhooks/${ids.hook}/${token}`;
+    const posts = [];
+    const install = () => init(router, {
+        storageDirectory: join(directory, 'private'),
+        async fetchDiscord(url, options) {
+            const parsed = new URL(url);
+            if (parsed.pathname === '/api/v10/gateway') return Response.json({});
+            assert.equal(parsed.origin + parsed.pathname, hook);
+            if (options.method === 'GET') {
+                return Response.json({ type: 1, id: ids.hook, channel_id: ids.parent, guild_id: ids.guild, name: 'Fixture' });
+            }
+            const payload = JSON.parse(options.body.get('payload_json'));
+            posts.push({ threadId: parsed.searchParams.get('thread_id'), title: payload.thread_name });
+            if (!payload.thread_name) {
+                assert.deepEqual(Buffer.from(await options.body.get('files[0]').arrayBuffer()), png);
+            }
+            return Response.json({ id: ids.message, channel_id: payload.thread_name ? ids.other : ids.thread });
+        },
+    });
+    await install();
+    const requests = [];
+    async function request(path, { method = 'GET', data, redirect } = {}, actor = user) {
+        assert.equal(redirect, 'error');
+        if (data) {
+            assert.ok(!JSON.stringify(data).includes(token));
+            assert.deepEqual(Object.keys(data).sort(), ['ciphertext', 'nonce', 'receiver', 'sender']);
+        }
+        requests.push({path, data});
+        const route = routes.get(method.toLowerCase() + ' ' + path.replace('/api/plugins/bai-discord', ''));
+        let status = 200;
+        let result;
+        await route({ user: actor, body: data }, { set() {}, status(value) { status = value; return this; }, json(value) { result = value; return this; } });
+        if (status >= 400) throw Object.assign(new Error(result.error), { status, code: result.code });
+        return result;
+    }
+    const values = new Map();
+    const delivery = createBrowserDelivery({
+        account: 'test', storage: { getItem:key => values.get(key), setItem:(key,value) => values.set(key,value) },
+        fetchGallery: async () => new Response(png),
+        fetchDiscord: async () => assert.fail('the HTTP browser must not contact Discord directly'),
+        relayRequest: request,
+    });
+    await delivery.getSettings();
+    assert.equal(delivery.getNetworkMode(), 'vps');
+    const { webhookId } = await delivery.saveWebhook({ webhookUrl: hook });
+    const saved = await delivery.saveTarget({ label: '已有帖子', link: `https://discord.com/channels/${ids.guild}/${ids.thread}`, webhookId });
+    await install();
+    const result = await delivery.send({ folder, fileName, targetId: saved.selectedId, threadId: ids.thread });
+    assert.equal(result.status, 'sent');
+    const used = requests.at(-1);
+    assert.equal(used.path, '/api/plugins/bai-discord/relay/sealed');
+    const post = data => ({ method: 'POST', redirect: 'error', data });
+    await assert.rejects(request(used.path, post(used.data)), { code: 'relay-pending' });
+    await assert.rejects(request(used.path, post(used.data), { directories: { ...directories, root: join(directory, 'another-account') } }), { code: 'relay-not-sent' });
+    const { ciphertext } = used.data;
+    const tampered = (ciphertext[0] === 'A' ? 'B' : 'A') + ciphertext.slice(1);
+    await assert.rejects(request(used.path, post({ ...used.data, ciphertext: tampered })), { code: 'relay-not-sent' });
+    const created = await delivery.createPost({ webhookId, title: '用户新建', content: '首楼' });
+    assert.equal(created.targets.at(-1).threadId, ids.other);
+    assert.deepEqual(posts, [{ threadId:ids.thread, title:undefined }, { threadId:null, title:'用户新建' }]);
+    assert.ok(requests.every(({ path }) => path.endsWith('/relay/key') || path.endsWith('/relay/sealed')));
+});
+
 test('managed relay exposes only assigned targets and reuses receipts across devices without sending their secrets', async t => {
     const directory = await mkdtemp(fileURLToPath(new URL('./.managed-fixture-', import.meta.url)));
     t.after(() => rm(directory, { recursive: true, force: true }));
