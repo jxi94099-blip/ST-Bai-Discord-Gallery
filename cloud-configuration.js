@@ -90,10 +90,10 @@ export function createCloudConfiguration({ request, storage, keyPrefix, fetchFil
         }
     }
 
-    async function fetchVault() {
+    async function fetchRecord(url) {
         let response;
         try {
-            response = await fetchFile(remotePath, { cache: 'no-store', credentials: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(8_000) });
+            response = await fetchFile(url, { cache: 'no-store', credentials: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(8_000) });
         } catch {
             throw error('暂时无法连接酒馆的同步存储，请稍后重试。', 'sync-offline');
         }
@@ -108,6 +108,18 @@ export function createCloudConfiguration({ request, storage, keyPrefix, fetchFil
             return data;
         } catch {
             throw error('酒馆里的同步配置无法读取。请保留本机配置，并检查同步文件。', 'sync-invalid');
+        }
+    }
+
+    async function fetchVault() {
+        try {
+            return await fetchRecord(remotePath);
+        } catch (failure) {
+            if (failure.code !== 'sync-invalid') throw failure;
+            // Some proxies return an HTML or stale response for the cached file URL.
+            const fresh = await fetchRecord(`${remotePath}?bai=${encodeURIComponent(pack(random(8)))}`);
+            if (!fresh) throw failure;
+            return fresh;
         }
     }
 
@@ -146,6 +158,7 @@ export function createCloudConfiguration({ request, storage, keyPrefix, fetchFil
     }
 
     return {
+        paired: () => Boolean(connection()),
         async status() {
             const device = connection();
             try {

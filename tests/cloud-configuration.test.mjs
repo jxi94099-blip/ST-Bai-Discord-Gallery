@@ -25,13 +25,16 @@ function localStore() {
 function sharedAccount() {
     let file = '';
     let offline = false;
+    let invalid = '';
     return {
         get file() { return file; },
         goOffline() { offline = true; },
+        malformedResponses(mode = '') { invalid = mode; },
         async fetchFile(url, options) {
-            assert.equal(url, path);
+            assert.equal(url.split('?')[0], path);
             assert.equal(options.credentials, 'same-origin');
             if (offline) throw new TypeError('fixture offline');
+            if (invalid && (invalid === 'all' || !url.includes('?'))) return new Response('<html>fixture proxy response</html>');
             return file ? new Response(file) : new Response('', { status: 404 });
         },
         async request(url, { data }) {
@@ -93,4 +96,58 @@ test('an HTTP client decrypts a native WebCrypto vault and stale saves fail visi
     first.state.receipts['fixture:old'] = { pending: true };
     await assert.rejects(first.save(first.state), { code: 'sync-conflict' });
     assert.deepEqual((await http.start()).state.receipts, other.state.receipts);
+});
+
+test('a paired tablet keeps sending through a malformed sync response and later merges receipts', async () => {
+    const cloud = sharedAccount();
+    const a = localStore();
+    const b = localStore();
+    const key = 'bai-discord/browser-v2/test';
+    const secretName = '要保留的电脑配置';
+    const image = { src: 'fixture.png', folder: '柏宝绘_测试', fileName: 'fixture.png' };
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lR0AAAAASUVORK5CYII=', 'base64');
+    let posts = 0;
+    const open = storage => createBrowserDelivery({
+        account: 'test', storage, syncRequest: cloud.request, syncFetch: cloud.fetchFile, fetchGallery: async () => new Response(png),
+        async fetchDiscord(url, options) {
+            assert.equal(options.method, 'POST');
+            assert.equal(new URL(url).searchParams.get('thread_id'), first);
+            posts++;
+            return Response.json({ id: '666666666666666666', channel_id: first });
+        },
+    });
+    a.setItem(key, JSON.stringify({
+        ...empty(),
+        targets: [{ id: 'original-id', label: secretName, guildId: guild, threadId: first, webhookId: hookId, folder: '' }],
+        webhooks: { [hookId]: { id: hookId, token, alias: '旧 Webhook', guildId: guild, channelId: channel } },
+    }));
+    const desktop = open(a);
+    const tablet = open(b);
+    await desktop.connectSync({ password, setup: true });
+    await tablet.connectSync({ password, setup: false });
+
+    cloud.malformedResponses('cache');
+    assert.equal((await tablet.getSettings()).targets[0].label, secretName);
+    assert.equal((await tablet.getSettings()).syncWarning, undefined);
+    cloud.malformedResponses('all');
+    const previousVault = cloud.file;
+    const params = { targetId: 'original-id', threadId: first };
+    const firstSend = await tablet.send({ ...params, ...image });
+    assert.equal(firstSend.status, 'sent');
+    assert.equal(firstSend.syncDeferred, true);
+    assert.equal(cloud.file, previousVault);
+    assert.equal((await open(b).sendBatch({ ...params, images: [image] })).results[0].status, 'duplicate');
+    assert.equal(posts, 1);
+    await assert.rejects(tablet.deleteTarget('original-id'), { code: 'sync-invalid' });
+    await assert.rejects(tablet.send({ ...params, ...image, targetId: 'other' }), { code: 'sync-cache-unavailable' });
+
+    cloud.malformedResponses();
+    await desktop.saveTarget({ label: '电脑新写入的帖子', link: `https://discord.com/channels/${guild}/${second}`, webhookId: hookId });
+    assert.equal((await tablet.getSettings()).targets.length, 2);
+    assert.equal(b.getItem(key + '/unsynced-receipts'), null);
+    const desktopSettings = await desktop.getSettings();
+    assert.equal(desktopSettings.targets[1].label, '电脑新写入的帖子');
+    const found = await desktop.findUploaded([{ image, target: desktopSettings.targets[0] }]);
+    assert.deepEqual([...found.uploaded], [image.src]);
+    assert.equal(posts, 1);
 });

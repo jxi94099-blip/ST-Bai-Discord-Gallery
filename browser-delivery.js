@@ -437,8 +437,10 @@ async function sendImages({ state, save }, body, references, fetchGallery, fetch
 
 export function createBrowserDelivery({ account, storage = globalThis.localStorage, fetchGallery = globalThis.fetch, fetchDiscord = globalThis.fetch, locks = globalThis.navigator?.locks, syncRequest, syncFetch }) {
     const key = namespace + String(account);
+    const receiptKey = `${key}/unsynced-receipts`;
     const cloud = syncRequest && createCloudConfiguration({ request: syncRequest, storage, keyPrefix: key, fetchFile: syncFetch });
     let active = false;
+    let unavailableUntil = 0;
     function read() {
         try {
             const value = storage.getItem(key);
@@ -453,6 +455,31 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         } catch {
             if (required) throw new RequestError(500, '浏览器无法保存投递记录。请检查该站点的存储空间和权限。');
         }
+    }
+    function readReceipts() {
+        try {
+            return JSON.parse(storage.getItem(receiptKey) ?? '{}');
+        } catch {
+            throw new RequestError(500, '本机的待同步发送记录无法读取。', 'sync-receipts');
+        }
+    }
+    function mergeReceipts(state, receipts) {
+        for (const [id, receipt] of Object.entries(receipts)) {
+            if (!state.receipts[id]?.messageId) state.receipts[id] = receipt;
+        }
+    }
+    async function syncedState() {
+        const update = await cloud?.start();
+        unavailableUntil = 0;
+        if (!update) return null;
+        const receipts = readReceipts();
+        if (Object.keys(receipts).length) {
+            mergeReceipts(update.state, receipts);
+            await update.save(update.state);
+            storage.removeItem(receiptKey);
+        }
+        cache(update.state);
+        return update;
     }
     const busy = () => new RequestError(409, '此浏览器正在处理另一项投递操作，请稍后重试。');
     async function exclusive(action) {
@@ -470,10 +497,47 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
             return run();
         }) : run();
     }
-    function write(action) {
+    async function sendWithCache(action, destination) {
+        const state = read();
+        const target = state.targets.find(item => item.id === destination.targetId && item.threadId === destination.threadId);
+        if (!target || !state.webhooks[target.webhookId]) {
+            throw new RequestError(409, '本机没有这个目标的同步副本。请恢复同步后再上传。', 'sync-cache-unavailable');
+        }
+        const receipts = readReceipts();
+        mergeReceipts(state, receipts);
+        const before = { ...state.receipts };
+        const results = await action({
+            state,
+            async save() {
+                for (const [id, receipt] of Object.entries(state.receipts)) {
+                    if (before[id] !== receipt) receipts[id] = receipt;
+                }
+                // A definitively rejected send clears the pending entry it created.
+                for (const id of Object.keys(receipts)) {
+                    if (!state.receipts[id]) delete receipts[id];
+                }
+                try {
+                    storage.setItem(receiptKey, JSON.stringify(receipts));
+                } catch {
+                    throw new RequestError(500, '无法保存本机发送记录，上传队列已暂停。', 'sync-receipts');
+                }
+            },
+        });
+        return results.map(result => ({ ...result, syncDeferred: true }));
+    }
+    function write(action, destination) {
         return exclusive(async () => {
-            const update = await cloud?.start();
+            if (destination && cloud?.paired() && Date.now() < unavailableUntil) return sendWithCache(action, destination);
+            let update;
+            try {
+                update = await syncedState();
+            } catch (failure) {
+                if (!destination || !cloud?.paired() || !['sync-invalid', 'sync-offline'].includes(failure.code)) throw failure;
+                unavailableUntil = Date.now() + 15_000;
+                return sendWithCache(action, destination);
+            }
             const state = update?.state ?? read();
+            if (!update) mergeReceipts(state, readReceipts());
             return action({
                 state,
                 async save() {
@@ -486,7 +550,7 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
     return {
         async getSettings() {
             try {
-                const update = await cloud?.start();
+                const update = await exclusive(syncedState);
                 if (!update) return publicSettings(read());
                 cache(update.state);
                 return publicSettings(update.state);
@@ -502,8 +566,12 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
             return publicSettings(state);
         }),
         disconnectSync: () => exclusive(async () => {
+            const state = read();
+            mergeReceipts(state, readReceipts());
+            cache(state, true);
             cloud.disconnect();
-            return publicSettings(read());
+            storage.removeItem(receiptKey);
+            return publicSettings(state);
         }),
         saveWebhook: body => write(context => saveWebhook(context, body, fetchDiscord)),
         deleteWebhook: id => write(context => deleteWebhook(context, id)),
@@ -511,7 +579,9 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         createPost: body => write(context => createPost(context, body, fetchGallery, fetchDiscord)),
         async findUploaded(items) {
             const update = await cloud?.start();
-            const { receipts } = update?.state ?? read();
+            const state = update?.state ?? read();
+            mergeReceipts(state, readReceipts());
+            const { receipts } = state;
             const sentThreads = new Set(Object.keys(receipts).filter(key => receipts[key].messageId).map(key => key.split(':', 1)[0]));
             const uploaded = new Set();
             let unreadable = 0;
@@ -533,7 +603,7 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         saveTarget: body => write(context => saveTarget(context, body, fetchDiscord)),
         deleteTarget: id => write(context => deleteTarget(context, id)),
         async send(body) {
-            const [result] = await write(context => sendImages(context, body, [body], fetchGallery, fetchDiscord));
+            const [result] = await write(context => sendImages(context, body, [body], fetchGallery, fetchDiscord), body);
             if (result.error) throw new RequestError(result.httpStatus, result.error, result.code);
             return result;
         },
@@ -541,7 +611,7 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
             const { images } = body;
             if (!Array.isArray(images) || !images.length) throw new RequestError(400, '请选择要一起发送的图片。');
             if (images.length > maxAttachments) throw splitBatchError();
-            return { results: await write(context => sendImages(context, body, images, fetchGallery, fetchDiscord)) };
+            return { results: await write(context => sendImages(context, body, images, fetchGallery, fetchDiscord), body) };
         },
     };
 }

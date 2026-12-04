@@ -58,4 +58,6 @@ https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery
 
 同步使用酒馆自带的用户文件接口。在 HTTP 环境下，扩展内的加密兼容代码来自 `@noble/ciphers` 和 `@noble/hashes` 2.4.0，许可证见 `sync-crypto.LICENSE.txt`。
 
-[2.3.0 下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.3.0.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 扩展文档](https://docs.sillytavern.app/for-contributors/writing-extensions/)
+同步文件暂时读不到时，已同步过的设备仍可用最近保存的目标和 Webhook 上传。发送记录先留在本机，恢复后刷新图库即可补同步。
+
+[2.3.1 下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.3.1.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 扩展文档](https://docs.sillytavern.app/for-contributors/writing-extensions/)

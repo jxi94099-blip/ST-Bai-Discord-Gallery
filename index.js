@@ -968,6 +968,8 @@ export async function mount() {
         let duplicates = 0;
         let completed = 0;
         let stopped = false;
+        let syncDeferred = false;
+        let syncIssue = '';
         const replies = new Set();
         const batches = makeBatches(items, together);
         try {
@@ -993,11 +995,17 @@ export async function mount() {
                         index--;
                         continue;
                     }
+                    if (error.code?.startsWith('sync-')) {
+                        stopped = true;
+                        syncIssue = niceError(error);
+                        break;
+                    }
                     results = batch.map(() => ({ error: niceError(error), code: error.code, httpStatus: error.status }));
                     stopped = error.name === 'TimeoutError' || error instanceof TypeError;
                 }
                 const recent = results.map((result, position) => {
                     const item = batch[position];
+                    if (result.syncDeferred) syncDeferred = true;
                     if (result.status === 'duplicate') duplicates++;
                     if (result.status === 'sent') {
                         successful++;
@@ -1015,8 +1023,10 @@ export async function mount() {
         } finally {
             setSending(false);
             const failed = items.length - successful - duplicates;
-            const summary = [successful && `已发送 ${successful} 张，${replies.size} 条评论`, duplicates && `已发过 ${duplicates} 张`, failed && `${failed} 张未完成${stopped ? '，其余图片仍保留在选择列表' : ''}`].filter(Boolean).join(' · ');
-            showMessage(refs.notice, summary, failed ? 'warning' : 'success');
+            const summary = [successful && `已发送 ${successful} 张，${replies.size} 条评论`, duplicates && `已发过 ${duplicates} 张`,
+                failed && `${failed} 张未完成${stopped ? '，其余图片仍保留在选择列表' : ''}`, syncIssue,
+                syncDeferred && successful && '已用本机配置上传，发送记录将在同步恢复后补传。'].filter(Boolean).join(' · ');
+            showMessage(refs.notice, summary, failed || syncDeferred ? 'warning' : 'success');
         }
     }
 
