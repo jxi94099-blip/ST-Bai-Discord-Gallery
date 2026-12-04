@@ -117,3 +117,35 @@ test('eligible gallery paths retain literal image names for deletion and reject 
     }
     assert.throws(() => galleryImagePath('柏宝绘_测试', '..\\image.png', false), { status: 400 });
 });
+
+test('reply timeouts explain the failure and only send again after an explicit retry', async () => {
+    const values = new Map();
+    const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lR0AAAAASUVORK5CYII=', 'base64');
+    const messageId = '666666666666666666';
+    let posts = 0;
+    let reads = 0;
+    const delivery = createBrowserDelivery({
+        account: 'fixture', storage, fetchGallery: async () => new Response(png),
+        async fetchDiscord(url, options) {
+            if (url === webhookUrl) return Response.json({ id: webhookId, name: 'Discord name', guild_id: guild, channel_id: channel, type: 1 });
+            if (options.method === 'POST') {
+                posts++;
+                if (posts === 1) throw new DOMException('test timeout', 'TimeoutError');
+                return Response.json({ id: messageId });
+            }
+            assert.equal(url, `${webhookUrl}/messages/${messageId}?thread_id=${firstId}`);
+            reads++;
+            return Response.json({ id: messageId, channel_id: firstId });
+        },
+    });
+    await delivery.saveWebhook({ webhookUrl });
+    const { selectedId } = await delivery.saveTarget({ label: '回复测试', link: first, webhookId });
+    const body = { folder: '柏宝绘_测试', fileName: 'image.png', targetId: selectedId, threadId: firstId };
+    await assert.rejects(delivery.send(body), { code: 'pending', message: /上传超时/ });
+    await assert.rejects(delivery.send(body), { code: 'pending', message: /本次没有重新发送/ });
+    assert.equal(posts, 1);
+    assert.equal((await delivery.send({ ...body, retryPending: true })).link, `${first}/${messageId}`);
+    assert.equal(posts, 2);
+    assert.equal(reads, 1);
+});

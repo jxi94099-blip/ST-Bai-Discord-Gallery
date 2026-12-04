@@ -151,3 +151,77 @@ test('a paired tablet keeps sending through a malformed sync response and later 
     assert.deepEqual([...found.uploaded], [image.src]);
     assert.equal(posts, 1);
 });
+
+test('Discord success stays confirmed if saving the shared receipt fails after sending', async () => {
+    const cloud = sharedAccount();
+    const storage = localStore();
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lR0AAAAASUVORK5CYII=', 'base64');
+    const messageId = '666666666666666666';
+    const key = 'bai-discord/browser-v2/test';
+    let posts = 0;
+    const open = () => createBrowserDelivery({
+        account: 'test', storage, syncRequest: cloud.request, syncFetch: cloud.fetchFile, fetchGallery: async () => new Response(png),
+        async fetchDiscord() {
+            posts++;
+            cloud.malformedResponses('all');
+            return Response.json({ id: messageId, channel_id: first });
+        },
+    });
+    storage.setItem(key, JSON.stringify({
+        ...empty(),
+        targets: [{ id: 'post', label: '帖子', guildId: guild, threadId: first, webhookId: hookId, folder: '' }],
+        webhooks: { [hookId]: { id: hookId, token, guildId: guild, channelId: channel } },
+    }));
+    const client = open();
+    await client.connectSync({ password, setup: true });
+    const body = { folder: '柏宝绘_测试', fileName: 'image.png', targetId: 'post', threadId: first };
+    const result = await client.send(body);
+    assert.equal(result.status, 'sent');
+    assert.equal(result.link, `https://discord.com/channels/${guild}/${first}/${messageId}`);
+    assert.equal(result.syncDeferred, true);
+    assert.equal((await open().send(body)).status, 'duplicate');
+    cloud.malformedResponses();
+    await open().getSettings();
+    assert.equal(storage.getItem(key + '/unsynced-receipts'), null);
+    assert.equal((await open().send(body)).status, 'duplicate');
+    assert.equal(posts, 1);
+});
+
+test('an upload survives sync failure between loading the profile and saving its pending receipt', async () => {
+    const cloud = sharedAccount();
+    const tabletStorage = localStore();
+    const desktopStorage = localStore();
+    const key = 'bai-discord/browser-v2/test';
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lR0AAAAASUVORK5CYII=', 'base64');
+    let readsBeforeFailure = Infinity;
+    let posts = 0;
+    const open = storage => createBrowserDelivery({
+        account: 'test', storage, syncRequest: cloud.request, fetchGallery: async () => new Response(png),
+        async syncFetch(url, options) {
+            if (readsBeforeFailure-- <= 0) return new Response('<html>temporary error</html>');
+            return cloud.fetchFile(url, options);
+        },
+        async fetchDiscord() {
+            posts++;
+            return Response.json({ id: '666666666666666666', channel_id: first });
+        },
+    });
+    tabletStorage.setItem(key, JSON.stringify({
+        ...empty(),
+        targets: [{ id: 'post', label: '帖子', guildId: guild, threadId: first, webhookId: hookId, folder: '' }],
+        webhooks: { [hookId]: { id: hookId, token, guildId: guild, channelId: channel } },
+    }));
+    const tablet = open(tabletStorage);
+    const desktop = open(desktopStorage);
+    await tablet.connectSync({ password, setup: true });
+    await desktop.connectSync({ password, setup: false });
+    readsBeforeFailure = 1;
+    const body = { folder: '柏宝绘_测试', fileName: 'image.png', targetId: 'post', threadId: first };
+    const result = await tablet.send(body);
+    assert.equal(result.status, 'sent');
+    assert.equal(result.syncDeferred, true);
+    readsBeforeFailure = Infinity;
+    await tablet.getSettings();
+    assert.equal((await desktop.send(body)).status, 'duplicate');
+    assert.equal(posts, 1);
+});

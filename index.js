@@ -1018,6 +1018,7 @@ export async function mount() {
         let completed = 0;
         let stopped = false;
         let syncDeferred = false;
+        let receiptWarning = false;
         let syncIssue = '';
         const replies = new Set();
         const batches = makeBatches(items, together);
@@ -1055,6 +1056,10 @@ export async function mount() {
                 const recent = results.map((result, position) => {
                     const item = batch[position];
                     if (result.syncDeferred) syncDeferred = true;
+                    if (result.receiptWarning) {
+                        receiptWarning = true;
+                        stopped = true;
+                    }
                     if (result.status === 'duplicate') duplicates++;
                     if (result.status === 'sent') {
                         successful++;
@@ -1074,8 +1079,9 @@ export async function mount() {
             const failed = items.length - successful - duplicates;
             const summary = [successful && `已发送 ${successful} 张，${replies.size} 条评论`, duplicates && `已发过 ${duplicates} 张`,
                 failed && `${failed} 张未完成${stopped ? '，其余图片仍保留在选择列表' : ''}`, syncIssue,
-                syncDeferred && successful && '已用本机配置上传，发送记录将在同步恢复后补传。'].filter(Boolean).join(' · ');
-            showMessage(refs.notice, summary, failed || syncDeferred ? 'warning' : 'success');
+                syncDeferred && successful && '发送记录留在本机，同步恢复后会补传。',
+                receiptWarning && 'Discord 已确认收到，但发送记录保存失败。可在发送记录中打开对应回复。'].filter(Boolean).join(' · ');
+            showMessage(refs.notice, summary, failed || syncDeferred || receiptWarning ? 'warning' : 'success');
         }
     }
 

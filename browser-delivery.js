@@ -161,13 +161,32 @@ async function executeWebhook(webhook, { threadId, payload, images }, fetchDisco
         images.forEach(({ bytes, mime, fileName }, index) => {
             form.set(`files[${index}]`, new Blob([bytes], { type: mime }), fileName);
         });
-        const response = await fetchDiscord(endpoint, { method: 'POST', body: form, credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', signal: AbortSignal.timeout(45_000) });
+        const signal = AbortSignal.timeout(images.length ? 150_000 : 45_000);
+        let response;
+        try {
+            response = await fetchDiscord(endpoint, { method: 'POST', body: form, credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', signal });
+        } catch (error) {
+            if (creating) throw pendingPostError();
+            const timedOut = signal.aborted || error?.name === 'TimeoutError';
+            throw pendingError(timedOut
+                ? '上传超时，平板未收到 Discord 的确认。'
+                : '浏览器连不上 Discord，或上传连接中断。');
+        }
         const result = await response.json().catch(() => null);
         const expectedChannel = creating
             ? idPattern.test(result?.channel_id) && result.channel_id !== webhook.channelId && (!result.guild_id || result.guild_id === webhook.guildId)
             : result?.channel_id === threadId;
         if (response.ok && expectedChannel && idPattern.test(result?.id)) return result;
-        if (response.ok || response.status >= 500 || response.status === 408) throw creating ? pendingPostError() : pendingError();
+        if (response.ok || response.status >= 500 || response.status === 408) {
+            if (creating) throw pendingPostError();
+            if (response.ok && idPattern.test(result?.id)) {
+                const confirmed = await confirmWebhookReply(webhook, threadId, result.id, fetchDiscord);
+                if (confirmed) return confirmed;
+            }
+            throw pendingError(response.ok
+                ? `Discord 返回了无法核对的上传回执（HTTP ${response.status}）。`
+                : `Discord 上传接口暂时异常（HTTP ${response.status}）。`);
+        }
         const wait = Number(result?.retry_after ?? response.headers.get('retry-after'));
         if (response.status === 429 && attempt === 0 && wait > 0 && wait <= 5) {
             await delay(Math.ceil(wait * 1000));
@@ -182,8 +201,21 @@ async function executeWebhook(webhook, { threadId, payload, images }, fetchDisco
     }
 }
 
-function pendingError() {
-    return new RequestError(409, 'Discord 的发送结果未确认。请先打开帖子查看，再决定是否重试。', 'pending');
+async function confirmWebhookReply(webhook, threadId, messageId, fetchDiscord) {
+    const endpoint = `${webhookEndpoint(webhook)}/messages/${messageId}?thread_id=${threadId}`;
+    try {
+        const response = await fetchDiscord(endpoint, {
+            credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', signal: AbortSignal.timeout(10_000),
+        });
+        const result = response.ok ? await response.json() : null;
+        return result?.id === messageId && result.channel_id === threadId ? result : null;
+    } catch {
+        return null;
+    }
+}
+
+function pendingError(reason = '上一次上传未收到 Discord 确认，本次没有重新发送。') {
+    return new RequestError(409, `${reason} 如果帖子里没有这张图，请用「核对后重试」。`, 'pending');
 }
 
 function pendingPostError() {
@@ -419,7 +451,7 @@ async function sendImages({ state, save }, body, references, fetchGallery, fetch
             await save();
             if (error.code === 'split-batch') throw error;
         }
-        const failure = failedImage(rejected ? error : pendingError());
+        const failure = failedImage(rejected || error.code === 'pending' ? error : pendingError('本次上传未收到 Discord 确认。'));
         for (const { indices } of pending.values()) {
             for (const index of indices) results[index] = failure;
         }
@@ -431,7 +463,12 @@ async function sendImages({ state, save }, body, references, fetchGallery, fetch
             results[index] = { status: position === 0 ? 'sent' : 'duplicate', link: messageLink(messageId) };
         }
     }
-    await save().catch(() => { throw pendingError(); });
+    try {
+        const syncDeferred = await save({ confirmed: [...pending.keys()] });
+        if (syncDeferred) return results.map(result => result.status === 'sent' ? { ...result, syncDeferred: true } : result);
+    } catch {
+        return results.map(result => result.status === 'sent' ? { ...result, receiptWarning: true } : result);
+    }
     return results;
 }
 
@@ -467,6 +504,27 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         for (const [id, receipt] of Object.entries(receipts)) {
             if (!state.receipts[id]?.messageId) state.receipts[id] = receipt;
         }
+    }
+    function saveLocalReceipts(receipts) {
+        try {
+            storage.setItem(receiptKey, JSON.stringify(receipts));
+        } catch {
+            throw new RequestError(500, '无法保存本机发送记录，上传队列已暂停。', 'sync-receipts');
+        }
+    }
+    function receiptJournal(state) {
+        const journal = readReceipts();
+        const before = { ...state.receipts };
+        return () => {
+            for (const [id, receipt] of Object.entries(state.receipts)) {
+                if (before[id] !== receipt) journal[id] = receipt;
+            }
+            // A definitively rejected send clears the pending entry it created.
+            for (const id of Object.keys(journal)) {
+                if (!state.receipts[id]) delete journal[id];
+            }
+            saveLocalReceipts(journal);
+        };
     }
     async function syncedState() {
         const update = await cloud?.start();
@@ -505,24 +563,8 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         }
         const receipts = readReceipts();
         mergeReceipts(state, receipts);
-        const before = { ...state.receipts };
-        const results = await action({
-            state,
-            async save() {
-                for (const [id, receipt] of Object.entries(state.receipts)) {
-                    if (before[id] !== receipt) receipts[id] = receipt;
-                }
-                // A definitively rejected send clears the pending entry it created.
-                for (const id of Object.keys(receipts)) {
-                    if (!state.receipts[id]) delete receipts[id];
-                }
-                try {
-                    storage.setItem(receiptKey, JSON.stringify(receipts));
-                } catch {
-                    throw new RequestError(500, '无法保存本机发送记录，上传队列已暂停。', 'sync-receipts');
-                }
-            },
-        });
+        const save = receiptJournal(state);
+        const results = await action({ state, save: async () => save() });
         return results.map(result => ({ ...result, syncDeferred: true }));
     }
     function write(action, destination) {
@@ -538,10 +580,36 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
             }
             const state = update?.state ?? read();
             if (!update) mergeReceipts(state, readReceipts());
+            const saveReceipts = update && destination ? receiptJournal(state) : null;
+            let localOnly = false;
             return action({
                 state,
-                async save() {
-                    if (update) await update.save(state);
+                async save({ confirmed } = {}) {
+                    if (localOnly) {
+                        saveReceipts();
+                        return true;
+                    }
+                    if (update) {
+                        let savedLocally = false;
+                        if (confirmed?.length && saveReceipts) {
+                            try {
+                                saveReceipts();
+                                savedLocally = true;
+                            } catch {
+                                // If local storage is full, the cloud can still save the receipt.
+                            }
+                        }
+                        try {
+                            await update.save(state);
+                        } catch (error) {
+                            if (!saveReceipts || (!confirmed?.length && !['sync-invalid', 'sync-offline'].includes(error.code))) throw error;
+                            if (!savedLocally) saveReceipts();
+                            localOnly = true;
+                            unavailableUntil = Date.now() + 15_000;
+                            return true;
+                        }
+                        if (savedLocally) storage.removeItem(receiptKey);
+                    }
                     cache(state, !update);
                 },
             });
