@@ -504,12 +504,36 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
     let mode = ['vps', 'managed'].includes(initialMode) ? initialMode : 'browser';
     let sealKey;
     let sealFetchedAt;
-    async function getSealKey(timeout = 8000) {
+    const probeRelay = (path, timeout = 8000) => relayRequest?.(`${relayApi}/${path}`, {
+        redirect: 'error', signal: AbortSignal.timeout(timeout),
+    });
+    function probeFailure(error) {
+        const status = error.status;
+        let message = '未能连接酒馆的 VPS 转发接口，请检查当前酒馆连接后重试。';
+        if ([401, 403].includes(status)) message = `酒馆拒绝访问 VPS 转发接口（HTTP ${status}）。请重新登录当前酒馆后重试。`;
+        else if ([404, 405].includes(status)) message = `当前酒馆找不到 VPS 转发接口（HTTP ${status}）。请查看服务端插件是否已加载。`;
+        else if (status >= 500) message = `VPS 转发接口暂时不可用（HTTP ${status}）。请查看酒馆启动日志。`;
+        else if (status === 200) message = '转发接口返回了网页。请检查酒馆登录状态或反向代理转发规则。';
+        else if (error.name === 'TimeoutError') message = '请求 VPS 转发接口超时。请检查浏览器到酒馆的连接。';
+        return new RequestError(status ?? 502, message, 'relay-not-sent');
+    }
+    async function getSealKey(timeout = 8000, diagnose = true) {
         if (sealKey && Date.now() - sealFetchedAt < 90_000) return sealKey;
-        const keyInfo = await relayRequest?.(`${relayApi}/key`, { redirect: 'error', signal: AbortSignal.timeout(timeout) }).catch(() => null);
+        let keyInfo;
+        try {
+            keyInfo = await probeRelay('key', timeout);
+        } catch (error) {
+            if (diagnose && [404, 405].includes(error.status)) {
+                const older = await probeRelay('status', 6000)?.catch(() => null);
+                if (older?.version === 1) {
+                    throw new RequestError(503, 'VPS 转发已加载，但缺少 HTTP 加密接口。请更新图库投递的服务端插件并重启酒馆。', 'relay-not-sent');
+                }
+            }
+            throw probeFailure(error);
+        }
         if (keyInfo?.version !== 1 || !/^[A-Za-z0-9_-]{43}$/.test(keyInfo.publicKey)
             || !/^[A-Za-z0-9_-]{43}$/.test(keyInfo.binding) || !Number.isSafeInteger(keyInfo.expires)) {
-            throw new RequestError(503, '当前 HTTP 酒馆需要更新 VPS 转发服务端。', 'relay-not-sent');
+            throw new RequestError(503, 'VPS 转发接口返回了不兼容的加密配置。请确认加载的是最新版图库投递服务端。', 'relay-not-sent');
         }
         sealKey = keyInfo;
         sealFetchedAt = Date.now();
@@ -727,7 +751,7 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
             if (value === 'managed') await managedSettings();
             if (value === 'vps') {
                 if (requiresSealedRelay()) await getSealKey();
-                const status = await relayRequest?.(`${relayApi}/status`, { redirect: 'error', signal: AbortSignal.timeout(8_000) }).catch(() => null);
+                const status = await probeRelay('status')?.catch(error => { throw probeFailure(error); });
                 if (status?.version !== 1) throw new RequestError(503, '当前云酒馆未启用兼容的 VPS 转发。请先按 GitHub 安装说明部署服务端。');
                 if (!status.connected) throw new RequestError(503, 'VPS 转发已启用，但服务器暂时连不上 Discord。');
             }
@@ -737,7 +761,7 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         async getSettings() {
             if (mode === 'managed') return managedSettings();
             if (mode === 'browser' && requiresSealedRelay() && !storage.getItem(routeKey)) {
-                const available = await getSealKey(2000).catch(() => null);
+                const available = await getSealKey(2000, false).catch(() => null);
                 if (available && !storage.getItem(routeKey)) mode = 'vps';
             }
             try {

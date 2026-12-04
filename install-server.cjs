@@ -11,7 +11,7 @@ const { Writable } = require('node:stream');
 function isTavernRoot(directory) {
     try {
         const manifest = JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8'));
-        return manifest.name === 'sillytavern' && statSync(join(directory, 'server.js')).isFile();
+        return ['sillytavern', 'luker', '@funnycups/luker'].includes(manifest.name) && statSync(join(directory, 'server.js')).isFile();
     } catch {
         return false;
     }
@@ -29,11 +29,11 @@ async function selectRoot(argument) {
     const installedLocation = findAncestor(__dirname);
     if (installedLocation) return installedLocation;
 
-    const guesses = [findAncestor(process.cwd()), join(homedir(), 'SillyTavern'), join(homedir(), 'Documents', 'SillyTavern')];
+    const guesses = [findAncestor(process.cwd()), ...['SillyTavern', 'Luker'].flatMap(name => [join(homedir(), name), join(homedir(), 'Documents', name)])];
     const suggestion = guesses.find(path => path && isTavernRoot(path));
     const terminal = createInterface({ input: process.stdin, output: process.stdout });
     try {
-        const label = suggestion ? `回车使用 ${suggestion}，或粘贴另一个酒馆目录：` : '请粘贴 SillyTavern 根目录（含 server.js 的文件夹）：';
+        const label = suggestion ? `回车使用 ${suggestion}，或粘贴另一个酒馆目录：` : '请粘贴 SillyTavern 或 Luker 根目录（含 server.js 的文件夹）：';
         const input = (await terminal.question(label)).trim().replace(/^"(.*)"$/, '$1');
         if (!input && !suggestion) throw new Error('没有提供酒馆安装目录。');
         return resolve(input || suggestion);
@@ -131,7 +131,7 @@ async function main() {
     const managed = args.includes('--managed');
     const [rootArgument, configArgument] = args.filter(arg => arg !== '--managed');
     const selected = await selectRoot(rootArgument);
-    if (!isTavernRoot(selected)) throw new Error(`这个目录不是 SillyTavern 根目录：${selected}`);
+    if (!isTavernRoot(selected)) throw new Error(`找不到 SillyTavern 或 Luker 的根目录：${selected}`);
     const root = realpathSync(selected);
     const standardConfig = resolve(root, configArgument ?? 'config.yaml');
     const existingConfig = existsSync(standardConfig);
@@ -162,8 +162,9 @@ async function main() {
         writeAtomically(config, newConfig, mode);
     }
     if (managed) await configureManagedTarget(plugin);
-    console.log(`图库投递服务端已安装到 ${plugin}`);
-    console.log('重启 SillyTavern 后，在酒馆魔法棒菜单打开「柏宝绘 · 图库投递」。');
+    const { info } = await import('./server/bai-discord/index.mjs');
+    console.log(`图库投递服务端 ${info.version} 已安装到 ${plugin}`);
+    console.log('重启酒馆后，在魔法棒菜单打开「柏宝绘 · 图库投递」。');
 }
 
 main().catch(error => {

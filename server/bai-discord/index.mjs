@@ -8,6 +8,7 @@ import nacl from './tweetnacl.cjs';
 
 export const info = {
     id: 'bai-discord',
+    version: '2.7.1',
     name: '柏宝绘 · Discord 图库投递',
     description: '将选中的柏宝绘图片发到指定的 Discord 帖子。',
 };
@@ -326,16 +327,16 @@ export async function init(router, {
         try {
             const status = await fetchDiscord('https://discord.com/api/v10/gateway', { redirect: 'error', signal: AbortSignal.timeout(5_000) });
             await status.body?.cancel().catch(() => {});
-            return { version: 1, connected: status.ok || status.status === 429 };
+            return { version: 1, serviceVersion: info.version, connected: status.ok || status.status === 429 };
         } catch {
-            return { version: 1, connected: false };
+            return { version: 1, serviceVersion: info.version, connected: false };
         }
     }, true);
     route('post', '/relay', context => relayWebhook(context, fetchDiscord), true);
 
     route('get', '/relay/key', ({ request }) => {
         const expires = Date.now() + envelopeLifetime;
-        return { version: 1, publicKey: relayPublicKey, expires, binding: clientBinding(request, expires).toString('base64url') };
+        return { version: 1, serviceVersion: info.version, publicKey: relayPublicKey, expires, binding: clientBinding(request, expires).toString('base64url') };
     }, true);
 
     route('post', '/relay/sealed', ({ request }) => {

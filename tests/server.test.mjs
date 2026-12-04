@@ -172,6 +172,22 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
     assert.equal(created.targets.at(-1).threadId, ids.other);
     assert.deepEqual(posts, [{ threadId:ids.thread, title:undefined }, { threadId:null, title:'用户新建' }]);
     assert.ok(requests.every(({ path }) => path.endsWith('/relay/key') || path.endsWith('/relay/sealed')));
+
+    let status = 401;
+    let legacy = false;
+    const unavailable = createBrowserDelivery({
+        account: 'unavailable', storage: { getItem() {}, setItem() { assert.fail('a failed probe must not save VPS mode'); } },
+        relayRequest: async path => {
+            if (legacy && path.endsWith('/status')) return { version: 1, connected: true };
+            throw Object.assign(new Error('test HTTP failure'), { status });
+        },
+    });
+    await assert.rejects(unavailable.setNetworkMode('vps'), { status: 401, message: /重新登录/ });
+    status = 404;
+    await assert.rejects(unavailable.setNetworkMode('vps'), { status: 404, message: /服务端插件是否已加载/ });
+    legacy = true;
+    await assert.rejects(unavailable.setNetworkMode('vps'), { status: 503, message: /缺少 HTTP 加密接口/ });
+    assert.equal(unavailable.getNetworkMode(), 'browser');
 });
 
 test('managed relay exposes only assigned targets and reuses receipts across devices without sending their secrets', async t => {
