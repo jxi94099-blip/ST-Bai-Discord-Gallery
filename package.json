@@ -1,0 +1,13 @@
+{
+  "name": "st-bai-discord-gallery",
+  "version": "2.5.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "bai-discord-install": "install-server.cjs"
+  },
+  "files": [
+    "install-server.cjs",
+    "server/bai-discord/"
+  ]
+}

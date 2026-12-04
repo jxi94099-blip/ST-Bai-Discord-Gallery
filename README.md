@@ -17,11 +17,22 @@ https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery
 
 **普通用户**在「图库投递 → 发送网络」选择「经 VPS 发送」并保存。插件会检查 VPS 能否访问 Discord。帖子、Webhook 和发送记录沿用现有配置。每台设备可以独立切换发送方式。
 
-**云酒馆管理员**只需部署一次。
+**云酒馆管理员**在 VPS 上进入 SillyTavern 根目录（`server.js` 所在目录），运行下面一条命令。安装器直接从 GitHub 获取文件，安装到 `plugins/bai-discord`，备份原配置后启用服务端插件。已保存的配置和图库会保留。
 
-1. 下载 [VPS 服务端 ZIP](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-vps-2.5.0.zip?raw=true)，解压到 **SillyTavern 根目录的 `plugins`**。结果应有 `plugins/bai-discord/index.mjs`。已有同名服务端插件时，用包内文件覆盖对应程序文件，保留现有 `data`。
-2. 在酒馆根目录的 `config.yaml` 中设 `enableServerPlugins: true`，重启酒馆。使用 Docker 时，在容器可读且可持久保存的插件目录做同样配置。默认直连模式的安装方式照常适用。
-3. 用 **HTTPS** 打开云酒馆，在扩展列表更新到 2.5.0 或更高版本，再点「发送网络」。如果测试失败，检查酒馆进程所在环境到 `discord.com:443` 的网络。
+```sh
+npx --yes --ignore-scripts --package=https://codeload.github.com/jxi94099-blip/ST-Bai-Discord-Gallery/tar.gz/refs/heads/main bai-discord-install .
+```
+
+重启酒馆后，用 **HTTPS** 打开云酒馆，在扩展列表更新到 2.5.0 或更高版本，再点「发送网络」。如果测试失败，检查酒馆进程所在环境到 `discord.com:443` 的网络。
+
+<details>
+<summary>Docker、其他配置路径和手动安装</summary>
+
+Docker 使用官方配置时，在容器内以运行酒馆的账号执行同一条命令，再重启容器。`/home/node/app/plugins` 需要挂载到持久目录。安装器会跟随官方镜像的 `config.yaml` 链接修改挂载中的配置。使用自定义 `--configPath` 时，把该配置文件路径附在命令末尾。
+
+也可以使用 [VPS 服务端 ZIP](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-vps-2.5.0.zip?raw=true)。将包内的 `bai-discord` 目录放进酒馆根目录的 `plugins`，在酒馆配置里设置 `enableServerPlugins: true`，再重启。已有同名插件时，用包内的程序文件覆盖，保留 `data`。
+
+</details>
 
 VPS 模式下，浏览器通过当前酒馆站点把 Webhook 凭据交给转发接口处理本次请求。VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。该转发接口只连接 Discord 官方 API，凭据随本次请求使用。测试连接使用 Discord 的公开接口。若反向代理在上传途中返回 504，可检查它的读取超时时间，建议至少 180 秒。
 
