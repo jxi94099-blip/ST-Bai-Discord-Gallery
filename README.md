@@ -78,8 +78,8 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 - 「全选含已上传」会选择当前筛选结果中的所有图片，包括尚未加载到页面的图片。发送时同一帖子内的已上传记录仍用于去重。
 - 「全选仅未上传」按当前目标帖子核对当前浏览器的插件上传记录，选中当前筛选结果并排除已确认发送的图片。同一张图发过其他帖子仍然可选。Discord 上手动上传的图和 1.x 服务端的记录无法通过这个按钮核对。
 - 点开图片预览，可以用图片两侧的按钮、方向键或在图上横滑来切换。预览底部可勾选或取消选择当前图。
-- 从单人聊天打开图库时会自动选中当前角色。图库的角色筛选和帖子的自动分发角色下拉框都支持按角色名搜索。
-- 图库「删除」菜单可以删除当前筛选结果里已上传到目标帖子的原图，或删除当前筛选结果里的全部原图。确认前会显示张数。删除的是酒馆原图，聊天里引用的原图可能无法显示。Discord 附件会保留。
+- 角色筛选只显示图库里有图片的角色。删掉当前角色的最后一张图后会回到「全部角色」。从单人聊天打开图库时，当前角色有图就会自动选中。图库的角色筛选和帖子的自动分发角色下拉框都支持按角色名搜索。
+- 勾选图片后，可以用图库的「删除 → 删除已选图片」一次删除，也支持跨角色勾选。「删除已上传的」和「删除全部」按当前筛选结果处理。确认前会显示张数。删除的是酒馆原图，聊天里引用的原图可能无法显示。Discord 附件会保留。
 
 ## 评论方式
 
@@ -104,6 +104,6 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 
 同步文件暂时读不到时，已同步过的设备仍可用最近保存的目标和 Webhook 上传。发送记录先留在本机，恢复后刷新图库即可补同步。
 
-旧的待确认图片会跳过，队列继续发送其余图片。若已在 Discord 核对这些图片尚未发出，可以在「发送记录」单张重试，或点「核对后重试 N 张」统一重试。
+旧的待确认图片会跳过，队列继续发送其余图片。若已在 Discord 核对这些图片尚未发出，可以在「发送记录」单张重试，或点「核对后重试 N 张」，选择「逐张发送」或「合并发送」。合并重试会按目标和原来的生图参数清理设置分组，每条回复最多 10 张。2.7.1 VPS 服务端可直接配合 2.7.2 扩展使用。
 
-[2.7.1 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.7.1.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)
+[2.7.2 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.7.2.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)

@@ -210,12 +210,12 @@ async function fetchGallery() {
     // TavernHelper exposes chat data but has no user-image listing interface.
     const folders = await request('/api/images/folders', { method: 'POST', data: {} });
     if (!Array.isArray(folders)) throw new Error('酒馆返回了无法读取的图库目录。');
-    const groups = folders.filter(folder => typeof folder === 'string' && folder.startsWith(folderPrefix) && folder !== previewFolder)
+    const roleFolders = folders.filter(folder => typeof folder === 'string' && folder.startsWith(folderPrefix) && folder !== previewFolder)
         .sort((first, second) => first.localeCompare(second, 'zh-CN'));
     const images = [];
     let failed = 0;
-    for (let offset = 0; offset < groups.length; offset += 5) {
-        const batch = groups.slice(offset, offset + 5);
+    for (let offset = 0; offset < roleFolders.length; offset += 5) {
+        const batch = roleFolders.slice(offset, offset + 5);
         const entries = await Promise.allSettled(batch.map(folder => request('/api/images/list', {
             method: 'POST', data: { folder, sortField: 'date', sortOrder: 'desc' },
         })));
@@ -237,25 +237,28 @@ async function fetchGallery() {
             }
         });
     }
+    const groups = [...new Set(images.map(image => image.folder))];
     return { groups, images, failed };
 }
 
-function groupByThread(items) {
+function groupItems(items, keyFor) {
     const destinations = new Map();
     for (const item of items) {
-        const { threadId } = item.target;
-        if (!destinations.has(threadId)) destinations.set(threadId, []);
-        destinations.get(threadId).push(item);
+        const key = keyFor(item);
+        if (!destinations.has(key)) destinations.set(key, []);
+        destinations.get(key).push(item);
     }
     return destinations;
 }
 
-function makeBatches(items, together) {
+function makeBatches(items, together, retry, stripMetadata) {
     if (!together) return items.map(item => [item]);
     const batches = [];
-    for (const threadItems of groupByThread(items).values()) {
-        for (let start = 0; start < threadItems.length; start += maxAttachments) {
-            batches.push(threadItems.slice(start, start + maxAttachments));
+    const groups = groupItems(items, ({ target, stripMetadata: previous }) =>
+        JSON.stringify([target.id, target.threadId, retry ? (previous ?? stripMetadata) : stripMetadata]));
+    for (const group of groups.values()) {
+        for (let start = 0; start < group.length; start += maxAttachments) {
+            batches.push(group.slice(start, start + maxAttachments));
         }
     }
     return batches;
@@ -381,6 +384,7 @@ export async function mount() {
         const canSelect = Boolean(visibleImages().length) && !inactive;
         actions['select-all'].disabled = !canSelect;
         actions['select-new'].disabled = !canSelect;
+        actions['delete-selected'].disabled = inactive || !state.selected.size;
         actions['delete-uploaded'].disabled = !canSelect;
         actions['delete-all'].disabled = !canSelect;
         if (dialogs.preview.open) syncPreviewSelection();
@@ -444,12 +448,17 @@ export async function mount() {
         renderSelection();
     }
 
-    async function reviewDeletion(onlyUploaded) {
+    async function reviewDeletion(mode) {
         refs.deleteMenu.open = false;
-        let images = visibleImages();
+        const selectedOnly = mode === 'selected';
+        const onlyUploaded = mode === 'uploaded';
+        const visible = visibleImages();
+        let images = selectedOnly ? [...state.selected.values()] : visible;
         if (state.sending || state.checking || state.loading || !images.length) return;
         let items = [];
-        let scope = '当前筛选结果里的全部图片';
+        let scope = selectedOnly ? '已勾选的图片' : '当前筛选结果里的全部图片';
+        const visiblePaths = selectedOnly ? new Set(visible.map(image => image.src)) : null;
+        const outsideFilter = selectedOnly ? images.filter(image => !visiblePaths.has(image.src)).length : 0;
         let unchecked = 0;
         if (onlyUploaded) {
             if (!delivery || !refs.targets.value) return showMessage(refs.notice, '先选目标帖子，再核对哪些图片已上传。', 'warning');
@@ -475,8 +484,8 @@ export async function mount() {
             return showMessage(refs.notice, message, 'warning');
         }
         showMessage(refs.notice);
-        refs.deleteTitle.textContent = onlyUploaded ? '删除已上传图片' : '删除全部图片';
-        refs.deleteSummary.textContent = `${scope}，共 ${images.length} 张。${unchecked ? `另有 ${unchecked} 张记录无法核对，会保留。` : ''}`;
+        refs.deleteTitle.textContent = selectedOnly ? '删除已选图片' : onlyUploaded ? '删除已上传图片' : '删除全部图片';
+        refs.deleteSummary.textContent = `${scope}，共 ${images.length} 张。${outsideFilter ? `其中 ${outsideFilter} 张不在当前筛选结果里。` : ''}${unchecked ? `另有 ${unchecked} 张记录无法核对，会保留。` : ''}`;
         refs.deleteButton.textContent = `删除 ${images.length} 张原图`;
         state.deleteDraft = { images, items };
         dialogs['delete-images'].returnValue = '';
@@ -574,8 +583,9 @@ export async function mount() {
             state.groups = groups;
             state.galleryIssue = failed ? `${failed} 个目录读取失败` : '';
             const chatRole = followChat ? currentChatRole() : '';
-            const currentFolder = chatRole ? matchingFolder(groups, chatRole) : refs.folders.value;
-            if (chatRole && currentFolder !== refs.folders.value) {
+            const previousFolder = refs.folders.value;
+            const currentFolder = chatRole ? matchingFolder(groups, chatRole) : groups.includes(previousFolder) ? previousFolder : '';
+            if (currentFolder !== previousFolder) {
                 refs.search.value = '';
                 state.limit = pageSize;
                 state.anchor = '';
@@ -624,9 +634,10 @@ export async function mount() {
         fields.label.maxLength = state.editing.startsWith('legacy:') ? 60 : 100;
         fields.label.value = target?.label ?? '';
         fields.link.value = target ? threadLink(target) : '';
-        const folders = [...new Set([...state.groups, ...(target?.folder ? [target.folder] : [])])];
-        const available = folders.filter(folder => !state.targets.some(item => item.id !== target?.id && item.folder === folder));
-        setOptions(fields.folder, [['', '仅手动选择此帖'], ...available.map(folder => [folder, roleName(folder)])], target?.folder ?? refs.folders.value);
+        const available = state.groups.filter(folder => !state.targets.some(item => item.id !== target?.id && item.folder === folder));
+        const roleOptions = available.map(folder => [folder, roleName(folder)]);
+        if (target?.folder && !available.includes(target.folder)) roleOptions.push([target.folder, '保留原绑定']);
+        setOptions(fields.folder, [['', '仅手动选择此帖'], ...roleOptions], target?.folder ?? refs.folders.value);
         targetRolePicker.sync();
         const webhooks = state.webhooks.filter(hook => !target || hook.id.startsWith('legacy:') === target.id.startsWith('legacy:'))
             .map(hook => [hook.id, hookLabel(hook)]);
@@ -988,7 +999,7 @@ export async function mount() {
             const names = [...new Set(missing.map(item => item.image.role))];
             return showMessage(refs.notice, `这些角色还没配置唯一的帖子：${names.join('、')}。请添加对应帖子，或为本次上传手动选择一个帖子。`, 'warning');
         }
-        refs.confirmList.replaceChildren(...[...groupByThread(items).values()].map(threadItems => {
+        refs.confirmList.replaceChildren(...[...groupItems(items, item => item.target.threadId).values()].map(threadItems => {
             const { target } = threadItems[0];
             const item = make('li');
             item.append(link(target.label, threadLink(target)), make('span', '', `${threadItems.length} 张`));
@@ -1002,10 +1013,10 @@ export async function mount() {
             if (other) refs.confirmText.textContent += ` 已选图里有 ${other} 张来自其他角色，也会发到同一个帖子。`;
         }
         refs.confirmButton.textContent = retry ? `确认没发出，重试 ${items.length} 张` : `上传 ${items.length} 张`;
-        refs.deliveryMode.hidden = retry || items.length < 2;
+        refs.deliveryMode.hidden = items.length < 2;
         refs.batchHint.hidden = !usesBatchMode();
         refs.metadataOption.hidden = retry;
-        refs.stripMetadata.checked = retry ? items[0].stripMetadata : true;
+        refs.stripMetadata.checked = true;
         state.draft = { items, retry };
         dialogs.confirm.returnValue = '';
         dialogs.confirm.showModal();
@@ -1071,7 +1082,7 @@ export async function mount() {
         let syncIssue = '';
         let skippedPending = 0;
         const replies = new Set();
-        const batches = makeBatches(items, together);
+        const batches = makeBatches(items, together, retry, stripMetadata);
         try {
             for (let index = 0; index < batches.length && !stopped; index++) {
                 const batch = batches[index];
@@ -1194,8 +1205,9 @@ export async function mount() {
     actions.more.addEventListener('click', () => { state.limit += pageSize; renderGallery(); renderSelection(); });
     actions['select-all'].addEventListener('click', () => selectAll(false));
     actions['select-new'].addEventListener('click', () => selectAll(true));
-    actions['delete-uploaded'].addEventListener('click', () => reviewDeletion(true));
-    actions['delete-all'].addEventListener('click', () => reviewDeletion(false));
+    actions['delete-selected'].addEventListener('click', () => reviewDeletion('selected'));
+    actions['delete-uploaded'].addEventListener('click', () => reviewDeletion('uploaded'));
+    actions['delete-all'].addEventListener('click', () => reviewDeletion('all'));
     dialogs['delete-images'].addEventListener('close', () => {
         const draft = state.deleteDraft;
         state.deleteDraft = null;
