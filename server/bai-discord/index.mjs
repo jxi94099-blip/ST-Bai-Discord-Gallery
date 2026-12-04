@@ -8,7 +8,7 @@ import nacl from './tweetnacl.cjs';
 
 export const info = {
     id: 'bai-discord',
-    version: '2.8.3',
+    version: '2.9.0',
     name: '图库投递',
     description: '将图库中选中的图片发到指定的 Discord 帖子。',
 };
@@ -425,7 +425,7 @@ export async function init(router, {
         if (!Array.isArray(images) || images.length > 40) throw new RequestError(400, '每次最多核对 40 张图片。');
         const { state } = await managedContext(request);
         const threads = new Map(state.targets.map(target => [target.id, target.threadId]));
-        const sentThreads = new Set(Object.keys(state.receipts).filter(key => state.receipts[key].messageId).map(key => key.split(':', 1)[0]));
+        const recordedThreads = new Set(Object.keys(state.receipts).map(key => key.split(':', 1)[0]));
         const results = [];
         for (const reference of images) {
             const threadId = threads.get(reference?.targetId);
@@ -434,11 +434,14 @@ export async function init(router, {
                 continue;
             }
             let result = 'new';
-            if (sentThreads.has(threadId)) {
+            if (recordedThreads.has(threadId)) {
                 try {
-                    const { bytes, mime } = await prepareImage(request.user.directories.userImages, reference, false);
-                    const sent = buffer => state.receipts[`${threadId}:${createHash('sha256').update(buffer).digest('hex')}`]?.messageId;
-                    result = sent(bytes) || sent(stripGenerationMetadata(bytes, mime)) ? 'sent' : 'new';
+                    const { rawBytes, cleanBytes } = await prepareImage(request.user.directories.userImages, reference, false);
+                    const receipt = buffer => state.receipts[`${threadId}:${createHash('sha256').update(buffer).digest('hex')}`];
+                    const raw = receipt(rawBytes);
+                    const clean = rawBytes === cleanBytes ? raw : receipt(cleanBytes);
+                    if (raw?.messageId || clean?.messageId) result = 'sent';
+                    else if (raw?.pending || clean?.pending) result = 'pending';
                 } catch {
                     result = 'unreadable';
                 }

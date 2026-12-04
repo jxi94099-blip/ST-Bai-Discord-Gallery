@@ -509,6 +509,13 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
     const key = namespace + String(account);
     const receiptKey = `${key}/unsynced-receipts`;
     const routeKey = `${key}/network`;
+    const markedKey = `${key}/marked-queues`;
+    function rawMarkedQueues() {
+        const raw = storage.getItem(markedKey);
+        const queues = raw ? JSON.parse(raw) : [];
+        if (!Array.isArray(queues)) throw new RequestError(500, '无法读取本设备的待发队列。');
+        return queues;
+    }
     const initialMode = storage.getItem(routeKey);
     let mode = ['vps', 'managed'].includes(initialMode) ? initialMode : 'browser';
     let sealKey;
@@ -772,6 +779,14 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
     }
     return {
         getNetworkMode: () => mode,
+        readMarkedQueues: rawMarkedQueues,
+        withMarkedQueues(action) {
+            const run = () => action(rawMarkedQueues(), queues => storage.setItem(markedKey, JSON.stringify(queues)));
+            return locks ? locks.request(markedKey, { ifAvailable: true }, lock => {
+                if (!lock) throw new RequestError(409, '另一个标签页正在更新待发队列，请稍后重试。');
+                return run();
+            }) : run();
+        },
         async setNetworkMode(value) {
             if (!['browser', 'vps', 'managed'].includes(value)) throw new RequestError(400, '请选择发送网络。');
             if (value === 'managed') await managedSettings();
@@ -819,10 +834,11 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         importTargets: body => write(context => importTargets(context, body)),
         createPost: body => write(context => createPost(context, body, fetchGallery, fetchDiscord)),
         async findUploaded(items) {
+            const uploaded = new Set();
+            const unverified = new Set(items.filter(item => !item.target).map(item => item.image.src));
+            let unreadable = 0;
+            let unavailable = unverified.size;
             if (mode === 'managed') {
-                const uploaded = new Set();
-                let unreadable = 0;
-                let unavailable = items.filter(item => !item.target).length;
                 const candidates = items.filter(item => item.target);
                 for (let offset = 0; offset < candidates.length; offset += 40) {
                     const page = candidates.slice(offset, offset + 40);
@@ -831,33 +847,37 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
                     if (!Array.isArray(results) || results.length !== page.length) throw new RequestError(502, '酒馆返回的上传记录不完整。');
                     for (const [index, result] of results.entries()) {
                         if (result === 'sent') uploaded.add(page[index].image.src);
+                        else if (result !== 'new') unverified.add(page[index].image.src);
                         if (result === 'unreadable') unreadable++;
                         if (result === 'unavailable') unavailable++;
                     }
                 }
-                return { uploaded, unreadable, unavailable };
+                return { uploaded, unverified, unreadable, unavailable };
             }
             const update = await cloud?.start();
             const state = update?.state ?? read();
             mergeReceipts(state, readReceipts());
             const { receipts } = state;
-            const sentThreads = new Set(Object.keys(receipts).filter(key => receipts[key].messageId).map(key => key.split(':', 1)[0]));
-            const uploaded = new Set();
-            let unreadable = 0;
-            const candidates = items.filter(({ target }) => target && sentThreads.has(target.threadId));
+            const recordedThreads = new Set(Object.keys(receipts).map(key => key.split(':', 1)[0]));
+            const candidates = items.filter(({ target }) => target && recordedThreads.has(target.threadId));
             for (let offset = 0; offset < candidates.length; offset += 4) {
                 await Promise.all(candidates.slice(offset, offset + 4).map(async ({ image, target }) => {
-                    const hasReceipt = async bytes => Boolean(receipts[`${target.threadId}:${await imageHash(bytes)}`]?.messageId);
+                    const findReceipt = async bytes => receipts[`${target.threadId}:${await imageHash(bytes)}`];
                     try {
                         const { bytes, mime } = await readGalleryImage(fetchGallery, image.folder, image.fileName);
-                        if (await hasReceipt(bytes)) return uploaded.add(image.src);
-                        if (await hasReceipt(stripGenerationMetadata(bytes, mime))) uploaded.add(image.src);
+                        const raw = await findReceipt(bytes);
+                        if (raw?.messageId) return uploaded.add(image.src);
+                        const cleaned = stripGenerationMetadata(bytes, mime);
+                        const clean = cleaned === bytes ? raw : await findReceipt(cleaned);
+                        if (clean?.messageId) uploaded.add(image.src);
+                        else if (raw?.pending || clean?.pending) unverified.add(image.src);
                     } catch {
                         unreadable++;
+                        unverified.add(image.src);
                     }
                 }));
             }
-            return { uploaded, unreadable };
+            return { uploaded, unverified, unreadable, unavailable };
         },
         saveTarget: body => write(context => saveTarget(context, body, fetchDiscord)),
         deleteTarget: id => write(context => deleteTarget(context, id)),

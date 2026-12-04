@@ -1,6 +1,7 @@
 import { connectBrowserDelivery, galleryImagePath } from './browser-delivery.js';
-import { attachedRole, gallerySource, isBaiFolder, matchingFolder, matchingTarget, previewFolder, roleName } from './role-routing.js';
+import { attachedRole, galleryRoles, gallerySource, matchingRole, matchingRoleTarget, matchingTarget, previewFolder, roleName } from './role-routing.js';
 import { importStarmapChatImages, importStarmapFiles } from './starmap-gallery.js';
+import { addMarks, collectTrackedMarks, marksFor, planMarkedBatch, trackRole } from './marked-queues.js';
 
 const legacyApi = '/api/plugins/bai-discord';
 const pageSize = 36;
@@ -80,7 +81,9 @@ async function openDelivery() {
         async disconnectSync() { return combined(await browser.disconnectSync()); },
         async findUploaded(items) {
             const eligible = items.filter(item => !isLegacy(item.target?.id));
-            return { ...await browser.findUploaded(eligible), unavailable: items.length - eligible.length };
+            const result = await browser.findUploaded(eligible);
+            for (const { image, target } of items) if (isLegacy(target?.id)) result.unverified.add(image.src);
+            return { ...result, unavailable: (result.unavailable ?? 0) + items.length - eligible.length };
         },
         send: data => isLegacy(data.targetId) ? request(`${legacyApi}/send`, { method: 'POST', data: { ...data, targetId: unwrap(data.targetId) } }) : browser.send(data),
         sendBatch: data => isLegacy(data.targetId) ? request(`${legacyApi}/send-batch`, { method: 'POST', data: { ...data, targetId: unwrap(data.targetId) } }) : browser.sendBatch(data),
@@ -205,12 +208,12 @@ function niceError(error) {
     return error.message;
 }
 
-async function fetchGallery(source) {
+async function fetchGallery(onlyRoles) {
     // TavernHelper exposes chat data but has no user-image listing interface.
     const folders = await request('/api/images/folders', { method: 'POST', data: {} });
     if (!Array.isArray(folders)) throw new Error('酒馆返回了无法读取的图库目录。');
     const roleFolders = folders.filter(folder => typeof folder === 'string' && folder !== previewFolder
-        && (source === 'starmap' || isBaiFolder(folder)))
+        && (!onlyRoles || onlyRoles.has(folder) || onlyRoles.has(roleName(folder))))
         .sort((first, second) => first.localeCompare(second, 'zh-CN'));
     const images = [];
     let failed = 0;
@@ -227,7 +230,8 @@ async function fetchGallery(source) {
             const folder = batch[index];
             for (const fileName of entry.value) {
                 if (typeof fileName !== 'string' || !/\.(png|jpe?g|webp|gif)$/i.test(fileName)) continue;
-                if (gallerySource(folder, fileName) !== source) continue;
+                const source = gallerySource(folder, fileName);
+                if (!source) continue;
                 let src;
                 try {
                     src = galleryImagePath(folder, fileName);
@@ -238,8 +242,7 @@ async function fetchGallery(source) {
             }
         });
     }
-    const groups = [...new Set(images.map(image => image.folder))];
-    return { groups, images, failed };
+    return { images, failed };
 }
 
 function groupItems(items, keyFor) {
@@ -276,28 +279,63 @@ export async function mount() {
     const dialogs = Object.fromEntries([...container.querySelectorAll('[data-dialog]')].map(node => [node.dataset.dialog, node]));
     const refs = Object.fromEntries([...container.querySelectorAll('[data-ref]')].map(node => [node.dataset.ref, node]));
     const actions = Object.fromEntries([...container.querySelectorAll('[data-action]')].map(node => [node.dataset.action, node]));
+    const dropdowns = [...container.querySelectorAll('.bd-select-menu, .bd-role-picker details')];
+    container.addEventListener('pointerdown', event => {
+        for (const dropdown of dropdowns) {
+            if (dropdown.open && dropdown.closest('dialog') === event.target.closest('dialog') && !dropdown.contains(event.target)) dropdown.open = false;
+        }
+    });
+    for (const dropdown of container.querySelectorAll('.bd-select-menu')) {
+        dropdown.addEventListener('keydown', event => {
+            if (event.key !== 'Escape' || !dropdown.open) return;
+            event.preventDefault();
+            event.stopPropagation();
+            dropdown.open = false;
+            dropdown.querySelector('summary').focus();
+        });
+    }
     const state = {
-        groups: [], images: [], targets: [], webhooks: [], selected: new Map(), limit: pageSize, loading: false,
+        groups: new Map(), images: [], targets: [], webhooks: [], selected: new Map(), limit: pageSize, loading: false,
         sending: false, checking: false, anchor: '', editing: '', results: [], galleryIssue: '', settingsIssue: '', draft: null, deleteDraft: null,
+        marked: [], queueBusy: false,
     };
     const fields = refs.targetForm.elements;
     const hookFields = refs.webhookForm.elements;
     const importFields = refs.importForm.elements;
     const newPostFields = refs.newPostForm.elements;
     const syncFields = refs.syncForm.elements;
+    const markedFields = refs.markedForm.elements;
     const galleryRolePicker = createRolePicker(refs.galleryRolePicker);
     const targetRolePicker = createRolePicker(refs.targetRolePicker);
+    const markedRolePicker = createRolePicker(refs.markedRolePicker);
     let delivery;
+    let deliveryConnection;
     let previewImages = [];
     let previewIndex = -1;
     let swipeStart;
     let manualPostTitle = '';
+    let refreshAfterQueue = false;
+
+    async function connectedDelivery() {
+        if (delivery) return delivery;
+        deliveryConnection ??= openDelivery().then(connection => { delivery = connection; return connection; }).finally(() => { deliveryConnection = undefined; });
+        return deliveryConnection;
+    }
 
     function visibleImages() {
-        const folder = refs.folders.value;
+        const role = refs.folders.value;
+        const source = refs.source.value;
         const query = refs.search.value.trim().toLowerCase();
-        return state.images.filter(image => (!folder || image.folder === folder)
+        return state.images.filter(image => (source === 'all' || image.source === source) && (!role || image.role === role)
             && (!query || `${image.role} ${image.fileName}`.toLowerCase().includes(query)));
+    }
+
+    function updateRoleOptions(preferred = refs.folders.value) {
+        state.groups = galleryRoles(state.images, refs.source.value);
+        const role = matchingRole(state.groups, preferred);
+        setOptions(refs.folders, [['', '全部角色'], ...[...state.groups.keys()].map(name => [name, name])], role);
+        galleryRolePicker.sync();
+        return role;
     }
 
     function renderGallery() {
@@ -332,12 +370,12 @@ export async function mount() {
         }
         refs.grid.replaceChildren(fragment);
         const total = filtered.length;
-        refs.galleryInfo.textContent = state.loading ? '正在读取图库…' : `${total} 张图片 · ${state.groups.length} 个角色${state.galleryIssue ? ` · ${state.galleryIssue}` : ''}`;
+        refs.galleryInfo.textContent = state.loading ? '正在读取图库…' : `${total} 张图片 · ${state.groups.size} 个角色${state.galleryIssue ? ` · ${state.galleryIssue}` : ''}`;
         let empty = '';
         if (!total) {
             const sourceName = refs.source.selectedOptions[0].textContent;
             empty = state.loading ? `正在读取${sourceName}图库…` : state.galleryIssue
-                || (state.images.length ? '没有匹配的图片，试试其他角色或搜索词。' : `${sourceName}还没有已保存到酒馆的图片。`);
+                || (state.groups.size ? '没有匹配的图片，试试其他角色或搜索词。' : `${sourceName}图库里还没有图片。`);
         }
         refs.empty.textContent = empty;
         refs.empty.hidden = !empty;
@@ -346,7 +384,9 @@ export async function mount() {
 
     function renderTargets(preferred = refs.targets.value) {
         const targetOptions = state.targets.map(target => [target.id, target.label]);
-        if (state.groups.some(folder => matchingTarget(state.targets, folder, refs.source.value))) targetOptions.unshift([autoTarget, '按角色分发']);
+        if ([...state.groups.values()].some(folders => [...folders].some(([folder, source]) => matchingTarget(state.targets, folder, source)))) {
+            targetOptions.unshift([autoTarget, '按角色分发']);
+        }
         if (!targetOptions.length) targetOptions.push(['', delivery?.getNetworkMode() === 'managed' ? '没有开放的目标帖子' : '请先添加帖子']);
         else if (preferred === '') targetOptions.unshift(['', '请选择目标帖子']);
         setOptions(refs.targets, targetOptions, preferred);
@@ -364,13 +404,16 @@ export async function mount() {
                 : refs.folders.value && state.targets.length ? '给当前角色手动选一个目标帖子。'
                 : delivery?.getNetworkMode() === 'managed' ? '从管理员开放的帖子中选择。'
                     : browserHooks().length ? '新建帖子，或添加一个已有的 Discord 帖子。' : '先保存论坛频道的 Webhook，再新建或添加帖子。';
-        actions.review.disabled = actions['review-all'].disabled = !state.selected.size || !refs.targets.value || state.sending || state.loading || state.checking;
+        actions.review.disabled = actions['review-all'].disabled = !state.selected.size || !refs.targets.value || state.sending || state.loading || state.checking || state.queueBusy;
     }
 
     function renderSelection() {
-        const inactive = state.sending || state.loading || state.checking;
+        const inactive = state.sending || state.loading || state.checking || state.queueBusy;
+        actions['marked-queues'].disabled = inactive || !availableMarkedTargets().length;
+        const waiting = state.marked.reduce((sum, queue) => sum + queue.images.length, 0);
+        refs.markedSummary.textContent = waiting ? `${waiting} 张待发` : '';
         refs.source.disabled = inactive;
-        actions['import-chat-images'].hidden = refs.source.value !== 'starmap';
+        actions['import-chat-images'].hidden = refs.source.value === 'bai';
         actions['import-chat-images'].disabled = inactive;
         actions['import-image-files'].disabled = inactive;
         for (const button of refs.grid.querySelectorAll('.bd-choose')) {
@@ -393,6 +436,7 @@ export async function mount() {
         const canSelect = Boolean(visibleImages().length) && !inactive;
         actions['select-all'].disabled = !canSelect;
         actions['select-new'].disabled = !canSelect;
+        actions['select-uploaded'].disabled = !canSelect;
         actions['delete-selected'].disabled = inactive || !state.selected.size;
         actions['delete-uploaded'].disabled = !canSelect;
         actions['delete-all'].disabled = !canSelect;
@@ -401,7 +445,7 @@ export async function mount() {
     }
 
     function toggleImage(image, useRange = false) {
-        if (state.sending || state.checking || state.loading) return;
+        if (state.sending || state.checking || state.loading || state.queueBusy) return;
         if (useRange && state.anchor) {
             const images = visibleImages();
             const from = images.findIndex(item => item.src === state.anchor);
@@ -419,11 +463,11 @@ export async function mount() {
         renderSelection();
     }
 
-    async function selectAll(onlyNew) {
+    async function selectAll(scope) {
         refs.selectMenu.open = false;
         const images = visibleImages();
-        if (state.sending || state.loading || state.checking || !images.length) return;
-        if (!onlyNew) {
+        if (state.sending || state.loading || state.checking || state.queueBusy || !images.length) return;
+        if (scope === 'all') {
             for (const image of images) state.selected.set(image.src, image);
             showMessage(refs.notice);
             renderSelection();
@@ -433,13 +477,17 @@ export async function mount() {
         setGalleryChecking(true);
         showMessage(refs.notice, `正在核对 ${images.length} 张图的发送记录…`);
         try {
-            const { uploaded, unreadable, unavailable } = await delivery.findUploaded(planned(images));
+            const { uploaded, unverified } = await delivery.findUploaded(planned(images));
+            let selected = 0;
             for (const image of images) {
-                if (uploaded.has(image.src)) state.selected.delete(image.src);
-                else state.selected.set(image.src, image);
+                const matches = scope === 'uploaded' ? uploaded.has(image.src) : !uploaded.has(image.src) && !unverified.has(image.src);
+                if (matches) {
+                    state.selected.set(image.src, image);
+                    selected++;
+                } else state.selected.delete(image.src);
             }
-            const unknown = unreadable + (unavailable ?? 0);
-            showMessage(refs.notice, `已选 ${images.length - uploaded.size} 张，剔除已上传 ${uploaded.size} 张${unknown ? `，${unknown} 张记录无法核对，仍保留在选择中` : ''}。`, unknown ? 'warning' : 'success');
+            const unknown = unverified.size;
+            showMessage(refs.notice, `当前筛选选中 ${selected} 张${unknown ? `，跳过 ${unknown} 张待确认或无法核对的图` : ''}。`, unknown ? 'warning' : 'success');
         } catch (error) {
             showMessage(refs.notice, niceError(error), 'warning');
         } finally {
@@ -481,7 +529,7 @@ export async function mount() {
         if (added) {
             refs.search.value = '';
             await refresh({ followChat: true });
-            if (state.groups.includes(folder)) {
+            if (state.groups.has(folder)) {
                 refs.folders.value = folder;
                 refs.folders.dispatchEvent(new Event('change'));
             }
@@ -509,8 +557,8 @@ export async function mount() {
             items = planned(images);
             showMessage(refs.notice, `正在核对 ${images.length} 张图的发送记录…`);
             try {
-                const { uploaded, unreadable, unavailable } = await delivery.findUploaded(items);
-                unchecked = unreadable + (unavailable ?? 0);
+                const { uploaded, unverified } = await delivery.findUploaded(items);
+                unchecked = unverified.size;
                 images = images.filter(image => uploaded.has(image.src));
                 items = items.filter(item => uploaded.has(item.image.src));
             } catch (error) {
@@ -541,6 +589,7 @@ export async function mount() {
         let removed = 0;
         let failed = 0;
         let skipped = 0;
+        const deletedPaths = new Set();
         try {
             const { deleteMediaFromServer } = await import('/scripts/chats.js');
             let { images } = draft;
@@ -555,6 +604,7 @@ export async function mount() {
                 const path = galleryImagePath(image.folder, image.fileName, false);
                 if (await deleteMediaFromServer(path, true)) {
                     removed++;
+                    deletedPaths.add(image.src);
                     state.selected.delete(image.src);
                 } else failed++;
             }
@@ -563,6 +613,15 @@ export async function mount() {
             return;
         } finally {
             setGalleryChecking(false);
+        }
+        if (deletedPaths.size && state.marked.length) {
+            try {
+                await delivery.withMarkedQueues((queues, save) => {
+                    for (const queue of queues) queue.images = queue.images.filter(image => !deletedPaths.has(image.src));
+                    save(queues);
+                    state.marked = queues;
+                });
+            } catch { /* The next queue scan reconciles deleted files. */ }
         }
         await refresh();
         const summary = [`已删除 ${removed} 张原图`, failed && `${failed} 张删除失败`, skipped && `${skipped} 张复核未通过，已保留`].filter(Boolean).join(' · ');
@@ -605,43 +664,34 @@ export async function mount() {
     }
 
     async function refresh({ followChat = false, settingsOnly = false } = {}) {
-        if (state.loading || state.sending || state.checking) return;
+        if (state.loading || state.sending || state.checking || state.queueBusy) return;
         state.loading = true;
         for (const action of ['refresh', 'add', 'edit', 'webhooks', 'import', 'new-post', 'sync', 'network']) actions[action].disabled = true;
         renderGallery();
         renderSelection();
-        const getSettings = async () => {
-            delivery ??= await openDelivery();
-            return delivery.getSettings();
-        };
-        const source = refs.source.value;
-        const [gallery, settings] = await Promise.allSettled([settingsOnly ? null : fetchGallery(source), getSettings()]);
+        const getSettings = async () => (await connectedDelivery()).getSettings();
+        const [gallery, settings] = await Promise.allSettled([settingsOnly ? null : fetchGallery(), getSettings()]);
         let preferred = settingsOnly ? (refs.folders.value ? null : undefined) : refs.targets.value || (refs.folders.value ? '' : undefined);
         state.loading = false;
         actions.refresh.disabled = false;
         for (const action of ['add', 'edit', 'webhooks', 'sync']) actions[action].disabled = settings.status === 'rejected';
         actions.network.disabled = !delivery;
         if (gallery.status === 'fulfilled' && gallery.value) {
-            const { images, groups, failed } = gallery.value;
+            const { images, failed } = gallery.value;
             state.images = images;
-            state.groups = groups;
             state.galleryIssue = failed ? `${failed} 个目录读取失败` : '';
             const chatRole = followChat ? currentChatRole() : '';
-            const previousFolder = refs.folders.value;
-            const currentFolder = chatRole ? matchingFolder(groups, chatRole, source) : groups.includes(previousFolder) ? previousFolder : '';
-            if (currentFolder !== previousFolder) {
+            const previousRole = refs.folders.value;
+            const currentRole = updateRoleOptions(chatRole || previousRole);
+            if (currentRole !== previousRole) {
                 refs.search.value = '';
                 state.limit = pageSize;
                 state.anchor = '';
             }
-            setOptions(refs.folders, [['', '全部角色'], ...groups.map(folder => [folder, roleName(folder, source)])], currentFolder);
-            if (chatRole) preferred = currentFolder ? null : '';
-            galleryRolePicker.sync();
+            if (chatRole) preferred = currentRole ? null : '';
             if (!failed) {
                 const available = new Set(images.map(image => image.src));
-                for (const [key, image] of state.selected) {
-                    if (image.source === source && !available.has(key)) state.selected.delete(key);
-                }
+                for (const key of state.selected.keys()) if (!available.has(key)) state.selected.delete(key);
             }
         } else if (gallery.status === 'rejected') {
             state.galleryIssue = niceError(gallery.reason);
@@ -650,6 +700,7 @@ export async function mount() {
             state.targets = settings.value.targets;
             state.webhooks = settings.value.webhooks;
             state.settingsIssue = '';
+            state.marked = readMarkedQueues();
         } else {
             state.settingsIssue = niceError(settings.reason);
             if (delivery?.getNetworkMode() === 'managed' || settingsOnly) {
@@ -660,8 +711,9 @@ export async function mount() {
         syncPostActions();
         showMessage(refs.notice, state.settingsIssue || settings.value?.syncWarning, 'warning');
         renderGallery();
-        renderTargets(preferred === null ? matchingTarget(state.targets, refs.folders.value, source)?.id ?? '' : preferred ?? (state.targets[0]?.id ?? ''));
+        renderTargets(preferred === null ? matchingRoleTarget(state.targets, state.groups.get(refs.folders.value))?.id ?? '' : preferred ?? (state.targets[0]?.id ?? ''));
         renderSelection();
+        if (!settingsOnly && settings.status === 'fulfilled' && gallery.value && !gallery.value.failed) void processMarkedQueues(false);
     }
 
     function syncWebhook() {
@@ -680,10 +732,18 @@ export async function mount() {
         fields.label.maxLength = state.editing.startsWith('legacy:') ? 60 : 100;
         fields.label.value = target?.label ?? '';
         fields.link.value = target ? threadLink(target) : '';
-        const available = state.groups.filter(folder => !state.targets.some(item => item.id !== target?.id && item.folder === folder));
-        const roleOptions = available.map(folder => [folder, roleName(folder, refs.source.value)]);
-        if (target?.folder && !available.includes(target.folder)) roleOptions.push([target.folder, '保留原绑定']);
-        setOptions(fields.folder, [['', '仅手动选择此帖'], ...roleOptions], target?.folder ?? refs.folders.value);
+        const roleOptions = [];
+        for (const [name, folders] of galleryRoles(state.images, 'all')) {
+            for (const [folder, source] of folders) {
+                if (state.targets.some(item => item.id !== target?.id && item.folder === folder)) continue;
+                const sourceName = source === 'bai' ? '柏宝绘' : '星航仪';
+                roleOptions.push([folder, folders.size > 1 ? `${name} · ${sourceName}` : name]);
+            }
+        }
+        if (target?.folder && !roleOptions.some(([folder]) => folder === target.folder)) roleOptions.push([target.folder, '保留原绑定']);
+        const currentFolders = state.groups.get(refs.folders.value);
+        const current = currentFolders?.size === 1 ? currentFolders.keys().next().value : '';
+        setOptions(fields.folder, [['', '仅手动选择此帖'], ...roleOptions], target?.folder ?? current);
         targetRolePicker.sync();
         const webhooks = state.webhooks.filter(hook => !target || hook.id.startsWith('legacy:') === target.id.startsWith('legacy:'))
             .map(hook => [hook.id, hookLabel(hook)]);
@@ -1056,7 +1116,7 @@ export async function mount() {
             : resendUploaded ? '发送本次选中的全部图片。同一个帖子里已上传过的图片也会再发一次。'
                 : '按目标帖子核对本次选中的图片，跳过已确认上传的图片。';
         if (!retry && refs.targets.value !== autoTarget && refs.folders.value) {
-            const other = items.filter(item => item.image.folder !== refs.folders.value).length;
+            const other = items.filter(item => item.image.role !== refs.folders.value).length;
             if (other) refs.confirmText.textContent += ` 已选图里有 ${other} 张来自其他角色，也会发到同一个帖子。`;
         }
         refs.confirmButton.textContent = retry ? `确认没发出，重试 ${items.length} 张` : resendUploaded ? '确认上传全部' : '核对并上传';
@@ -1116,9 +1176,9 @@ export async function mount() {
         renderResults();
     }
 
-    async function upload({ items, retry, stripMetadata, together }) {
+    async function upload({ items, retry, stripMetadata, together, automatic = false }) {
         if (state.sending) return;
-        if (!retry) state.results = [];
+        if (!retry && !automatic) state.results = [];
         setSending(true);
         let successful = 0;
         let duplicates = 0;
@@ -1128,6 +1188,8 @@ export async function mount() {
         let receiptWarning = false;
         let syncIssue = '';
         let skippedPending = 0;
+        let summary;
+        const completedResults = [];
         const replies = new Set();
         const batches = makeBatches(items, together, retry, stripMetadata);
         try {
@@ -1175,7 +1237,7 @@ export async function mount() {
                         successful++;
                         replies.add(result.link);
                     }
-                    if (result.status) state.selected.delete(item.image.src);
+                    if (result.status && !automatic) state.selected.delete(item.image.src);
                     if (result.httpStatus === 429 || result.code === 'pending') stopped = true;
                     if (result.code === 'pending-existing') skippedPending++;
                     return { ...item, ...result, stripMetadata: item.stripMetadata ?? stripMetadata,
@@ -1186,6 +1248,7 @@ export async function mount() {
                     state.results = state.results.filter(result => !attempted.has(result));
                 }
                 state.results.push(...recent);
+                completedResults.push(...recent);
                 completed += batch.length;
                 renderSelection();
                 if (retry) renderResults();
@@ -1194,16 +1257,243 @@ export async function mount() {
         } finally {
             setSending(false);
             const failed = items.length - successful - duplicates;
-            const summary = [successful && `已发送 ${successful} 张，${replies.size} 条评论`, duplicates && `已发过 ${duplicates} 张`,
+            summary = [successful && `已发送 ${successful} 张，${replies.size} 条评论`, duplicates && `已发过 ${duplicates} 张`,
                 skippedPending && `${skippedPending} 张有待确认记录，可在发送记录里核对后重试`,
-                failed > skippedPending && `${failed - skippedPending} 张未完成${stopped ? '，其余图片仍保留在选择列表' : ''}`, syncIssue,
+                failed > skippedPending && `${failed - skippedPending} 张未完成${stopped ? (automatic ? '，其余图片仍保留在待发标记' : '，其余图片仍保留在选择列表') : ''}`, syncIssue,
                 syncDeferred && successful && '发送记录留在本机，同步恢复后会补传。',
                 receiptWarning && 'Discord 已确认收到，但发送记录保存失败。可在发送记录中打开对应回复。'].filter(Boolean).join(' · ');
             showMessage(refs.notice, summary, failed || syncDeferred || receiptWarning ? 'warning' : 'success');
         }
+        return { results: completedResults, summary, failed: completedResults.length !== items.length || completedResults.some(result => !result.status || result.receiptWarning) };
+    }
+
+    function availableMarkedTargets() {
+        return state.targets.filter(target => !target.id.startsWith('legacy:'));
+    }
+
+    function readMarkedQueues() {
+        try { return delivery?.readMarkedQueues() ?? []; }
+        catch { return []; }
+    }
+
+    function markedTarget() {
+        return availableMarkedTargets().find(target => target.id === markedFields.targetId.value);
+    }
+
+    function markedQueue(queues, target) {
+        return target && queues.find(queue => queue.targetId === target.id && queue.threadId === target.threadId);
+    }
+
+    function renderMarkedForm(message) {
+        const target = markedTarget();
+        const queue = markedQueue(state.marked, target);
+        const role = markedFields.role.value;
+        const count = queue?.images.length ?? 0;
+        const rules = (queue?.rules ?? []).map(rule => {
+            const option = [...markedFields.source.options].find(item => item.value === rule.source);
+            const title = `${rule.role} · ${option?.textContent ?? rule.source}`;
+            const row = make('li');
+            const remove = make('button', 'bd-text', '移除');
+            remove.type = 'button';
+            remove.disabled = state.queueBusy;
+            remove.setAttribute('aria-label', `移除追踪规则 ${title}`);
+            remove.addEventListener('click', () => void changeMarkedQueue('remove-rule', rule));
+            row.append(make('span', '', title), remove);
+            return row;
+        });
+        refs.markedRules.replaceChildren(...rules);
+        refs.markedRules.hidden = !rules.length;
+        const rows = availableMarkedTargets().flatMap(item => {
+            const listed = markedQueue(state.marked, item);
+            if (!listed) return [];
+            const row = make('li');
+            const open = make('button', 'bd-text', item.label);
+            open.type = 'button';
+            open.disabled = state.queueBusy;
+            open.setAttribute('aria-pressed', String(item.id === target?.id));
+            open.addEventListener('click', () => {
+                markedFields.targetId.value = item.id;
+                renderMarkedForm();
+                markedFields.targetId.focus();
+            });
+            row.append(open, make('span', 'bd-muted', `${listed.images.length} 张 · ${listed.enabled ? '自动发送' : '已暂停'}`));
+            return [row];
+        });
+        refs.markedOverview.replaceChildren(...rows);
+        refs.markedOverview.hidden = !rows.length;
+        refs.markedTracking.textContent = `${count} / ${maxAttachments} 张待发`;
+        markedFields.enabled.checked = queue?.enabled === true;
+        for (const field of [markedFields.targetId, markedFields.source, markedFields.enabled]) field.disabled = state.queueBusy;
+        markedRolePicker.setDisabled(state.queueBusy);
+        actions['mark-selected'].disabled = state.queueBusy || !target || !marksFor([...state.selected.values()], markedFields.source.value).length;
+        actions['mark-role'].disabled = state.queueBusy || !target || !role;
+        actions['send-marked'].disabled = state.queueBusy || !count;
+        actions['clear-marked'].disabled = state.queueBusy || !queue;
+        showMessage(refs.markedNotice, message ?? queue?.issue, message ? '' : 'warning');
+    }
+
+    function openMarkedQueues() {
+        state.marked = readMarkedQueues();
+        const targets = availableMarkedTargets();
+        if (!targets.length) return;
+        setOptions(markedFields.targetId, targets.map(target => [target.id, target.label]), refs.targets.value);
+        markedFields.source.value = refs.source.value;
+        setOptions(markedFields.role, [['', '请选择角色'], ...[...galleryRoles(state.images, 'all').keys()].map(name => [name, name])], refs.folders.value);
+        markedRolePicker.sync();
+        renderMarkedForm();
+        dialogs.marked.returnValue = '';
+        dialogs.marked.showModal();
+    }
+
+    async function changeMarkedQueue(action, ruleToRemove) {
+        const target = markedTarget();
+        if (state.queueBusy || !target) return;
+        const role = markedFields.role.value;
+        const source = markedFields.source.value;
+        const enabled = markedFields.enabled.checked;
+        state.queueBusy = true;
+        renderMarkedForm();
+        let message;
+        try {
+            await delivery.withMarkedQueues(async (queues, save) => {
+                let queue = markedQueue(queues, target);
+                if (action === 'clear') {
+                    if (queue) queues.splice(queues.indexOf(queue), 1);
+                    message = '已清空这个帖子的待发标记并停止追踪。';
+                } else {
+                    if (!queue) {
+                        queue = { targetId: target.id, threadId: target.threadId, enabled: false, images: [], rules: [] };
+                        queues.push(queue);
+                    }
+                    if (action === 'selected') {
+                        const selected = marksFor([...state.selected.values()], source);
+                        const { uploaded, unverified } = await delivery.findUploaded(selected.map(image => ({ image, target })));
+                        const added = addMarks(queue, selected.filter(image => !uploaded.has(image.src) && !unverified.has(image.src)));
+                        const skipped = selected.length - added;
+                        message = `已标记 ${added} 张${skipped ? `，跳过 ${skipped} 张重复或待核对的图片` : ''}。`;
+                    } else if (action === 'role') {
+                        const { images, failed } = await fetchGallery(new Set([role]));
+                        if (failed) throw new Error('角色图库尚未完整读取，请稍后重新开启追踪。');
+                        message = trackRole(queue, role, source, images) ? `已开始追踪 ${role} 的新图。` : '已在追踪这个角色和图片来源。';
+                    } else if (action === 'remove-rule') {
+                        queue.rules = queue.rules.filter(rule => rule.role !== ruleToRemove.role || rule.source !== ruleToRemove.source);
+                        message = '已移除追踪规则，已经标记的图片仍在队列里。';
+                    } else {
+                        queue.enabled = enabled;
+                        queue.issue = '';
+                        message = enabled ? '已开启满 10 张自动发送。' : '已暂停自动发送，待发标记仍保留。';
+                    }
+                }
+                save(queues);
+                state.marked = queues;
+            });
+        } catch (error) {
+            message = niceError(error);
+        } finally {
+            state.queueBusy = false;
+            renderSelection();
+            renderMarkedForm(message);
+        }
+    }
+
+    async function processMarkedQueues(rescan, manualTarget) {
+        if (state.queueBusy || state.loading || state.sending || state.checking) return;
+        if (Object.values(dialogs).some(dialog => dialog.open)) return;
+        if (!manualTarget && (document.hidden || (!navigator.locks && !document.hasFocus()))) return;
+        if (!delivery) {
+            try { await connectedDelivery(); } catch { return; }
+            if (state.queueBusy || state.loading || state.sending || state.checking) return;
+        }
+        state.marked = readMarkedQueues();
+        if (!manualTarget && !state.marked.some(queue => queue.rules.length || (queue.enabled && queue.images.length >= maxAttachments))) return;
+        state.queueBusy = true;
+        renderSelection();
+        try {
+            if (rescan) {
+                const settings = await delivery.getSettings();
+                state.targets = settings.targets;
+                state.webhooks = settings.webhooks;
+                if (main.open) renderTargets();
+            }
+            const targets = availableMarkedTargets();
+            await delivery.withMarkedQueues(async (queues, save) => {
+                const active = targets.map(target => ({ target, queue: markedQueue(queues, target) })).filter(({ queue }) => queue);
+                const roles = new Set(active.flatMap(({ queue }) => [...queue.rules.map(rule => rule.role), ...queue.images.map(image => image.folder)]));
+                const gallery = rescan && !manualTarget && roles.size ? await fetchGallery(roles) : { images: state.images };
+                const available = rescan && !gallery.failed ? new Set(gallery.images.map(image => image.src)) : null;
+                for (const { target, queue } of active) {
+                    if (!manualTarget && document.hidden) break;
+                    if (manualTarget && target.id !== manualTarget.id) continue;
+                    if (available) {
+                        const count = queue.images.length;
+                        queue.images = queue.images.filter(image => available.has(image.src));
+                        if (queue.images.length !== count) save(queues);
+                    }
+                    if (!manualTarget && collectTrackedMarks(queue, gallery.images)) save(queues);
+                    if (!manualTarget && !queue.enabled) continue;
+                    try {
+                        do {
+                            const { items, blocked } = await planMarkedBatch(queue, target, delivery, maxAttachments, Boolean(manualTarget));
+                            if (!items.length) {
+                                if (blocked) {
+                                    queue.enabled = false;
+                                    queue.issue = `${blocked} 张待确认或无法读取，自动发送已暂停。`;
+                                    showMessage(refs.notice, queue.issue, 'warning');
+                                }
+                                save(queues);
+                                break;
+                            }
+                            if ((!manualTarget && document.hidden) || Object.values(dialogs).some(dialog => dialog.open)) break;
+                            save(queues);
+                            const outcome = await upload({ items, retry: false, stripMetadata: true, together: true, automatic: true });
+                            const finished = new Set(outcome.results.filter(result => result.status).map(result => result.image.src));
+                            queue.images = queue.images.filter(image => !finished.has(image.src));
+                            queue.issue = outcome.failed ? outcome.summary || '队列有图片未完成，请核对发送记录。' : '';
+                            if (outcome.failed) queue.enabled = false;
+                            save(queues);
+                            if (outcome.failed) break;
+                        } while (!manualTarget && !document.hidden && queue.images.length >= maxAttachments);
+                    } catch (error) {
+                        queue.enabled = false;
+                        queue.issue = niceError(error);
+                        showMessage(refs.notice, queue.issue, 'warning');
+                        save(queues);
+                    }
+                }
+                state.marked = queues;
+            });
+        } catch (error) {
+            showMessage(refs.notice, niceError(error), 'warning');
+        } finally {
+            state.queueBusy = false;
+            renderSelection();
+            if (refreshAfterQueue) {
+                refreshAfterQueue = false;
+                if (main.open) void refresh({ followChat: true });
+            }
+        }
     }
 
     actions.refresh.addEventListener('click', () => refresh());
+    actions['marked-queues'].addEventListener('click', openMarkedQueues);
+    refs.markedForm.addEventListener('submit', event => event.preventDefault());
+    markedFields.targetId.addEventListener('change', () => renderMarkedForm());
+    markedFields.source.addEventListener('change', () => renderMarkedForm());
+    markedFields.role.addEventListener('change', () => renderMarkedForm());
+    markedFields.enabled.addEventListener('change', () => void changeMarkedQueue('enabled'));
+    actions['mark-selected'].addEventListener('click', () => void changeMarkedQueue('selected'));
+    actions['mark-role'].addEventListener('click', () => void changeMarkedQueue('role'));
+    actions['clear-marked'].addEventListener('click', () => void changeMarkedQueue('clear'));
+    actions['send-marked'].addEventListener('click', () => {
+        const target = markedTarget();
+        if (!target) return;
+        dialogs.marked.close('send');
+        void processMarkedQueues(false, target);
+    });
+    dialogs.marked.addEventListener('close', () => {
+        if (dialogs.marked.returnValue !== 'send') void processMarkedQueues(false);
+    });
+    setInterval(() => void processMarkedQueues(true), 30_000);
     actions['import-chat-images'].addEventListener('click', () => void importChatImages());
     actions['import-image-files'].addEventListener('click', () => refs.importFiles.click());
     refs.importFiles.addEventListener('change', () => {
@@ -1214,14 +1504,12 @@ export async function mount() {
     refs.source.addEventListener('change', () => {
         showMessage(refs.galleryNotice);
         actions['import-image-files'].hidden = true;
-        refs.search.value = '';
-        refs.folders.value = '';
-        state.images = [];
-        state.groups = [];
-        state.galleryIssue = '';
         state.limit = pageSize;
         state.anchor = '';
-        void refresh({ followChat: true });
+        updateRoleOptions();
+        renderTargets(refs.folders.value ? matchingRoleTarget(state.targets, state.groups.get(refs.folders.value))?.id ?? '' : refs.targets.value);
+        renderGallery();
+        renderSelection();
     });
     actions.webhooks.addEventListener('click', openWebhookManager);
     actions.import.addEventListener('click', openImport);
@@ -1266,12 +1554,13 @@ export async function mount() {
         element.addEventListener(event, () => { state.anchor = ''; state.limit = pageSize; renderGallery(); renderSelection(); });
     }
     refs.folders.addEventListener('change', () => {
-        if (refs.folders.value) renderTargets(matchingTarget(state.targets, refs.folders.value, refs.source.value)?.id ?? '');
+        if (refs.folders.value) renderTargets(matchingRoleTarget(state.targets, state.groups.get(refs.folders.value))?.id ?? '');
     });
     actions.clear.addEventListener('click', () => { state.anchor = ''; state.selected.clear(); renderSelection(); });
     actions.more.addEventListener('click', () => { state.limit += pageSize; renderGallery(); renderSelection(); });
-    actions['select-all'].addEventListener('click', () => selectAll(false));
-    actions['select-new'].addEventListener('click', () => selectAll(true));
+    actions['select-all'].addEventListener('click', () => selectAll('all'));
+    actions['select-uploaded'].addEventListener('click', () => selectAll('uploaded'));
+    actions['select-new'].addEventListener('click', () => selectAll('new'));
     actions['delete-selected'].addEventListener('click', () => reviewDeletion('selected'));
     actions['delete-uploaded'].addEventListener('click', () => reviewDeletion('uploaded'));
     actions['delete-all'].addEventListener('click', () => reviewDeletion('all'));
@@ -1332,7 +1621,8 @@ export async function mount() {
             if (main.open) return;
             main.showModal();
             main.querySelector('h1').focus();
-            if (!state.sending) void refresh({ followChat: true });
+            if (state.queueBusy) refreshAfterQueue = true;
+            else if (!state.sending) void refresh({ followChat: true });
         });
         launch.addEventListener('keydown', event => {
             if (event.key !== 'Enter' && event.key !== ' ') return;

@@ -16,10 +16,11 @@
         <div class="bd-bulk-actions">
           <button type="button" class="bd-button bd-subtle" data-action="import-chat-images" hidden>补收当前聊天</button>
           <details class="bd-select-menu" data-ref="selectMenu">
-            <summary class="bd-button bd-subtle">全选 <i class="fa-solid fa-chevron-down" aria-hidden="true"></i></summary>
+            <summary class="bd-button bd-subtle">选择 <i class="fa-solid fa-chevron-down" aria-hidden="true"></i></summary>
             <div class="bd-select-options">
-              <button type="button" class="bd-button bd-subtle" data-action="select-new" disabled>全选仅未上传</button>
-              <button type="button" class="bd-button bd-subtle" data-action="select-all" disabled>全选含已上传</button>
+              <button type="button" class="bd-button bd-subtle" data-action="select-all" disabled>全选</button>
+              <button type="button" class="bd-button bd-subtle" data-action="select-uploaded" disabled>已上传</button>
+              <button type="button" class="bd-button bd-subtle" data-action="select-new" disabled>未上传</button>
               <p>适用于当前筛选结果</p>
             </div>
           </details>
@@ -35,11 +36,12 @@
         </div>
       </div>
       <div class="bd-filters">
-        <label class="bd-source">图片来源<select data-ref="source"><option value="bai">柏宝绘</option><option value="starmap">星航仪</option></select></label>
+        <label class="bd-filter-field">图片来源<select data-ref="source"><option value="all" selected>全部图片</option><option value="bai">柏宝绘</option><option value="starmap">星航仪</option></select></label>
         <div class="bd-role-picker" data-ref="galleryRolePicker">
+          <span class="bd-filter-label" id="bd-role-filter-label">角色</span>
           <select data-ref="folders" hidden><option value="">全部角色</option></select>
           <details>
-            <summary class="bd-button bd-subtle"><span data-role-choice>全部角色</span><i class="fa-solid fa-chevron-down" aria-hidden="true"></i></summary>
+            <summary class="bd-button bd-subtle" aria-labelledby="bd-role-filter-label bd-role-filter-choice"><span id="bd-role-filter-choice" data-role-choice>全部角色</span><i class="fa-solid fa-chevron-down" aria-hidden="true"></i></summary>
             <div class="bd-role-options">
               <input type="search" aria-label="搜索筛选角色" placeholder="搜索角色名">
               <div class="bd-role-list"></div>
@@ -80,6 +82,10 @@
         <div class="bd-strip" data-ref="strip"></div>
         <p class="bd-muted" data-ref="selectionHint">点选图库中的图片，将它加入待发送列表。</p>
       </section>
+      <div class="bd-marked-entry">
+        <button type="button" class="bd-button bd-subtle" data-action="marked-queues" disabled>待发标记</button>
+        <span class="bd-muted" data-ref="markedSummary"></span>
+      </div>
       <div class="bd-send-options">
         <button type="button" class="bd-button bd-primary" data-action="review" disabled><i class="fa-solid fa-paper-plane" aria-hidden="true"></i> 上传未上传过的</button>
         <button type="button" class="bd-button bd-subtle" data-action="review-all" disabled>上传全部</button>
@@ -92,6 +98,36 @@
       </section>
     </aside>
   </div>
+</dialog>
+
+<dialog class="bd bd-modal" data-dialog="marked" aria-labelledby="bd-marked-title">
+  <header class="bd-modal-header"><h2 id="bd-marked-title">待发标记</h2><form method="dialog"><button class="bd-icon" aria-label="关闭待发标记"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></form></header>
+  <form class="bd-form" data-ref="markedForm">
+    <ul class="bd-marked-list" data-ref="markedOverview" aria-label="各帖子的待发队列" hidden></ul>
+    <label class="bd-field">目标帖子<select name="targetId" required></select></label>
+    <label class="bd-field">标记来源<select name="source"><option value="all">全部来源</option><option value="bai">柏宝绘</option><option value="starmap">星航仪</option></select></label>
+    <div class="bd-field"><span id="bd-marked-role-label">追踪角色</span>
+      <div class="bd-role-picker bd-role-picker-form" data-ref="markedRolePicker">
+        <select name="role" hidden><option value="">请选择角色</option></select>
+        <details>
+          <summary class="bd-button bd-subtle" aria-labelledby="bd-marked-role-label bd-marked-role-choice"><span id="bd-marked-role-choice" data-role-choice>请选择角色</span><i class="fa-solid fa-chevron-down" aria-hidden="true"></i></summary>
+          <div class="bd-role-options"><input type="search" aria-label="搜索追踪角色" placeholder="搜索角色名"><div class="bd-role-list"></div></div>
+        </details>
+      </div>
+    </div>
+    <div class="bd-marked-actions">
+      <button type="button" class="bd-button bd-subtle" data-action="mark-selected">标记已选图片</button>
+      <button type="button" class="bd-button bd-subtle" data-action="mark-role">添加追踪规则</button>
+    </div>
+    <p class="bd-muted" data-ref="markedTracking"></p>
+    <ul class="bd-marked-list" data-ref="markedRules" aria-label="当前帖子的追踪规则" hidden></ul>
+    <label class="bd-privacy"><input type="checkbox" name="enabled"><span>满 10 张自动发送<span class="bd-muted">酒馆页面在前台时检查。每条评论最多 10 张，追踪角色只加入规则建立后的新图。</span></span></label>
+    <div class="bd-marked-actions">
+      <button type="button" class="bd-button bd-primary" data-action="send-marked">现在发送（最多 10 张）</button>
+      <button type="button" class="bd-button bd-subtle" data-action="clear-marked">清空标记并停止追踪</button>
+    </div>
+    <p class="bd-notice" data-ref="markedNotice" role="status" hidden></p>
+  </form>
 </dialog>
 
 <dialog class="bd bd-modal" data-dialog="target" aria-labelledby="bd-target-title">

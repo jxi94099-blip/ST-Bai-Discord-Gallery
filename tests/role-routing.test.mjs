@@ -1,6 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { attachedRole, gallerySource, matchingFolder, matchingTarget, roleName } from '../role-routing.js';
+import { attachedRole, galleryRoles, gallerySource, matchingFolder, matchingRole, matchingRoleTarget, matchingTarget, roleName } from '../role-routing.js';
+
+test('all images merge a role across sources while keeping distinct target bindings', () => {
+    const bai = { source: 'bai', folder: '柏宝绘_Eddie', role: 'Eddie' };
+    const star = { source: 'starmap', folder: 'Eddie', role: 'Eddie' };
+    const all = galleryRoles([bai, star], 'all');
+    assert.deepEqual([...all.keys()], ['Eddie']);
+    assert.equal(matchingRole(all, 'eddie'), 'Eddie');
+    assert.deepEqual([...galleryRoles([bai, star], 'starmap').get('Eddie').keys()], ['Eddie']);
+    const first = { label: 'A', folder: bai.folder };
+    assert.equal(matchingRoleTarget([first], all.get('Eddie')), first);
+    assert.equal(matchingRoleTarget([first, { label: 'B', folder: star.folder }], all.get('Eddie')), null);
+});
 
 test('recognizes saved 星航仪 files without mixing other images into the same gallery', () => {
     const starFile = 'illust_20261204_101402_7.webp';

@@ -18,6 +18,32 @@ function nameKey(value) {
     return typeof value === 'string' ? value.normalize('NFKC').trim().toLowerCase() : '';
 }
 
+export function galleryRoles(images, source) {
+    const roles = new Map();
+    for (const image of images) {
+        if (source !== 'all' && image.source !== source) continue;
+        if (!roles.has(image.role)) roles.set(image.role, new Map());
+        roles.get(image.role).set(image.folder, image.source);
+    }
+    return new Map([...roles].sort(([a], [b]) => a.localeCompare(b, 'zh-CN')));
+}
+
+export function matchingRole(roles, characterName) {
+    if (roles.has(characterName)) return characterName;
+    const normalized = nameKey(characterName);
+    const matches = [...roles.keys()].filter(role => nameKey(role) === normalized);
+    return matches.length === 1 ? matches[0] : '';
+}
+
+export function matchingRoleTarget(targets, folders) {
+    const matches = new Set();
+    for (const [folder, source] of folders ?? []) {
+        const target = matchingTarget(targets, folder, source);
+        if (target) matches.add(target);
+    }
+    return matches.size === 1 ? [...matches][0] : null;
+}
+
 export function matchingFolder(folders, characterName, source = 'bai') {
     if (!nameKey(characterName)) return '';
     const exact = source === 'starmap' ? characterName : folderPrefix + characterName;
