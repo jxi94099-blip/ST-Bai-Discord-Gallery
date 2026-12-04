@@ -60,4 +60,6 @@ https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery
 
 同步文件暂时读不到时，已同步过的设备仍可用最近保存的目标和 Webhook 上传。发送记录先留在本机，恢复后刷新图库即可补同步。
 
-[2.4.1 下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.4.1.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 扩展文档](https://docs.sillytavern.app/for-contributors/writing-extensions/)
+旧的待确认图片会跳过，队列继续发送其余图片。若已在 Discord 核对这些图片尚未发出，可以在「发送记录」单张重试，或点「核对后重试 N 张」统一重试。
+
+[2.4.2 下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.4.2.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 扩展文档](https://docs.sillytavern.app/for-contributors/writing-extensions/)

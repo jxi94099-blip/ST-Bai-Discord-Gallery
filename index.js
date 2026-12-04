@@ -951,12 +951,14 @@ export async function mount() {
             item.append(link(target.label, threadLink(target)), make('span', '', `${threadItems.length} 张`));
             return item;
         }));
-        refs.confirmText.textContent = retry ? '如果已在帖子里看到这张图，请返回。确认帖子里没有这张图后，可以重试。' : '下面的图片会作为回复发到对应的 Discord 帖子。';
+        refs.confirmText.textContent = retry
+            ? '请先打开下方的 Discord 帖子核对。确认这些图片都没发出，再重试。只想重试其中一张时，可返回发送记录单张操作。'
+            : '下面的图片会作为回复发到对应的 Discord 帖子。';
         if (!retry && refs.targets.value !== autoTarget && refs.folders.value) {
             const other = items.filter(item => item.image.folder !== refs.folders.value).length;
             if (other) refs.confirmText.textContent += ` 已选图里有 ${other} 张来自其他角色，也会发到同一个帖子。`;
         }
-        refs.confirmButton.textContent = retry ? '确认重试' : `上传 ${items.length} 张`;
+        refs.confirmButton.textContent = retry ? `确认没发出，重试 ${items.length} 张` : `上传 ${items.length} 张`;
         refs.deliveryMode.hidden = retry || items.length < 2;
         refs.batchHint.hidden = !usesBatchMode();
         refs.metadataOption.hidden = retry;
@@ -980,6 +982,10 @@ export async function mount() {
 
     function renderResults(recent = state.results) {
         refs.resultsSection.hidden = !state.results.length;
+        const pendingCount = state.results.filter(result => result.pending).length;
+        actions['retry-pending'].hidden = pendingCount === 0;
+        actions['retry-pending'].disabled = state.sending;
+        actions['retry-pending'].textContent = `核对后重试 ${pendingCount} 张`;
         const rows = [...recent].reverse().map(result => {
             const row = make('li');
             const title = make('span', 'bd-result-name', `${result.image.role} · ${result.target.label}`);
@@ -1011,7 +1017,7 @@ export async function mount() {
 
     async function upload({ items, retry, stripMetadata, together }) {
         if (state.sending) return;
-        state.results = retry ? state.results.filter(item => item !== items[0]) : [];
+        if (!retry) state.results = [];
         setSending(true);
         let successful = 0;
         let duplicates = 0;
@@ -1020,6 +1026,7 @@ export async function mount() {
         let syncDeferred = false;
         let receiptWarning = false;
         let syncIssue = '';
+        let skippedPending = 0;
         const replies = new Set();
         const batches = makeBatches(items, together);
         try {
@@ -1029,7 +1036,8 @@ export async function mount() {
                 const range = batch.length === 1 ? `${completed + 1}` : `${completed + 1}–${completed + batch.length}`;
                 showMessage(refs.notice, `正在处理 ${range} / ${items.length} · ${target.label}`);
                 const images = batch.map(({ image }) => ({ folder: image.folder, fileName: image.fileName }));
-                const destination = { targetId: target.id, threadId: target.threadId, retryPending: retry, stripMetadata };
+                const destination = { targetId: target.id, threadId: target.threadId, retryPending: retry,
+                    stripMetadata: retry ? (batch[0].stripMetadata ?? stripMetadata) : stripMetadata };
                 let results;
                 try {
                     if (batch.length === 1) {
@@ -1067,18 +1075,26 @@ export async function mount() {
                     }
                     if (result.status) state.selected.delete(item.image.src);
                     if (result.httpStatus === 429 || result.code === 'pending') stopped = true;
-                    return { ...item, ...result, stripMetadata, pending: result.code === 'pending' };
+                    if (result.code === 'pending-existing') skippedPending++;
+                    return { ...item, ...result, stripMetadata: item.stripMetadata ?? stripMetadata,
+                        pending: result.code === 'pending' || result.code === 'pending-existing' };
                 });
+                if (retry) {
+                    const attempted = new Set(batch);
+                    state.results = state.results.filter(result => !attempted.has(result));
+                }
                 state.results.push(...recent);
                 completed += batch.length;
                 renderSelection();
-                renderResults(recent);
+                if (retry) renderResults();
+                else renderResults(recent);
             }
         } finally {
             setSending(false);
             const failed = items.length - successful - duplicates;
             const summary = [successful && `已发送 ${successful} 张，${replies.size} 条评论`, duplicates && `已发过 ${duplicates} 张`,
-                failed && `${failed} 张未完成${stopped ? '，其余图片仍保留在选择列表' : ''}`, syncIssue,
+                skippedPending && `${skippedPending} 张有待确认记录，可在发送记录里核对后重试`,
+                failed > skippedPending && `${failed - skippedPending} 张未完成${stopped ? '，其余图片仍保留在选择列表' : ''}`, syncIssue,
                 syncDeferred && successful && '发送记录留在本机，同步恢复后会补传。',
                 receiptWarning && 'Discord 已确认收到，但发送记录保存失败。可在发送记录中打开对应回复。'].filter(Boolean).join(' · ');
             showMessage(refs.notice, summary, failed || syncDeferred || receiptWarning ? 'warning' : 'success');
@@ -1171,6 +1187,7 @@ export async function mount() {
         swipeStart = undefined;
     });
     actions.review.addEventListener('click', () => review(planned()));
+    actions['retry-pending'].addEventListener('click', () => review(state.results.filter(result => result.pending), true));
     refs.deliveryMode.addEventListener('change', () => { refs.batchHint.hidden = !usesBatchMode(); });
     dialogs.confirm.addEventListener('close', () => {
         if (dialogs.confirm.returnValue === 'send' && state.draft) void upload({ ...state.draft, stripMetadata: refs.stripMetadata.checked, together: usesBatchMode() });

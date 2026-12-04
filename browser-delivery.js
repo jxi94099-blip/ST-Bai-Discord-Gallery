@@ -426,7 +426,7 @@ async function sendImages({ state, save }, body, references, fetchGallery, fetch
         if (previousMessage) {
             results[index] = { status: 'duplicate', link: messageLink(previousMessage) };
         } else if ((receipt || rawReceipt) && retryPending !== true) {
-            results[index] = failedImage(pendingError());
+            results[index] = failedImage(new RequestError(409, '上次发送未确认，本次已跳过。', 'pending-existing'));
         } else if (pending.has(key)) {
             pending.get(key).indices.push(index);
         } else {

@@ -235,6 +235,7 @@
 .bd-notice[data-tone='warning'] { color: var(--bd-warning); border-color: var(--bd-warning); }
 .bd-notice[data-tone='success'] { color: var(--bd-success); border-color: var(--bd-success); }
 .bd-results { margin-top: 17px; border-top: 1px solid var(--bd-line); padding-top: 16px; }
+.bd-retry-pending { margin-block: 7px 4px !important; }
 .bd-results ul, .bd-destination-list { list-style: none; padding: 0; }
 .bd-results li { border-bottom: 1px solid var(--bd-line); padding-block: 7px; overflow-wrap: anywhere; display: flex; flex-wrap: wrap; gap: 2px 9px; align-items: center; font-size: 13px; }
 .bd-result-name, .bd-result-error { flex: 0 0 100%; }

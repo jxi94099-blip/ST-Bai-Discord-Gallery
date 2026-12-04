@@ -143,7 +143,7 @@ test('reply timeouts explain the failure and only send again after an explicit r
     const { selectedId } = await delivery.saveTarget({ label: '回复测试', link: first, webhookId });
     const body = { folder: '柏宝绘_测试', fileName: 'image.png', targetId: selectedId, threadId: firstId };
     await assert.rejects(delivery.send(body), { code: 'pending', message: /上传超时/ });
-    await assert.rejects(delivery.send(body), { code: 'pending', message: /本次没有重新发送/ });
+    await assert.rejects(delivery.send(body), { code: 'pending-existing', message: /本次已跳过/ });
     assert.equal(posts, 1);
     assert.equal((await delivery.send({ ...body, retryPending: true })).link, `${first}/${messageId}`);
     assert.equal(posts, 2);
