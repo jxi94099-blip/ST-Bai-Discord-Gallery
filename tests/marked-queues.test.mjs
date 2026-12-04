@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createBrowserDelivery } from '../browser-delivery.js';
-import { addMarks, cancelDisabledCleanup, clearMarks, collectTrackedMarks, forgetCleanup, groupMarkedDestinations, markedDestination, markedDispatches, pinMarkedRoutes, planMarkedBatch, readyForCleanup, rememberSentForCleanup, roleDistributionTarget, trackRole } from '../marked-queues.js';
+import { addMarks, cancelDisabledCleanup, clearMarks, collectTrackedMarks, forgetCleanup, groupMarkedDestinations, markedDestination, markedDispatches, markedScanScope, pinMarkedRoutes, planMarkedBatch, readyForCleanup, rememberSentForCleanup, roleDistributionTarget, trackRole } from '../marked-queues.js';
 
 const image = (src, source = 'starmap', role = 'Eddie') => ({ src, source, role });
 const makeQueue = () => ({ images: [], rules: [] });
@@ -82,6 +82,26 @@ test('role distribution keeps separate per-post thresholds and retains unassigne
     assert.equal(markedDestination(changed, items[0].image).id, a.id);
     assert.equal(markedDestination([changed[1]], items[0].image), null);
     assert.equal(markedDestination(changed, { ...stars[0], src: 'newest' }).id, b.id);
+});
+
+test('one all-roles rule tracks the selected source, including roles created after setup', () => {
+    const a = { id: 'post-a', threadId: 'thread-a', roleNames: ['Eddie'] };
+    const b = { id: 'post-b', threadId: 'thread-b', roleNames: ['Harry'] };
+    const queue = { ...makeQueue(), targetId: roleDistributionTarget.id, enabled: true };
+    const old = { ...image('old-star'), folder: 'Eddie' };
+    const star = { ...image('new-star'), folder: 'Eddie' };
+    const bai = { ...image('new-bai', 'bai'), folder: '柏宝绘_Eddie' };
+    const newRole = { ...image('new-role-star', 'starmap', 'Harry'), folder: 'Harry' };
+    assert.equal(trackRole(queue, '', 'starmap', [old]), true);
+    assert.equal(markedScanScope([queue]), null);
+    assert.equal(collectTrackedMarks(queue, [old, star, bai, newRole]), true);
+    assert.deepEqual(queue.images.map(item => item.src), [star.src, newRole.src]);
+    const grouped = groupMarkedDestinations([a, b], queue.images);
+    assert.deepEqual(grouped.get(a).map(item => item.src), [star.src]);
+    assert.deepEqual(grouped.get(b).map(item => item.src), [newRole.src]);
+    const oneRole = makeQueue();
+    trackRole(oneRole, 'Eddie', 'starmap', [old]);
+    assert.deepEqual([...markedScanScope([oneRole])], ['Eddie']);
 });
 
 test('role-distributed cleanup verifies the actual post used for sending', () => {

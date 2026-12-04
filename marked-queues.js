@@ -1,3 +1,5 @@
+import { matchingTarget } from './role-routing.js';
+
 export function marksFor(images, source, role) {
     return images.filter(image => (source === 'all' || image.source === source) && (!role || image.role === role));
 }
@@ -18,6 +20,12 @@ export function trackRole(queue, role, source, images) {
     if (queue.rules.some(rule => rule.role === role && rule.source === source)) return false;
     queue.rules.push({ role, source, seen: marksFor(images, source, role).map(image => image.src) });
     return true;
+}
+
+export function markedScanScope(queues) {
+    const rules = queues.flatMap(queue => queue.rules);
+    if (rules.some(rule => !rule.role)) return null;
+    return new Set([...rules.map(rule => rule.role), ...queues.flatMap(queue => queue.images.map(image => image.folder))]);
 }
 
 const ruleKey = rule => JSON.stringify([rule.role, rule.source]);
@@ -90,8 +98,6 @@ export async function planMarkedBatch(queue, target, delivery, limit, sendRemain
     const batch = verified.length >= limit || sendRemainder ? verified.slice(0, limit) : [];
     return { items: batch, blocked: unverified.size };
 }
-import { matchingTarget } from './role-routing.js';
-
 export const roleDistributionTarget = Object.freeze({ id: '@auto', threadId: '', label: '按角色分发' });
 
 export function markedDestination(targets, image) {

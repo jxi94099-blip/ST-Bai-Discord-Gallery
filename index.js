@@ -1,12 +1,14 @@
 import { connectBrowserDelivery, galleryImagePath } from './browser-delivery.js';
 import { attachedRole, explicitRoleTarget, galleryRoles, gallerySource, matchingRole, matchingRoleTarget, matchingTarget, previewFolder, roleName } from './role-routing.js';
 import { importStarmapChatImages, importStarmapFiles } from './starmap-gallery.js';
-import { addMarks, cancelDisabledCleanup, clearMarks, collectTrackedMarks, forgetCleanup, groupMarkedDestinations, markedDestination, markedDispatches, marksFor, pinMarkedRoutes, planMarkedBatch, readyForCleanup, rememberSentForCleanup, removeTrackedRule, roleDistributionTarget, trackRole } from './marked-queues.js';
+import { addMarks, cancelDisabledCleanup, clearMarks, collectTrackedMarks, forgetCleanup, groupMarkedDestinations, markedDestination, markedDispatches, markedScanScope, marksFor, pinMarkedRoutes, planMarkedBatch, readyForCleanup, rememberSentForCleanup, removeTrackedRule, roleDistributionTarget, trackRole } from './marked-queues.js';
 
 const legacyApi = '/api/plugins/bai-discord';
 const pageSize = 36;
 const maxAttachments = 10;
+const themeKey = 'bai-discord/gallery-theme';
 const autoTarget = roleDistributionTarget.id;
+const allTrackedRoles = '@all-roles';
 const threadLink = target => `https://discord.com/channels/${target.guildId}/${target.threadId}`;
 const forumLink = hook => `https://discord.com/channels/${hook.guildId}/${hook.channelId}`;
 const hookLabel = hook => `${hook.alias || hook.name} · 频道 …${hook.channelId.slice(-5)}${hook.id.startsWith('legacy:') ? ' · 旧设置' : ''}`;
@@ -368,6 +370,20 @@ export async function mount() {
     const dialogs = Object.fromEntries([...container.querySelectorAll('[data-dialog]')].map(node => [node.dataset.dialog, node]));
     const refs = Object.fromEntries([...container.querySelectorAll('[data-ref]')].map(node => [node.dataset.ref, node]));
     const actions = Object.fromEntries([...container.querySelectorAll('[data-action]')].map(node => [node.dataset.action, node]));
+    const applyTheme = theme => {
+        const isDay = theme === 'light';
+        container.dataset.theme = theme;
+        actions['toggle-theme'].setAttribute('aria-pressed', String(isDay));
+        actions['toggle-theme'].title = isDay ? '切换到夜间模式' : '切换到日间模式';
+    };
+    let storedTheme;
+    try { storedTheme = globalThis.localStorage.getItem(themeKey); } catch { /* Keep the current theme usable in this session. */ }
+    applyTheme(storedTheme === 'light' ? 'light' : 'dark');
+    actions['toggle-theme'].addEventListener('click', () => {
+        const theme = container.dataset.theme === 'light' ? 'dark' : 'light';
+        applyTheme(theme);
+        try { globalThis.localStorage.setItem(themeKey, theme); } catch { /* The current session still keeps the selection. */ }
+    });
     const dropdowns = [...container.querySelectorAll('.bd-select-menu, .bd-role-picker details')];
     container.addEventListener('click', event => {
         for (const dropdown of dropdowns) {
@@ -1428,7 +1444,7 @@ export async function mount() {
         const routes = byRole ? groupMarkedDestinations(visibleTargets, queue?.images ?? []) : null;
         const rules = (queue?.rules ?? []).map(rule => {
             const option = [...markedFields.source.options].find(item => item.value === rule.source);
-            const title = `${rule.role} · ${option?.textContent ?? rule.source}`;
+            const title = `${rule.role || '全部角色'} · ${option?.textContent ?? rule.source}`;
             const row = make('li');
             const controls = make('div', 'bd-marked-rule-controls');
             const label = make('label', 'bd-muted');
@@ -1498,7 +1514,9 @@ export async function mount() {
         const preferred = targets.some(target => target.id === refs.targets.value) ? refs.targets.value : autoTarget;
         setOptions(markedFields.targetId, [roleDistributionTarget, ...targets].map(target => [target.id, target.label]), preferred);
         markedFields.source.value = refs.source.value;
-        setOptions(markedFields.role, [['', '请选择角色'], ...[...galleryRoles(state.images, 'all').keys()].map(name => [name, name])], refs.folders.value);
+        const roles = [...galleryRoles(state.images, 'all').keys()].map(name => [`role:${name}`, name]);
+        const current = refs.folders.value ? `role:${refs.folders.value}` : '';
+        setOptions(markedFields.role, [['', '请选择角色'], [allTrackedRoles, '全部角色'], ...roles], current);
         markedRolePicker.sync();
         renderMarkedForm();
         dialogs.marked.returnValue = '';
@@ -1508,7 +1526,8 @@ export async function mount() {
     async function changeMarkedQueue(action, changedRule) {
         const target = markedTarget();
         if (state.queueBusy || !target) return;
-        const role = markedFields.role.value;
+        const roleOption = markedFields.role.value;
+        const role = roleOption === allTrackedRoles ? '' : roleOption.slice('role:'.length);
         const source = markedFields.source.value;
         const enabled = markedFields.enabled.checked;
         state.queueBusy = true;
@@ -1537,9 +1556,10 @@ export async function mount() {
                         const skipped = selected.length - added;
                         message = `已标记 ${added} 张${skipped ? `，跳过 ${skipped} 张重复或待核对的图片` : ''}。`;
                     } else if (action === 'role') {
-                        const { images, failed } = await fetchGallery(new Set([role]));
+                        if (!roleOption) throw new Error('请选择追踪角色。');
+                        const { images, failed } = await fetchGallery(role ? new Set([role]) : undefined);
                         if (failed) throw new Error('角色图库尚未完整读取，请稍后重新开启追踪。');
-                        message = trackRole(queue, role, source, images) ? `已开始追踪 ${role} 的新图。` : '已在追踪这个角色和图片来源。';
+                        message = trackRole(queue, role, source, images) ? `已开始追踪${role || '全部角色'}的新图。` : '这个角色范围和图片来源已在追踪。';
                     } else if (action === 'remove-rule') {
                         removeTrackedRule(queue, changedRule);
                         message = '已移除追踪规则，已经标记的图片仍在队列里。';
@@ -1633,8 +1653,8 @@ export async function mount() {
             const targets = availableMarkedTargets();
             await delivery.withMarkedQueues(async (queues, save) => {
                 const active = [roleDistributionTarget, ...targets].map(target => markedQueue(queues, target)).filter(Boolean);
-                const roles = new Set(active.flatMap(queue => [...queue.rules.map(rule => rule.role), ...queue.images.map(image => image.folder)]));
-                const gallery = rescan && !manualTarget && roles.size ? await fetchGallery(roles) : { images: state.images };
+                const scope = markedScanScope(active);
+                const gallery = rescan && !manualTarget && (scope === null || scope.size) ? await fetchGallery(scope ?? undefined) : { images: state.images };
                 const available = rescan && !gallery.failed ? new Set(gallery.images.map(image => image.src)) : null;
                 for (const queue of active) {
                     if (available) {
