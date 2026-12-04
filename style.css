@@ -95,8 +95,8 @@
 .bd-section-top { justify-content: space-between; }
 .bd-section-top p { margin-top: 5px; }
 .bd-delivery h2 i { margin-inline-end: 4px; color: var(--bd-accent); font-size: 15px; }
-.bd-filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(125px, 27%); gap: 10px; margin-block: 17px; }
-.bd-source { display: flex; align-items: center; gap: 10px; grid-column: 1 / -1; }
+.bd-filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(125px, 27%); gap: 12px; margin-block: 17px; }
+.bd-source { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
 .bd input, .bd select, .bd textarea {
     width: 100%;
     min-height: 42px;
@@ -108,7 +108,8 @@
     padding: 8px 11px;
 }
 .bd select { appearance: auto; padding-inline-end: 12px; text-overflow: ellipsis; }
-.bd .bd-source select { width: auto; min-width: 120px; }
+.bd .bd-source select { width: auto; min-width: 0; }
+.bd-filters .bd-role-picker summary { min-height: 44px; }
 .bd input::placeholder, .bd textarea::placeholder { color: var(--bd-muted); }
 .bd textarea { resize: vertical; }
 .bd-bulk-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px; }
@@ -152,7 +153,7 @@
 }
 .bd-select-options p { padding-inline: 7px; font-size: 12px; color: var(--bd-muted); }
 .bd-config-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-block: 8px 4px; }
-.bd-search { position: relative; display: block; }
+.bd-search { position: relative; display: block; grid-column: 1 / -1; }
 .bd-search i { position: absolute; top: 14px; left: 12px; color: var(--bd-muted); pointer-events: none; }
 .bd-search input { padding-inline-start: 34px; }
 .bd-empty { display: grid; place-items: center; text-align: center; color: var(--bd-muted); min-height: 182px; border: 1px dashed var(--bd-input-line); border-radius: 13px; padding: 20px; }
@@ -338,6 +339,7 @@
 }
 
 @media (max-width: 360px) {
+    .bd-filters { grid-template-columns: 1fr; }
     .bd-mode-options { grid-template-columns: 1fr; }
 }
 

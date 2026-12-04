@@ -14,6 +14,7 @@
       <div class="bd-section-top">
         <div><h2 id="bd-gallery-title">图库</h2><p class="bd-muted" data-ref="galleryInfo" role="status"></p></div>
         <div class="bd-bulk-actions">
+          <button type="button" class="bd-button bd-subtle" data-action="import-chat-images" hidden>补收当前聊天</button>
           <details class="bd-select-menu" data-ref="selectMenu">
             <summary class="bd-button bd-subtle">全选 <i class="fa-solid fa-chevron-down" aria-hidden="true"></i></summary>
             <div class="bd-select-options">
@@ -35,7 +36,6 @@
       </div>
       <div class="bd-filters">
         <label class="bd-source">图片来源<select data-ref="source"><option value="bai">柏宝绘</option><option value="starmap">星航仪</option></select></label>
-        <label class="bd-search"><i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i><input type="search" data-ref="search" aria-label="搜索图片" placeholder="搜索角色或文件名"></label>
         <div class="bd-role-picker" data-ref="galleryRolePicker">
           <select data-ref="folders" hidden><option value="">全部角色</option></select>
           <details>
@@ -46,7 +46,11 @@
             </div>
           </details>
         </div>
+        <label class="bd-search"><i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i><input type="search" data-ref="search" aria-label="搜索图片" placeholder="搜索角色或文件名"></label>
       </div>
+      <p class="bd-notice" data-ref="galleryNotice" role="status" hidden></p>
+      <button type="button" class="bd-button bd-subtle" data-action="import-image-files" hidden>从图片文件补收</button>
+      <input type="file" data-ref="importFiles" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
       <div class="bd-empty" data-ref="empty" hidden></div>
       <div class="bd-grid" data-ref="grid" aria-label="图片列表"></div>
       <button type="button" class="bd-button bd-more" data-action="more" hidden>显示更多图片</button>

@@ -2,10 +2,11 @@ export const folderPrefix = '柏宝绘_';
 export const previewFolder = '柏宝绘_画师串';
 export const isBaiFolder = folder => typeof folder === 'string' && folder.startsWith(folderPrefix) && folder !== previewFolder;
 const starmapFilename = /^illust_\d{8}_\d{6}_(?:0|[1-9]\d{0,2})\.(?:png|jpe?g|webp)$/i;
+export const isImportedStarmapImage = fileName => typeof fileName === 'string' && /^illust_import_[a-f0-9]{64}\.(?:png|jpg|webp|gif)$/i.test(fileName);
 
 export function gallerySource(folder, fileName) {
     if (folder === previewFolder) return '';
-    if (typeof fileName === 'string' && starmapFilename.test(fileName)) return 'starmap';
+    if (typeof fileName === 'string' && (starmapFilename.test(fileName) || isImportedStarmapImage(fileName))) return 'starmap';
     return isBaiFolder(folder) ? 'bai' : '';
 }
 

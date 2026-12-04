@@ -1,6 +1,6 @@
 import { stripGenerationMetadata } from './image-metadata.js';
 import { createCloudConfiguration } from './cloud-configuration.js';
-import { gallerySource, previewFolder } from './role-routing.js';
+import { gallerySource, isImportedStarmapImage, previewFolder } from './role-routing.js';
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const decoder = new TextDecoder('latin1');
@@ -10,7 +10,7 @@ const namespace = 'bai-discord/browser-v2/';
 
 const idPattern = /^\d{17,20}$/;
 const imageTypes = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
-const maxImageBytes = 20 * 1024 * 1024;
+export const maxImageBytes = 20 * 1024 * 1024;
 const maxAttachments = 10;
 // Leave room for multipart headers below Discord's 25 MiB request limit.
 const maxBatchBytes = 25 * 1024 * 1024 - 32 * 1024;
@@ -77,7 +77,7 @@ function safeName(value) {
         && !/[\\/:\x00-\x1f]/.test(value) && value !== '.' && value !== '..' && !/[. ]$/.test(value);
 }
 
-function signatureMatches(bytes, mime) {
+export function signatureMatches(bytes, mime) {
     if (mime === 'image/png') return toHex(bytes.subarray(0, 8)) === '89504e470d0a1a0a';
     if (mime === 'image/jpeg') return toHex(bytes.subarray(0, 3)) === 'ffd8ff';
     const head = decoder.decode(bytes.subarray(0, 6));
@@ -94,16 +94,7 @@ export function galleryImagePath(folder, fileName, encode = true) {
     return encode ? `/user/images/${encodeURIComponent(folder)}/${encodeURIComponent(fileName)}` : `user/images/${folder}/${fileName}`;
 }
 
-async function readGalleryImage(fetchGallery, folder, fileName) {
-    const imagePath = galleryImagePath(folder, fileName);
-    const mime = imageTypes[fileName.slice(fileName.lastIndexOf('.')).toLowerCase()];
-    let response;
-    try {
-        response = await fetchGallery(imagePath, { credentials: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(30_000) });
-    } catch {
-        throw new RequestError(502, '浏览器没能读取这张图，请检查云酒馆的连接后重试。');
-    }
-    if (!response.ok) throw new RequestError(response.status, '无法读取图库图片，请刷新图库后重试。');
+export async function readImageBytes(response) {
     const tooLarge = () => new RequestError(413, '单张图片超过 20 MiB，请缩小后再上传。');
     if (Number(response.headers.get('content-length')) > maxImageBytes) {
         await response.body?.cancel().catch(() => {});
@@ -116,12 +107,25 @@ async function readGalleryImage(fetchGallery, folder, fileName) {
         throw new RequestError(502, '图库图片读取中断，请重试。');
     }
     if (blob.size > maxImageBytes) throw tooLarge();
-    const bytes = new Uint8Array(await blob.arrayBuffer());
+    return new Uint8Array(await blob.arrayBuffer());
+}
+
+async function readGalleryImage(fetchGallery, folder, fileName) {
+    const imagePath = galleryImagePath(folder, fileName);
+    const mime = imageTypes[fileName.slice(fileName.lastIndexOf('.')).toLowerCase()];
+    let response;
+    try {
+        response = await fetchGallery(imagePath, { credentials: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(30_000) });
+    } catch {
+        throw new RequestError(502, '浏览器没能读取这张图，请检查云酒馆的连接后重试。');
+    }
+    if (!response.ok) throw new RequestError(response.status, '无法读取图库图片，请刷新图库后重试。');
+    const bytes = await readImageBytes(response);
     if (!signatureMatches(bytes, mime)) throw new RequestError(415, '文件内容与图片格式不符。');
     return { bytes, mime };
 }
 
-async function imageHash(bytes) {
+export async function imageHash(bytes) {
     if (globalThis.crypto?.subtle) return toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
     const sha256 = globalThis.SillyTavern?.libs?.sha256;
     if (typeof sha256 === 'function') return sha256(bytes);
@@ -522,8 +526,8 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         else if (error.name === 'TimeoutError') message = '请求 VPS 转发接口超时。请检查浏览器到酒馆的连接。';
         return new RequestError(status ?? 502, message, 'relay-not-sent');
     }
-    async function getSealKey({ timeout = 8000, diagnose = true, requireStarmap = false } = {}) {
-        if (sealKey && (!requireStarmap || sealKey.starmap === true) && Date.now() - sealFetchedAt < 90_000) return sealKey;
+    async function getSealKey({ timeout = 8000, diagnose = true, capability } = {}) {
+        if (sealKey && (!capability || sealKey[capability] === true) && Date.now() - sealFetchedAt < 90_000) return sealKey;
         let keyInfo;
         try {
             keyInfo = await probeRelay('key', timeout);
@@ -589,10 +593,14 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         try {
             const { id, token } = data.webhook;
             if (data.images?.some(({ folder, fileName }) => gallerySource(folder, fileName) === 'starmap')) {
-                const key = await getSealKey({ requireStarmap: true });
-                if (key.starmap !== true) {
+                const usesImportedImages = data.images.some(({ fileName }) => isImportedStarmapImage(fileName));
+                const capability = usesImportedImages ? 'starmapImport' : 'starmap';
+                const key = await getSealKey({ capability });
+                if (key[capability] !== true) {
                     const version = typeof key.serviceVersion === 'string' ? `当前加载 ${key.serviceVersion}。` : '';
-                    throw new RequestError(503, `VPS 未启用星航仪转发。${version}请更新图库投递服务端到 2.8.0 或更高版本，再重启酒馆。`, 'relay-not-sent');
+                    const feature = usesImportedImages ? '星航仪补收图片转发' : '星航仪转发';
+                    const minimum = usesImportedImages ? '2.8.3' : '2.8.0';
+                    throw new RequestError(503, `VPS 未启用${feature}。${version}请更新图库投递服务端到 ${minimum} 或更高版本，再重启酒馆。`, 'relay-not-sent');
                 }
             }
             const body = { ...data, webhook: { id, token } };

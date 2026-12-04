@@ -105,10 +105,12 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
     t.after(() => rm(directory, { recursive: true, force: true }));
     const folder = '角色';
     const fileName = 'illust_20261204_101402_7.png';
+    const importedFile = `illust_import_${createHash('sha256').update(png).digest('hex')}.png`;
     const directories = { root: directory, userImages: join(directory, 'images') };
     const user = { directories };
     await mkdir(join(directories.userImages, folder), { recursive: true });
     await writeFile(join(directories.userImages, folder, fileName), png);
+    await writeFile(join(directories.userImages, folder, importedFile), png);
     await writeFile(join(directories.userImages, folder, 'ordinary.png'), png);
     const routes = new Map();
     const router = Object.fromEntries(['get', 'post', 'delete'].map(method => [method, (path, fn) => routes.set(method + ' ' + path, fn)]));
@@ -181,6 +183,7 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
     assert.equal(created.targets.at(-1).threadId, ids.other);
     assert.deepEqual(posts, [{ threadId:ids.thread, title:undefined }, { threadId:null, title:'用户新建' }]);
     assert.ok(requests.every(({ path }) => path.endsWith('/relay/key') || path.endsWith('/relay/sealed')));
+    assert.equal((await delivery.send({ folder, fileName: importedFile, targetId: saved.selectedId, threadId: ids.thread, resendUploaded: true })).status, 'sent');
 
     let status = 401;
     let legacy = false;

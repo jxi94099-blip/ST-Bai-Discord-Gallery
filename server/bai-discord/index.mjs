@@ -8,7 +8,7 @@ import nacl from './tweetnacl.cjs';
 
 export const info = {
     id: 'bai-discord',
-    version: '2.8.2',
+    version: '2.8.3',
     name: '图库投递',
     description: '将图库中选中的图片发到指定的 Discord 帖子。',
 };
@@ -25,6 +25,7 @@ const folderPrefix = '柏宝绘_';
 const previewFolder = '柏宝绘_画师串';
 // Matches 星航仪's saved illustration names in ordinary character folders.
 const starmapFilename = /^illust_\d{8}_\d{6}_(?:0|[1-9]\d{0,2})\.(?:png|jpe?g|webp)$/i;
+const starmapImportFilename = /^illust_import_[a-f0-9]{64}\.(?:png|jpg|webp|gif)$/i;
 
 class RequestError extends Error {
     constructor(status, message, code) {
@@ -105,7 +106,7 @@ function isImage(bytes, mime) {
 
 async function readGalleryImage(userImages, folder, fileName) {
     if (!safeName(folder) || folder === previewFolder || !safeName(fileName)
-        || (!folder.startsWith(folderPrefix) && !starmapFilename.test(fileName))) {
+        || (!folder.startsWith(folderPrefix) && !starmapFilename.test(fileName) && !starmapImportFilename.test(fileName))) {
         throw new RequestError(400, '只能发送柏宝绘或星航仪图库内的图片。');
     }
     const mime = imageTypes[extname(fileName).toLowerCase()];
@@ -341,7 +342,7 @@ export async function init(router, {
 
     route('get', '/relay/key', ({ request }) => {
         const expires = Date.now() + envelopeLifetime;
-        return { version: 1, serviceVersion: info.version, starmap: true, publicKey: relayPublicKey, expires,
+        return { version: 1, serviceVersion: info.version, starmap: true, starmapImport: true, publicKey: relayPublicKey, expires,
             binding: clientBinding(request, expires).toString('base64url') };
     }, true);
 

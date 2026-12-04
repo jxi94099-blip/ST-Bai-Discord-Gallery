@@ -1,5 +1,6 @@
 import { connectBrowserDelivery, galleryImagePath } from './browser-delivery.js';
 import { attachedRole, gallerySource, isBaiFolder, matchingFolder, matchingTarget, previewFolder, roleName } from './role-routing.js';
+import { importStarmapChatImages, importStarmapFiles } from './starmap-gallery.js';
 
 const legacyApi = '/api/plugins/bai-discord';
 const pageSize = 36;
@@ -154,7 +155,6 @@ function createRolePicker(container) {
         if (details.open) {
             search.value = '';
             render();
-            search.focus();
         }
     });
     details.addEventListener('keydown', event => {
@@ -370,6 +370,9 @@ export async function mount() {
     function renderSelection() {
         const inactive = state.sending || state.loading || state.checking;
         refs.source.disabled = inactive;
+        actions['import-chat-images'].hidden = refs.source.value !== 'starmap';
+        actions['import-chat-images'].disabled = inactive;
+        actions['import-image-files'].disabled = inactive;
         for (const button of refs.grid.querySelectorAll('.bd-choose')) {
             button.disabled = inactive;
             button.setAttribute('aria-pressed', String(state.selected.has(button.dataset.src)));
@@ -452,6 +455,40 @@ export async function mount() {
         galleryRolePicker.setDisabled(checking);
         refs.search.disabled = checking;
         renderSelection();
+    }
+
+    async function importChatImages(files) {
+        if (state.sending || state.loading || state.checking) return;
+        const context = globalThis.SillyTavern.getContext();
+        const folder = context.groupId ? String(context.groupId) : currentChatRole();
+        if (!folder) return showMessage(refs.galleryNotice, '先打开有星航仪插图的聊天，再补收图片。', 'warning');
+        setGalleryChecking(true);
+        showMessage(refs.galleryNotice, files ? '正在存入选中的图片…' : '正在查找当前聊天里未存入图库的星航仪图片…');
+        let result;
+        try {
+            const options = {
+                folder, request,
+                knownFiles: new Set(state.images.filter(image => image.folder === folder).map(image => image.fileName)),
+            };
+            result = files ? await importStarmapFiles(files, options)
+                : await importStarmapChatImages({ ...options, context, helper: globalThis.TavernHelper });
+        } catch (error) {
+            return showMessage(refs.galleryNotice, niceError(error), 'warning');
+        } finally {
+            setGalleryChecking(false);
+        }
+        const { added, skipped, failed } = result;
+        if (added) {
+            refs.search.value = '';
+            await refresh({ followChat: true });
+            if (state.groups.includes(folder)) {
+                refs.folders.value = folder;
+                refs.folders.dispatchEvent(new Event('change'));
+            }
+        }
+        const counts = [added && `已补收 ${added} 张`, skipped && `${skipped} 张已在图库`, failed && `${failed} 张无法读取或保存`].filter(Boolean);
+        actions['import-image-files'].hidden = !failed && !!counts.length;
+        showMessage(refs.galleryNotice, counts.join(' · ') || '当前聊天没有可补收的星航仪图片。', failed || !counts.length ? 'warning' : 'success');
     }
 
     async function reviewDeletion(mode) {
@@ -1167,7 +1204,16 @@ export async function mount() {
     }
 
     actions.refresh.addEventListener('click', () => refresh());
+    actions['import-chat-images'].addEventListener('click', () => void importChatImages());
+    actions['import-image-files'].addEventListener('click', () => refs.importFiles.click());
+    refs.importFiles.addEventListener('change', () => {
+        const files = [...refs.importFiles.files];
+        refs.importFiles.value = '';
+        if (files.length) void importChatImages(files);
+    });
     refs.source.addEventListener('change', () => {
+        showMessage(refs.galleryNotice);
+        actions['import-image-files'].hidden = true;
         refs.search.value = '';
         refs.folders.value = '';
         state.images = [];

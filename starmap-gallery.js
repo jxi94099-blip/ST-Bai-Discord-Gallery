@@ -1,0 +1,96 @@
+import { galleryImagePath, imageHash, maxImageBytes, readImageBytes, signatureMatches } from './browser-delivery.js';
+
+const inlineImage = /^data:image\/(?:png|jpe?g|webp|gif);base64,/i;
+const imageFormats = [['png', 'image/png'], ['jpg', 'image/jpeg'], ['webp', 'image/webp'], ['gif', 'image/gif']];
+
+function collectSources(messages, activeChat) {
+    const sources = new Set();
+    for (const message of messages) {
+        const swipes = message?.swipes_info ?? message?.swipe_info;
+        // Tavern Helper returns swipe metadata, but some versions omit the active message's extra.
+        const extra = message?.extra ?? activeChat[message?.message_id]?.extra;
+        for (const page of [extra, ...(Array.isArray(swipes) ? swipes.map(swipe => swipe?.extra) : [])]) {
+            if (!Array.isArray(page?.starmap_illust)) continue;
+            for (const record of page.starmap_illust) {
+                const versions = Array.isArray(record?.versions) ? record.versions : [];
+                for (const image of [record, ...versions]) {
+                    const source = image?.imageUrl;
+                    if (typeof source !== 'string') continue;
+                    if (inlineImage.test(source)) {
+                        sources.add(source);
+                    } else if (/^https?:\/\//i.test(source)) {
+                        try {
+                            const url = new URL(source);
+                            if (url.origin !== globalThis.location?.origin && !url.username && !url.password) sources.add(source);
+                        } catch { /* Ignore a malformed image reference. */ }
+                    }
+                }
+            }
+        }
+    }
+    return sources;
+}
+
+async function chatImageSources(context, helper) {
+    const chat = Array.isArray(context.chat) ? context.chat : [];
+    try {
+        const messages = await helper?.getChatMessages?.('0-{{lastMessageId}}', { include_swipes: true });
+        if (Array.isArray(messages) && messages.length) return collectSources(messages, chat);
+    } catch { /* Read host metadata when Tavern Helper is unavailable in this extension. */ }
+    return collectSources(chat, chat);
+}
+
+function toBase64(bytes) {
+    let encoded = '';
+    const chunkSize = 24 * 1024;
+    for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+        encoded += btoa(String.fromCharCode(...bytes.subarray(offset, offset + chunkSize)));
+    }
+    return encoded;
+}
+
+async function saveImages(sources, read, { folder, request, knownFiles }) {
+    const fileNames = new Set(knownFiles);
+    const counts = { added: 0, skipped: 0, failed: 0 };
+    for (const source of sources) {
+        try {
+            const bytes = await read(source);
+            const format = imageFormats.find(([, mime]) => signatureMatches(bytes, mime))?.[0];
+            if (!format) throw new Error('图片格式不受支持。');
+            const filename = `illust_import_${await imageHash(bytes)}`;
+            const fileName = `${filename}.${format}`;
+            galleryImagePath(folder, fileName);
+            if (fileNames.has(fileName)) {
+                counts.skipped++;
+                continue;
+            }
+            const saved = await request('/api/images/upload', {
+                method: 'POST', data: { image: toBase64(bytes), format, ch_name: folder, filename },
+            });
+            if (typeof saved?.path !== 'string' || !saved.path) throw new Error('酒馆没有返回保存位置。');
+            fileNames.add(fileName);
+            counts.added++;
+        } catch {
+            counts.failed++;
+        }
+    }
+    return counts;
+}
+
+export async function importStarmapChatImages({ context, helper, fetchImage = globalThis.fetch, ...options }) {
+    const sources = await chatImageSources(context, helper);
+    return saveImages(sources, async source => {
+        const header = source.match(inlineImage)?.[0];
+        if (header && source.length - header.length > Math.ceil(maxImageBytes / 3) * 4) throw new Error('单张图片超过 20 MiB。');
+        const response = await fetchImage(source, { credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', signal: AbortSignal.timeout(30_000) });
+        if (!response.ok) throw new Error('无法读取聊天图片。');
+        return readImageBytes(response);
+    }, options);
+}
+
+export function importStarmapFiles(files, options) {
+    return saveImages(files, async file => {
+        if (file.size > maxImageBytes) throw new Error('单张图片超过 20 MiB。');
+        return new Uint8Array(await file.arrayBuffer());
+    }, options);
+}
