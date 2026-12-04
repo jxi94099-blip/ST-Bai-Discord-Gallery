@@ -425,7 +425,7 @@ async function deleteTarget({ state, save }, id) {
 }
 
 async function sendImages({ state, save }, body, references, fetchGallery, fetchDiscord) {
-    const { targetId, threadId, retryPending, stripMetadata } = body;
+    const { targetId, threadId, retryPending, stripMetadata, resendUploaded } = body;
     const target = state.targets.find(item => item.id === targetId && item.threadId === threadId);
     if (!target) throw new RequestError(409, '目标帖子配置已变更，请刷新后重新选择。');
     const webhook = state.webhooks[target.webhookId];
@@ -433,6 +433,7 @@ async function sendImages({ state, save }, body, references, fetchGallery, fetch
     const messageLink = messageId => `https://discord.com/channels/${target.guildId}/${target.threadId}/${messageId}`;
     const results = [];
     const pending = new Map();
+    const attachments = [];
     let bytes = 0;
     for (const [index, reference] of references.entries()) {
         let image;
@@ -447,30 +448,34 @@ async function sendImages({ state, save }, body, references, fetchGallery, fetch
         const receipt = state.receipts[key];
         const rawReceipt = state.receipts[`${target.threadId}:${image.rawHash}`];
         const previousMessage = receipt?.messageId ?? rawReceipt?.messageId;
-        if (previousMessage) {
+        const hasPending = (receipt ?? rawReceipt)?.pending === true;
+        const resend = resendUploaded === true && (retryPending !== true || hasPending);
+        if (previousMessage && !resend) {
             results[index] = { status: 'duplicate', link: messageLink(previousMessage) };
-        } else if ((receipt || rawReceipt) && retryPending !== true) {
+        } else if (hasPending && retryPending !== true) {
             results[index] = failedImage(new RequestError(409, '上次发送未确认，本次已跳过。', 'pending-existing'));
-        } else if (pending.has(key)) {
-            pending.get(key).indices.push(index);
         } else {
-            bytes += image.bytes.length;
-            if (bytes > maxBatchBytes) throw splitBatchError();
-            pending.set(key, { image, receipt, indices: [index] });
+            if (!pending.has(key) || resendUploaded === true) {
+                bytes += image.bytes.length;
+                if (bytes > maxBatchBytes) throw splitBatchError();
+                attachments.push(image);
+            }
+            if (!pending.has(key)) pending.set(key, { receipt, previousMessage, indices: [] });
+            pending.get(key).indices.push(index);
         }
     }
     if (!pending.size) return results;
-    for (const key of pending.keys()) state.receipts[key] = { pending: true };
+    for (const [key, { previousMessage }] of pending) state.receipts[key] = { messageId: previousMessage, pending: true };
     await save();
     let messageId;
     try {
-        const images = [...pending.values()].map(entry => entry.image);
-        ({ id: messageId } = await executeWebhook(webhook, { threadId: target.threadId, images }, fetchDiscord));
+        ({ id: messageId } = await executeWebhook(webhook, { threadId: target.threadId, images: attachments }, fetchDiscord));
     } catch (error) {
         const rejected = error instanceof RequestError && ['rejected', 'split-batch'].includes(error.code);
         if (rejected) {
             for (const [key, { receipt }] of pending) {
-                if (!receipt) delete state.receipts[key];
+                if (receipt) state.receipts[key] = receipt;
+                else delete state.receipts[key];
             }
             await save();
             if (error.code === 'split-batch') throw error;
@@ -484,7 +489,7 @@ async function sendImages({ state, save }, body, references, fetchGallery, fetch
     for (const [key, { indices }] of pending) {
         state.receipts[key] = { messageId };
         for (const [position, index] of indices.entries()) {
-            results[index] = { status: position === 0 ? 'sent' : 'duplicate', link: messageLink(messageId) };
+            results[index] = { status: position === 0 || resendUploaded === true ? 'sent' : 'duplicate', link: messageLink(messageId) };
         }
     }
     try {
@@ -517,8 +522,8 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         else if (error.name === 'TimeoutError') message = '请求 VPS 转发接口超时。请检查浏览器到酒馆的连接。';
         return new RequestError(status ?? 502, message, 'relay-not-sent');
     }
-    async function getSealKey(timeout = 8000, diagnose = true) {
-        if (sealKey && Date.now() - sealFetchedAt < 90_000) return sealKey;
+    async function getSealKey({ timeout = 8000, diagnose = true, requireStarmap = false } = {}) {
+        if (sealKey && (!requireStarmap || sealKey.starmap === true) && Date.now() - sealFetchedAt < 90_000) return sealKey;
         let keyInfo;
         try {
             keyInfo = await probeRelay('key', timeout);
@@ -584,8 +589,11 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         try {
             const { id, token } = data.webhook;
             if (data.images?.some(({ folder, fileName }) => gallerySource(folder, fileName) === 'starmap')) {
-                const key = await getSealKey();
-                if (!key.starmap) throw new RequestError(503, '星航仪图片需要 2.8.0 或更新版本的 VPS 服务端。', 'relay-not-sent');
+                const key = await getSealKey({ requireStarmap: true });
+                if (key.starmap !== true) {
+                    const version = typeof key.serviceVersion === 'string' ? `当前加载 ${key.serviceVersion}。` : '';
+                    throw new RequestError(503, `VPS 未启用星航仪转发。${version}请更新图库投递服务端到 2.8.0 或更高版本，再重启酒馆。`, 'relay-not-sent');
+                }
             }
             const body = { ...data, webhook: { id, token } };
             const timeout = data.operation === 'execute' ? 170_000 : 20_000;
@@ -635,7 +643,13 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
     }
     function mergeReceipts(state, receipts) {
         for (const [id, receipt] of Object.entries(receipts)) {
-            if (!state.receipts[id]?.messageId) state.receipts[id] = receipt;
+            const current = state.receipts[id];
+            const localId = receipt.messageId;
+            const remoteId = current?.messageId;
+            if (!remoteId || (receipt.pending && localId === remoteId)
+                || (localId && (localId.length > remoteId.length || (localId.length === remoteId.length && localId > remoteId)))) {
+                state.receipts[id] = receipt;
+            }
         }
     }
     function saveLocalReceipts(receipts) {
@@ -765,7 +779,7 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         async getSettings() {
             if (mode === 'managed') return managedSettings();
             if (mode === 'browser' && requiresSealedRelay() && !storage.getItem(routeKey)) {
-                const available = await getSealKey(2000, false).catch(() => null);
+                const available = await getSealKey({ timeout: 2000, diagnose: false }).catch(() => null);
                 if (available && !storage.getItem(routeKey)) mode = 'vps';
             }
             try {
@@ -841,8 +855,8 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         deleteTarget: id => write(context => deleteTarget(context, id)),
         async send(body) {
             if (mode === 'managed') {
-                const { targetId, threadId, retryPending, stripMetadata, folder, fileName } = body;
-                return managedRequest('/send', { targetId, threadId, retryPending, stripMetadata, folder, fileName });
+                const { targetId, threadId, retryPending, stripMetadata, resendUploaded, folder, fileName } = body;
+                return managedRequest('/send', { targetId, threadId, retryPending, stripMetadata, resendUploaded, folder, fileName });
             }
             const [result] = await write(context => sendImages(context, body, [body], fetchGallery, fetchDiscord), body);
             if (result.error) throw new RequestError(result.httpStatus, result.error, result.code);
@@ -853,9 +867,9 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
             if (!Array.isArray(images) || !images.length) throw new RequestError(400, '请选择要一起发送的图片。');
             if (images.length > maxAttachments) throw splitBatchError();
             if (mode === 'managed') {
-                const { targetId, threadId, retryPending, stripMetadata } = body;
+                const { targetId, threadId, retryPending, stripMetadata, resendUploaded } = body;
                 return managedRequest('/send-batch', {
-                    targetId, threadId, retryPending, stripMetadata,
+                    targetId, threadId, retryPending, stripMetadata, resendUploaded,
                     images: images.map(({ folder, fileName }) => ({ folder, fileName })),
                 });
             }

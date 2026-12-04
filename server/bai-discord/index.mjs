@@ -8,7 +8,7 @@ import nacl from './tweetnacl.cjs';
 
 export const info = {
     id: 'bai-discord',
-    version: '2.8.0',
+    version: '2.8.1',
     name: '柏宝绘 · Discord 图库投递',
     description: '将选中的柏宝绘图片发到指定的 Discord 帖子。',
 };
@@ -202,15 +202,16 @@ function splitBatchError() {
 async function prepareImage(userImages, reference, stripMetadata) {
     const { folder, fileName } = reference ?? {};
     const image = await readGalleryImage(userImages, folder, fileName);
-    if (stripMetadata) {
-        try {
-            image.bytes = stripGenerationMetadata(image.bytes, image.mime);
-        } catch (error) {
-            if (!(error instanceof SyntaxError || error instanceof RangeError)) throw error;
+    let cleanBytes = image.bytes;
+    try {
+        cleanBytes = stripGenerationMetadata(image.bytes, image.mime);
+    } catch (error) {
+        if (!(error instanceof SyntaxError || error instanceof RangeError)) throw error;
+        if (stripMetadata) {
             throw new RequestError(415, '这张图的文件结构无法无损清理参数，附件未发送。若确定可以发送原文件，请取消勾选后重试。');
         }
     }
-    return { ...image, fileName };
+    return { ...image, bytes: stripMetadata ? cleanBytes : image.bytes, rawBytes: image.bytes, cleanBytes, fileName };
 }
 
 async function relayWebhook({ request }, fetchDiscord) {
@@ -487,14 +488,18 @@ export async function init(router, {
     });
 
     async function sendImages({ request, state, save }, references) {
-        const { targetId, threadId, retryPending, stripMetadata } = request.body ?? {};
+        const { targetId, threadId, retryPending, stripMetadata, resendUploaded } = request.body ?? {};
         const target = state.targets.find(item => item.id === targetId && item.threadId === threadId);
         if (!target) throw new RequestError(409, '目标帖子配置已变更，请刷新后重新选择。');
         const webhook = state.webhooks[target.webhookId];
         if (!webhook) throw new RequestError(400, '请先为目标帖子配置 Webhook。');
         const messageLink = messageId => `https://discord.com/channels/${target.guildId}/${target.threadId}/${messageId}`;
+        const receiptKey = buffer => `${target.threadId}:${createHash('sha256').update(buffer).digest('hex')}`;
+        // Older callers keyed their receipts by the specific attachment bytes.
+        const useUploadScope = typeof resendUploaded === 'boolean';
         const results = [];
         const pending = new Map();
+        const attachments = [];
         let bytes = 0;
         for (const [index, reference] of references.entries()) {
             let image;
@@ -505,32 +510,38 @@ export async function init(router, {
                 results[index] = failedImage(error);
                 continue;
             }
-            const hash = createHash('sha256').update(image.bytes).digest('hex');
-            const key = `${target.threadId}:${hash}`;
+            const key = receiptKey(useUploadScope ? image.cleanBytes : image.bytes);
             const receipt = state.receipts[key];
-            if (receipt?.messageId) {
-                results[index] = { status: 'duplicate', link: messageLink(receipt.messageId) };
-            } else if (receipt && retryPending !== true) {
+            const rawReceipt = useUploadScope && image.rawBytes !== image.cleanBytes ? state.receipts[receiptKey(image.rawBytes)] : receipt;
+            const previousMessage = receipt?.messageId ?? rawReceipt?.messageId;
+            const hasPending = (receipt ?? rawReceipt)?.pending === true;
+            const resend = resendUploaded === true && (retryPending !== true || hasPending);
+            if (previousMessage && !resend) {
+                results[index] = { status: 'duplicate', link: messageLink(previousMessage) };
+            } else if (hasPending && retryPending !== true) {
                 results[index] = failedImage(pendingError());
-            } else if (pending.has(key)) {
-                pending.get(key).indices.push(index);
             } else {
-                bytes += image.bytes.length;
-                if (bytes > maxBatchBytes) throw splitBatchError();
-                pending.set(key, { image, receipt, indices: [index] });
+                if (!pending.has(key) || resendUploaded === true) {
+                    bytes += image.bytes.length;
+                    if (bytes > maxBatchBytes) throw splitBatchError();
+                    attachments.push(image);
+                }
+                if (!pending.has(key)) pending.set(key, { receipt, previousMessage, indices: [] });
+                pending.get(key).indices.push(index);
             }
         }
         if (!pending.size) return results;
-        for (const key of pending.keys()) state.receipts[key] = { pending: true };
+        for (const [key, { previousMessage }] of pending) state.receipts[key] = { messageId: previousMessage, pending: true };
         await save();
         let messageId;
         try {
-            messageId = await postImages(target, webhook, [...pending.values()].map(entry => entry.image), fetchDiscord);
+            messageId = await postImages(target, webhook, attachments, fetchDiscord);
         } catch (error) {
             const rejected = error instanceof RequestError && ['rejected', 'split-batch'].includes(error.code);
             if (rejected) {
                 for (const [key, { receipt }] of pending) {
-                    if (!receipt) delete state.receipts[key];
+                    if (receipt) state.receipts[key] = receipt;
+                    else delete state.receipts[key];
                 }
                 await save();
                 if (error.code === 'split-batch') throw error;
@@ -544,7 +555,7 @@ export async function init(router, {
         for (const [key, { indices }] of pending) {
             state.receipts[key] = { messageId };
             for (const [position, index] of indices.entries()) {
-                results[index] = { status: position === 0 ? 'sent' : 'duplicate', link: messageLink(messageId) };
+                results[index] = { status: position === 0 || resendUploaded === true ? 'sent' : 'duplicate', link: messageLink(messageId) };
             }
         }
         await save().catch(() => { throw pendingError(); });

@@ -232,7 +232,8 @@
 .bd-strip:empty { display: none; }
 .bd-strip img { width: 38px; height: 44px; border-radius: 6px; object-fit: cover; }
 .bd-strip span { color: var(--bd-muted); padding-inline: 4px; }
-.bd-send { width: 100%; min-height: 47px; margin-top: 17px !important; }
+.bd-send-options { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 17px; }
+.bd-send-options .bd-button { flex: 1 0 auto; min-height: 47px; }
 .bd-notice { border-left: 2px solid var(--bd-accent); background: var(--bd-bg); padding: 7px 9px; margin-top: 12px !important; border-radius: 4px; font-size: 13px; overflow-wrap: anywhere; }
 .bd-notice[data-tone='warning'] { color: var(--bd-warning); border-color: var(--bd-warning); }
 .bd-notice[data-tone='success'] { color: var(--bd-success); border-color: var(--bd-success); }

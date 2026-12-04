@@ -23,14 +23,16 @@ test('browser reuses a named Webhook and identifies uploaded images per destinat
     const decorated = Buffer.concat([original.subarray(0, 33), chunk, original.subarray(33)]);
     const image = { src: 'fixture', folder: '柏宝绘_测试', fileName: 'image.png' };
     const posts = [];
+    let failure;
     const connect = () => createBrowserDelivery({
         account: 'fixture', storage, fetchGallery: async () => new Response(decorated),
         async fetchDiscord(url, options) {
             assert.equal(options.credentials, 'omit');
             if (url === webhookUrl) return Response.json({ id: webhookId, name: 'Discord name', guild_id: guild, channel_id: channel, type: 1 });
             const threadId = new URL(url).searchParams.get('thread_id');
-            posts.push(threadId);
+            posts.push({ threadId, files: [...options.body.keys()].filter(key => key.startsWith('files')).length });
             assert.equal(options.method, 'POST');
+            if (failure) return Response.json({}, { status: failure });
             return Response.json({ id: '666666666666666666', channel_id: threadId });
         },
     });
@@ -56,7 +58,21 @@ test('browser reuses a named Webhook and identifies uploaded images per destinat
     const reopened = connect();
     assert.deepEqual([...((await reopened.findUploaded([{ image, target: targetA }])).uploaded)], ['fixture']);
     assert.equal((await reopened.findUploaded([{ image, target: targetB }])).uploaded.size, 0);
-    assert.deepEqual(posts, [firstId]);
+    assert.deepEqual(posts, [{ threadId: firstId, files: 1 }]);
+    const body = { ...image, targetId: targetA.id, threadId: firstId, resendUploaded: true };
+    failure = 400;
+    await assert.rejects(reopened.send(body), { code: 'rejected' });
+    assert.equal((await reopened.send({ ...body, resendUploaded: false })).status, 'duplicate');
+    failure = 502;
+    await assert.rejects(reopened.send(body), { code: 'pending' });
+    assert.equal((await reopened.send({ ...body, resendUploaded: false })).status, 'duplicate');
+    await assert.rejects(reopened.send(body), { code: 'pending-existing' });
+    failure = undefined;
+    assert.equal((await reopened.send({ ...body, retryPending: true })).status, 'sent');
+    assert.equal((await reopened.send({ ...body, retryPending: true })).status, 'duplicate');
+    const resend = await reopened.sendBatch({ ...body, images: [image, { ...image, fileName: 'copy.png' }] });
+    assert.deepEqual(resend.results.map(result => result.status), ['sent', 'sent']);
+    assert.deepEqual(posts.map(post => post.files), [1, 1, 1, 1, 2]);
     await assert.rejects(reopened.deleteWebhook(webhookId), { status: 409 });
     await reopened.deleteTarget(targetA.id);
     await reopened.deleteTarget(targetB.id);

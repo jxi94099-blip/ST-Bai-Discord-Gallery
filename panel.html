@@ -76,7 +76,10 @@
         <div class="bd-strip" data-ref="strip"></div>
         <p class="bd-muted" data-ref="selectionHint">点选图库中的图片，将它加入待发送列表。</p>
       </section>
-      <button type="button" class="bd-button bd-primary bd-send" data-action="review" disabled><i class="fa-solid fa-paper-plane" aria-hidden="true"></i> 核对并上传</button>
+      <div class="bd-send-options">
+        <button type="button" class="bd-button bd-primary" data-action="review" disabled><i class="fa-solid fa-paper-plane" aria-hidden="true"></i> 上传未上传过的</button>
+        <button type="button" class="bd-button bd-subtle" data-action="review-all" disabled>上传全部</button>
+      </div>
       <p class="bd-notice" data-ref="notice" role="status" hidden></p>
       <section class="bd-results" data-ref="resultsSection" aria-labelledby="bd-results-title" hidden>
         <h3 id="bd-results-title">发送记录</h3>

@@ -1,6 +1,6 @@
 {
   "name": "st-bai-discord-gallery",
-  "version": "2.8.0",
+  "version": "2.8.1",
   "private": true,
   "type": "module",
   "description": "柏宝绘 · Discord 图库投递服务端",

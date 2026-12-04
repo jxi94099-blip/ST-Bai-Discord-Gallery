@@ -19,13 +19,13 @@ https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery
 
 **Luker 管理员**可以在「用户设置 → 管理面板 → 服务端插件」粘贴本项目 GitHub 地址安装。若「服务端插件」列表里已有本项目的 Git 安装，直接点它的「更新」。安装或更新后重启 Luker。服务端插件需要事先在酒馆配置中启用。已用过下面的终端安装方式时，继续用终端更新同一份插件，避免重复加载。[Luker 服务端插件说明](https://luker.cups.moe/guide/server-plugins.html)
 
-**终端安装**适用于 SillyTavern 和 Luker。在 VPS 上进入实际运行酒馆的根目录（`server.js` 所在目录），运行下面一条命令。安装器会备份配置、启用服务端插件并打印版本和安装路径。请确认输出为「图库投递服务端 2.8.0 已安装」。已保存的配置和图库会保留。
+**终端安装**适用于 SillyTavern 和 Luker。在 VPS 上进入实际运行酒馆的根目录（`server.js` 所在目录），运行下面一条命令。安装器会备份配置、启用服务端插件并打印版本和安装路径。请确认输出为「图库投递服务端 2.8.1 已安装」。已保存的配置和图库会保留。
 
 ```sh
-npx --yes --ignore-scripts --package=https://codeload.github.com/jxi94099-blip/ST-Bai-Discord-Gallery/tar.gz/refs/heads/main?version=2.8.0 bai-discord-install .
+npx --yes --ignore-scripts --package=https://codeload.github.com/jxi94099-blip/ST-Bai-Discord-Gallery/tar.gz/refs/heads/main?version=2.8.1 bai-discord-install .
 ```
 
-星航仪图片走 VPS 时，服务端需要更新到 2.8.0。首次部署或升级服务端后重启酒馆。用户在扩展列表更新到 2.8.0 或更高版本，再打开图库投递。登录后访问酒馆的 `/api/plugins/bai-discord/relay/status` 可以核对运行中的 `serviceVersion` 和 `connected`。若接口已加载且 `connected` 为 `false`，检查酒馆进程所在环境到 `discord.com:443` 的网络。
+星航仪图片走 VPS 时，服务端需要 2.8.0 或更高版本。首次部署或升级服务端后重启酒馆。登录后访问当前酒馆的 `/api/plugins/bai-discord/relay/key`，用 `serviceVersion` 和 `starmap: true` 核对实际加载的版本和能力。如果版本旧或缺少 `starmap`，在当前运行酒馆的目录或容器升级图库投递服务端，再重启酒馆进程。访问 `/api/plugins/bai-discord/relay/status` 可检查 VPS 到 Discord 的连通性。
 
 HTTP 下，浏览器用 TweetNaCl 加密本次转发的请求，VPS 解密后通过 Discord 官方 API 执行。Webhooks 不需要写进管理员配置。加密请求能防止被动监听直接读出凭据，HTTP 页面本身仍可能被篡改。有 HTTPS 入口时优先使用它。
 
@@ -35,7 +35,7 @@ HTTP 下，浏览器用 TweetNaCl 加密本次转发的请求，VPS 解密后通
 管理员转发沿用现有酒馆地址和端口，支持 HTTP。管理员在 VPS 的酒馆根目录运行下面一条命令。按提示填写酒馆账号 ID（单人酒馆直接回车）、帖子备注、Discord 帖子链接和 Webhook。输入 Webhook 时终端不会显示内容。
 
 ```sh
-npx --yes --ignore-scripts --package=https://codeload.github.com/jxi94099-blip/ST-Bai-Discord-Gallery/tar.gz/refs/heads/main?version=2.8.0 bai-discord-install . --managed
+npx --yes --ignore-scripts --package=https://codeload.github.com/jxi94099-blip/ST-Bai-Discord-Gallery/tar.gz/refs/heads/main?version=2.8.1 bai-discord-install . --managed
 ```
 
 第一次安装或升级服务端后重启酒馆。之前已选择「管理员转发」的设备可以继续用管理员开放的帖子。此模式可以逐张发送或合并成一条评论，也支持无损清理生图参数和核对已上传图片。管理员转发的上传记录随酒馆账号共享。
@@ -51,7 +51,7 @@ npx --yes --ignore-scripts --package=https://codeload.github.com/jxi94099-blip/S
 
 Docker 使用官方配置时，在容器内以运行酒馆的账号执行同一条命令，再重启容器。`/home/node/app/plugins` 需要挂载到持久目录。安装器会跟随官方镜像的 `config.yaml` 链接修改挂载中的配置。使用自定义 `--configPath` 时，把该配置文件路径附在命令末尾。
 
-也可以使用 [VPS 服务端 ZIP](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-vps-2.8.0.zip?raw=true)。将包内的 `bai-discord` 目录放进酒馆根目录的 `plugins`，在酒馆配置里设置 `enableServerPlugins: true`，再重启。已有同名插件时，用包内的程序文件覆盖，保留 `data`。
+也可以使用 [VPS 服务端 ZIP](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-vps-2.8.1.zip?raw=true)。将包内的 `bai-discord` 目录放进酒馆根目录的 `plugins`，在酒馆配置里设置 `enableServerPlugins: true`，再重启。已有同名插件时，用包内的程序文件覆盖，保留 `data`。
 
 </details>
 
@@ -62,7 +62,7 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 1. 在 Discord 进入帖子所在的论坛频道，打开「编辑频道 → 整合 → Webhook」。新建后复制 Webhook URL。创建需要「管理 Webhook」权限，也可以请管理员提供。
 2. 打开具体帖子，对帖子点「复制链接」。
 3. 在图库投递中点「添加帖子」，粘贴帖子链接和 Webhook URL。同一论坛频道的其他帖子可以复用该 Webhook。
-4. 选择图片，点「核对并上传」。上传后点「查看」可打开相应的 Discord 回复。Discord 会显示为 Webhook 的身份。
+4. 选择图片，点「上传未上传过的」或「上传全部」，核对后确认。上传后点「查看」可打开相应的 Discord 回复。Discord 会显示为 Webhook 的身份。
 
 ## Webhook 和目标帖子
 
@@ -75,7 +75,7 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 ## 选图
 
 - 可以点选多张图。在电脑上按住 Shift 点击，可从上次点选的位置连续选中一段。
-- 「全选含已上传」会选择当前筛选结果中的所有图片，包括尚未加载到页面的图片。发送时同一帖子内的已上传记录仍用于去重。
+- 「全选含已上传」会选择当前筛选结果中的所有图片，包括尚未加载到页面的图片。
 - 「全选仅未上传」按当前目标帖子核对当前浏览器的插件上传记录，选中当前筛选结果并排除已确认发送的图片。同一张图发过其他帖子仍然可选。Discord 上手动上传的图和 1.x 服务端的记录无法通过这个按钮核对。
 - 点开图片预览，可以用图片两侧的按钮、方向键或在图上横滑来切换。预览底部可勾选或取消选择当前图。
 - 角色筛选只显示图库里有图片的角色。删掉当前角色的最后一张图后会回到「全部角色」。从单人聊天打开图库时，当前角色有图就会自动选中。图库的角色筛选和帖子的自动分发角色下拉框都支持按角色名搜索。
@@ -83,6 +83,8 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 
 ## 评论方式
 
+- 「上传未上传过的」只处理已勾选图片，按目标帖子跳过已有确认记录的图。「上传全部」也会重发已勾选的已上传图片。上次结果未确认的图仍需到 Discord 核对后再重试。
+- 浏览器直连和个人 VPS 发送在扩展里核对上传记录。使用管理员转发或旧版服务端保存的帖子时，「上传全部」需要 2.8.1 或更新的服务端。
 - **逐张发送**按选图顺序排队，每张图发一条评论。
 - **合并发送**把发往同一个帖子的图片放在一起。每条评论最多 10 张，超过张数或单条附件总大小时会拆分并依次发送。
 - 在添加帖子时选「自动分发角色」，可为每个角色绑定一个帖子。切换图库角色时也会优先选中已绑定的帖子。没有绑定时，可用唯一一个与角色同名的帖子备注匹配。批量发送时把目标切到「按角色分发」，确认画面会列出各个帖子将收到的张数。
@@ -106,4 +108,4 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 
 旧的待确认图片会跳过，队列继续发送其余图片。若已在 Discord 核对这些图片尚未发出，可以在「发送记录」单张重试，或点「核对后重试 N 张」，选择「逐张发送」或「合并发送」。合并重试会按目标和原来的生图参数清理设置分组，每条回复最多 10 张。
 
-[2.8.0 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.8.0.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)
+[2.8.1 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.8.1.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)

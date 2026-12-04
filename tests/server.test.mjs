@@ -114,6 +114,7 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
     const router = Object.fromEntries(['get', 'post', 'delete'].map(method => [method, (path, fn) => routes.set(method + ' ' + path, fn)]));
     const hook = `https://discord.com/api/v10/webhooks/${ids.hook}/${token}`;
     const posts = [];
+    let oldRelay = true;
     const install = () => init(router, {
         storageDirectory: join(directory, 'private'),
         async fetchDiscord(url, options) {
@@ -145,6 +146,7 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
         let result;
         await route({ user: actor, body: data }, { set() {}, status(value) { status = value; return this; }, json(value) { result = value; return this; } });
         if (status >= 400) throw Object.assign(new Error(result.error), { status, code: result.code });
+        if (oldRelay && path.endsWith('/relay/key')) return { ...result, serviceVersion: '2.7.2', starmap: undefined };
         return result;
     }
     const values = new Map();
@@ -161,6 +163,9 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
     assert.equal(saved.targets[0].folder, folder);
     await assert.rejects(delivery.send({ folder, fileName: 'ordinary.png', targetId: saved.selectedId, threadId: ids.thread }), { status: 400 });
     assert.equal(posts.length, 0);
+    await assert.rejects(delivery.send({ folder, fileName, targetId: saved.selectedId, threadId: ids.thread }), { message: /当前加载 2\.7\.2/ });
+    assert.equal(posts.length, 0);
+    oldRelay = false;
     await install();
     const result = await delivery.send({ folder, fileName, targetId: saved.selectedId, threadId: ids.thread });
     assert.equal(result.status, 'sent');
@@ -274,9 +279,12 @@ test('managed relay exposes only assigned targets and reuses receipts across dev
     const results = await second.sendBatch({ ...body, images: [{ folder, fileName }, { folder, fileName: '另一张.png' }] });
     assert.deepEqual(results.results.map(result => result.status), ['duplicate', 'sent']);
     assert.equal(posts.length, 2);
+    const resent = await second.sendBatch({ ...body, resendUploaded: true, images: [{ folder, fileName }, { folder, fileName: '另一张.png' }] });
+    assert.deepEqual(resent.results.map(result => result.status), ['sent', 'sent']);
+    assert.deepEqual(posts.at(-1), ['files[0]', 'files[1]']);
     await writeFile(managedFile, '[]');
     await assert.rejects(second.send(body), { status: 409 });
-    assert.equal(posts.length, 2);
+    assert.equal(posts.length, 3);
     assert.ok(requests.every(({ data }) => data?.webhook === undefined));
     await first.setNetworkMode('browser');
     assert.equal((await first.getSettings()).targets[0].label, '原目标');
@@ -378,6 +386,7 @@ test('sends individual and grouped replies, persists receipts, and safely splits
     assert.equal(calls, 4);
 
     assert.equal((await call('post', '/send', { ...attachment, fileName: '带参数.png' })).data.status, 'duplicate');
+    assert.equal((await call('post', '/send', { ...attachment, fileName: '带参数.png', stripMetadata: false, resendUploaded: false })).data.status, 'duplicate');
     assert.equal((await call('post', '/send', { ...attachment, fileName: '带参数.png', stripMetadata: false })).data.status, 'sent');
     assert.equal(calls, 5);
 

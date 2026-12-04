@@ -255,8 +255,8 @@ function groupItems(items, keyFor) {
 function makeBatches(items, together, retry, stripMetadata) {
     if (!together) return items.map(item => [item]);
     const batches = [];
-    const groups = groupItems(items, ({ target, stripMetadata: previous }) =>
-        JSON.stringify([target.id, target.threadId, retry ? (previous ?? stripMetadata) : stripMetadata]));
+    const groups = groupItems(items, ({ target, stripMetadata: previous, resendUploaded }) =>
+        JSON.stringify([target.id, target.threadId, retry ? (previous ?? stripMetadata) : stripMetadata, resendUploaded]));
     for (const group of groups.values()) {
         for (let start = 0; start < group.length; start += maxAttachments) {
             batches.push(group.slice(start, start + maxAttachments));
@@ -364,7 +364,7 @@ export async function mount() {
                 : refs.folders.value && state.targets.length ? '给当前角色手动选一个目标帖子。'
                 : delivery?.getNetworkMode() === 'managed' ? '从管理员开放的帖子中选择。'
                     : browserHooks().length ? '新建帖子，或添加一个已有的 Discord 帖子。' : '先保存论坛频道的 Webhook，再新建或添加帖子。';
-        actions.review.disabled = !state.selected.size || !refs.targets.value || state.sending || state.loading || state.checking;
+        actions.review.disabled = actions['review-all'].disabled = !state.selected.size || !refs.targets.value || state.sending || state.loading || state.checking;
     }
 
     function renderSelection() {
@@ -1001,7 +1001,7 @@ export async function mount() {
         });
     }
 
-    function review(items, retry = false) {
+    function review(items, retry = false, resendUploaded = false) {
         if (state.sending || !items.length) return;
         const missing = items.filter(item => !item.target);
         if (missing.length) {
@@ -1015,18 +1015,19 @@ export async function mount() {
             return item;
         }));
         refs.confirmText.textContent = retry
-            ? '请先打开下方的 Discord 帖子核对。确认这些图片都没发出，再重试。只想重试其中一张时，可返回发送记录单张操作。'
-            : '下面的图片会作为回复发到对应的 Discord 帖子。';
+            ? '请先打开下方的 Discord 帖子核对，确认上一次没有发出，再重试。只想重试其中一张时，可返回发送记录单张操作。'
+            : resendUploaded ? '发送本次选中的全部图片。同一个帖子里已上传过的图片也会再发一次。'
+                : '按目标帖子核对本次选中的图片，跳过已确认上传的图片。';
         if (!retry && refs.targets.value !== autoTarget && refs.folders.value) {
             const other = items.filter(item => item.image.folder !== refs.folders.value).length;
             if (other) refs.confirmText.textContent += ` 已选图里有 ${other} 张来自其他角色，也会发到同一个帖子。`;
         }
-        refs.confirmButton.textContent = retry ? `确认没发出，重试 ${items.length} 张` : `上传 ${items.length} 张`;
+        refs.confirmButton.textContent = retry ? `确认没发出，重试 ${items.length} 张` : resendUploaded ? '确认上传全部' : '核对并上传';
         refs.deliveryMode.hidden = items.length < 2;
         refs.batchHint.hidden = !usesBatchMode();
         refs.metadataOption.hidden = retry;
         refs.stripMetadata.checked = true;
-        state.draft = { items, retry };
+        state.draft = { items: resendUploaded ? items.map(item => ({ ...item, resendUploaded: true })) : items, retry };
         dialogs.confirm.returnValue = '';
         dialogs.confirm.showModal();
     }
@@ -1100,7 +1101,8 @@ export async function mount() {
                 showMessage(refs.notice, `正在处理 ${range} / ${items.length} · ${target.label}`);
                 const images = batch.map(({ image }) => ({ folder: image.folder, fileName: image.fileName }));
                 const destination = { targetId: target.id, threadId: target.threadId, retryPending: retry,
-                    stripMetadata: retry ? (batch[0].stripMetadata ?? stripMetadata) : stripMetadata };
+                    stripMetadata: retry ? (batch[0].stripMetadata ?? stripMetadata) : stripMetadata,
+                    resendUploaded: batch[0].resendUploaded === true };
                 let results;
                 try {
                     if (batch.length === 1) {
@@ -1263,6 +1265,7 @@ export async function mount() {
         swipeStart = undefined;
     });
     actions.review.addEventListener('click', () => review(planned()));
+    actions['review-all'].addEventListener('click', () => review(planned(), false, true));
     actions['retry-pending'].addEventListener('click', () => review(state.results.filter(result => result.pending), true));
     refs.deliveryMode.addEventListener('change', () => { refs.batchHint.hidden = !usesBatchMode(); });
     dialogs.confirm.addEventListener('close', () => {
