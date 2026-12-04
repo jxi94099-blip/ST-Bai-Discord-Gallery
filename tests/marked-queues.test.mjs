@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createBrowserDelivery } from '../browser-delivery.js';
-import { addMarks, collectTrackedMarks, planMarkedBatch, trackRole } from '../marked-queues.js';
+import { addMarks, clearMarks, collectTrackedMarks, planMarkedBatch, trackRole } from '../marked-queues.js';
 
 const image = (src, source = 'starmap', role = 'Eddie') => ({ src, source, role });
 const makeQueue = () => ({ images: [], rules: [] });
@@ -44,6 +44,21 @@ test('automatic batches wait for ten eligible images for the specific post', asy
     const { items, blocked } = await planMarkedBatch(queue, target, delivery, 10, false);
     assert.equal(blocked, 1);
     assert.deepEqual(items.map(item => item.image.src), Array.from({ length: 10 }, (_, i) => `${i}`));
+});
+
+test('clearing marks keeps tracking and automatic sending without re-collecting removed images', () => {
+    const queue = { ...makeQueue(), enabled: true, issue: '待核对' };
+    const old = image('already marked');
+    const next = image('new image');
+    trackRole(queue, 'Eddie', 'starmap', []);
+    addMarks(queue, [old]);
+    clearMarks(queue);
+    assert.equal(queue.enabled, true);
+    assert.equal(queue.rules.length, 1);
+    assert.equal(queue.issue, '');
+    assert.deepEqual(queue.images, []);
+    collectTrackedMarks(queue, [old, next]);
+    assert.deepEqual(queue.images, [next]);
 });
 
 test('marked queues persist locally under the current Tavern account', async () => {

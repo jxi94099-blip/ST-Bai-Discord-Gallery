@@ -33,6 +33,12 @@ export function collectTrackedMarks(queue, images) {
     return changed;
 }
 
+export function clearMarks(queue) {
+    collectTrackedMarks(queue, queue.images);
+    queue.images = [];
+    queue.issue = '';
+}
+
 export async function planMarkedBatch(queue, target, delivery, limit, sendRemainder) {
     if (!queue.images.length || (!sendRemainder && queue.images.length < limit)) return { items: [], blocked: 0 };
     const items = queue.images.map(image => ({ image, target }));

@@ -72,6 +72,7 @@
       <div class="bd-target">
         <label class="bd-field" data-ref="targetField">目标帖子<select data-ref="targets"></select></label>
         <p data-ref="targetHint" class="bd-muted"></p>
+        <button type="button" class="bd-text" data-action="role-default" disabled>角色默认帖子</button>
         <div class="bd-target-links" data-ref="targetLinks" hidden>
           <a data-ref="targetLink" target="_blank" rel="noopener noreferrer">打开帖子 <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i></a>
           <button type="button" class="bd-text" data-action="edit">编辑</button>
@@ -100,6 +101,24 @@
   </div>
 </dialog>
 
+<dialog class="bd bd-modal" data-dialog="role-default" aria-labelledby="bd-role-default-title">
+  <header class="bd-modal-header"><h2 id="bd-role-default-title">角色默认帖子</h2><button type="button" class="bd-icon" data-action="close-role-default" aria-label="关闭角色默认帖子"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></header>
+  <form class="bd-form" data-ref="roleDefaultForm">
+    <div class="bd-field"><span id="bd-default-role-label">角色</span>
+      <div class="bd-role-picker bd-role-picker-form" data-ref="defaultRolePicker">
+        <select name="role" hidden></select>
+        <details>
+          <summary class="bd-button bd-subtle" aria-labelledby="bd-default-role-label bd-default-role-choice"><span id="bd-default-role-choice" data-role-choice></span><i class="fa-solid fa-chevron-down" aria-hidden="true"></i></summary>
+          <div class="bd-role-options"><input type="search" aria-label="搜索要分配帖子的角色" placeholder="搜索角色名"><div class="bd-role-list"></div></div>
+        </details>
+      </div>
+    </div>
+    <label class="bd-field">默认帖子<select name="targetId"></select></label>
+    <p class="bd-notice" data-ref="roleDefaultStatus" role="status" hidden></p>
+    <div class="bd-form-actions"><button type="submit" class="bd-button bd-primary">保存默认帖子</button></div>
+  </form>
+</dialog>
+
 <dialog class="bd bd-modal" data-dialog="marked" aria-labelledby="bd-marked-title">
   <header class="bd-modal-header"><h2 id="bd-marked-title">待发标记</h2><form method="dialog"><button class="bd-icon" aria-label="关闭待发标记"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></form></header>
   <form class="bd-form" data-ref="markedForm">
@@ -124,7 +143,8 @@
     <label class="bd-privacy"><input type="checkbox" name="enabled"><span>满 10 张自动发送<span class="bd-muted">酒馆页面在前台时检查。每条评论最多 10 张，追踪角色只加入规则建立后的新图。</span></span></label>
     <div class="bd-marked-actions">
       <button type="button" class="bd-button bd-primary" data-action="send-marked">现在发送（最多 10 张）</button>
-      <button type="button" class="bd-button bd-subtle" data-action="clear-marked">清空标记并停止追踪</button>
+      <button type="button" class="bd-button bd-subtle" data-action="clear-marked">清空待发标记</button>
+      <button type="button" class="bd-button bd-subtle" data-action="remove-marked-queue">清空标记并停止追踪</button>
     </div>
     <p class="bd-notice" data-ref="markedNotice" role="status" hidden></p>
   </form>

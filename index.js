@@ -1,7 +1,7 @@
 import { connectBrowserDelivery, galleryImagePath } from './browser-delivery.js';
-import { attachedRole, galleryRoles, gallerySource, matchingRole, matchingRoleTarget, matchingTarget, previewFolder, roleName } from './role-routing.js';
+import { attachedRole, explicitRoleTarget, galleryRoles, gallerySource, matchingRole, matchingRoleTarget, matchingTarget, previewFolder, roleName } from './role-routing.js';
 import { importStarmapChatImages, importStarmapFiles } from './starmap-gallery.js';
-import { addMarks, collectTrackedMarks, marksFor, planMarkedBatch, trackRole } from './marked-queues.js';
+import { addMarks, clearMarks, collectTrackedMarks, marksFor, planMarkedBatch, trackRole } from './marked-queues.js';
 
 const legacyApi = '/api/plugins/bai-discord';
 const pageSize = 36;
@@ -74,6 +74,7 @@ async function openDelivery() {
             return isLegacy(id) ? saveLegacy(`/targets/${encodeURIComponent(unwrap(id))}`, { method: 'DELETE' }) : combined(await browser.deleteTarget(id));
         },
         async saveWebhook(data) { return combined(await browser.saveWebhook(data)); },
+        async setRoleTarget(data) { return combined(await browser.setRoleTarget(data)); },
         async deleteWebhook(id) { return combined(await browser.deleteWebhook(id)); },
         async importTargets(data) { return combined(await browser.importTargets(data)); },
         async createPost(data) { return combined(await browser.createPost(data)); },
@@ -116,49 +117,83 @@ function setOptions(select, options, value) {
     if (options.some(([key]) => key === value)) select.value = value;
 }
 
-function createRolePicker(container) {
+function createDropdown(container) {
     const select = container.querySelector('select');
     const details = container.querySelector('details');
     const summary = details.querySelector('summary');
     const choice = summary.querySelector('[data-role-choice]');
     const search = details.querySelector('input');
+    const panel = details.querySelector('.bd-role-options');
     const list = details.querySelector('.bd-role-list');
     let disabled = false;
+    let focusOnOpen;
+    const blocked = () => disabled || select.disabled || ![...select.options].some(option => !option.disabled);
+    const focusable = () => [...list.querySelectorAll('button:not(:disabled)')];
+    const scrollArea = container.closest('.bd-gallery, .bd-delivery, .bd-modal');
+    function positionMenu() {
+        if (!details.open || !scrollArea) return;
+        const control = summary.getBoundingClientRect();
+        const area = scrollArea.getBoundingClientRect();
+        const viewport = globalThis.visualViewport;
+        const visibleTop = viewport?.offsetTop ?? 0;
+        const visibleBottom = visibleTop + (viewport?.height ?? document.documentElement.clientHeight);
+        const above = control.top - Math.max(area.top, visibleTop) - 6;
+        const below = Math.min(area.bottom, visibleBottom) - control.bottom - 6;
+        const desired = 20 + Math.min(list.scrollHeight, 218) + (search?.offsetHeight ?? 0);
+        const upwards = desired > below && above > below;
+        details.dataset.direction = upwards ? 'up' : 'down';
+        panel.style.maxHeight = `${Math.max(92, upwards ? above : below)}px`;
+    }
     function render() {
-        const query = search.value.trim().toLowerCase();
+        const query = search?.value.trim().toLowerCase() ?? '';
         const fragment = document.createDocumentFragment();
         const matches = [...select.options].filter(option => !option.value || option.text.toLowerCase().includes(query));
         for (const option of matches) {
             const button = make('button', 'bd-button bd-subtle', option.text);
             button.type = 'button';
+            button.disabled = option.disabled;
             button.setAttribute('aria-pressed', String(option.selected));
             button.addEventListener('click', () => {
-                select.value = option.value;
-                select.dispatchEvent(new Event('change', { bubbles: true }));
+                if (blocked()) return;
+                const previous = select.selectedIndex;
+                select.selectedIndex = option.index;
                 details.open = false;
                 summary.focus();
+                if (select.selectedIndex !== previous) select.dispatchEvent(new Event('change', { bubbles: true }));
             });
             fragment.append(button);
         }
         if (query && !matches.some(option => option.value)) fragment.append(make('p', 'bd-muted', '没有匹配的角色'));
         list.replaceChildren(fragment);
+        positionMenu();
     }
     function sync() {
-        choice.textContent = select.selectedOptions[0]?.textContent ?? '';
+        choice.textContent = select.selectedOptions[0]?.textContent || '暂无可选项';
+        summary.setAttribute('aria-disabled', String(blocked()));
+        if (blocked()) details.open = false;
         if (details.open) render();
     }
-    summary.addEventListener('click', event => { if (disabled) event.preventDefault(); });
+    function focusOption(direction) {
+        const buttons = focusable();
+        (direction === 'ArrowUp' ? buttons.at(-1) : search ?? buttons[0])?.focus();
+    }
+    summary.addEventListener('click', event => { if (blocked()) event.preventDefault(); });
     summary.addEventListener('keydown', event => {
-        if (event.key !== 'ArrowDown' || disabled) return;
+        if (!['ArrowDown', 'ArrowUp'].includes(event.key) || blocked()) return;
         event.preventDefault();
-        details.open = true;
-        search.focus();
+        if (details.open) focusOption(event.key);
+        else {
+            focusOnOpen = event.key;
+            details.open = true;
+        }
     });
     details.addEventListener('toggle', () => {
         if (details.open) {
-            search.value = '';
+            if (search) search.value = '';
             render();
+            if (focusOnOpen) focusOption(focusOnOpen);
         }
+        focusOnOpen = undefined;
     });
     details.addEventListener('keydown', event => {
         if (event.key === 'Escape' && details.open) {
@@ -166,35 +201,82 @@ function createRolePicker(container) {
             event.stopPropagation();
             details.open = false;
             summary.focus();
-        } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-            const buttons = [...list.querySelectorAll('button')];
+        } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+            const buttons = focusable();
             const index = buttons.indexOf(event.target);
-            const next = index + (event.key === 'ArrowDown' ? 1 : -1);
             if (event.target === search || index >= 0) {
+                if (event.target === search && ['Home', 'End'].includes(event.key)) return;
                 event.preventDefault();
-                (next < 0 ? search : buttons[Math.min(next, buttons.length - 1)])?.focus();
+                const next = { Home: 0, End: buttons.length - 1, ArrowDown: index + 1, ArrowUp: index - 1 }[event.key];
+                (next < 0 && search ? search : buttons[Math.max(0, Math.min(next, buttons.length - 1))])?.focus();
             }
         }
     });
-    search.addEventListener('input', render);
-    search.addEventListener('keydown', event => {
+    search?.addEventListener('input', render);
+    search?.addEventListener('keydown', event => {
         if (event.key !== 'Enter' || event.isComposing) return;
         event.preventDefault();
-        const buttons = [...list.querySelectorAll('button')];
+        const buttons = focusable();
         (search.value.trim() ? buttons[1] : buttons[0])?.click();
     });
-    container.addEventListener('focusout', event => {
-        if (!container.contains(event.relatedTarget)) details.open = false;
+    container.addEventListener('keydown', event => {
+        if (event.key !== 'Tab') return;
+        setTimeout(() => {
+            if (!container.contains(document.activeElement)) details.open = false;
+        }, 0);
     });
+    scrollArea?.addEventListener('scroll', positionMenu, { passive: true });
+    globalThis.addEventListener?.('resize', positionMenu);
+    globalThis.visualViewport?.addEventListener('resize', positionMenu);
     select.addEventListener('change', sync);
+    select.form?.addEventListener('reset', () => queueMicrotask(sync));
+    select.addEventListener('invalid', event => {
+        event.preventDefault();
+        if (blocked()) return;
+        summary.focus();
+        details.open = true;
+    });
+    const observer = new MutationObserver(sync);
+    observer.observe(select, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['disabled', 'selected'] });
+    sync();
     return {
         sync,
         setDisabled(value) {
             disabled = value;
-            summary.setAttribute('aria-disabled', String(disabled));
-            if (disabled) details.open = false;
+            sync();
         },
     };
+}
+
+function enhanceDropdowns(root) {
+    const pickers = new Map();
+    for (const [index, select] of [...root.querySelectorAll('select:not([hidden])')].entries()) {
+        const label = select.parentElement;
+        const field = make('div');
+        for (const attribute of label.attributes) field.setAttribute(attribute.name, attribute.value);
+        const caption = make('span');
+        caption.id = `bd-dropdown-label-${index}`;
+        const choice = make('span');
+        choice.id = `bd-dropdown-choice-${index}`;
+        choice.dataset.roleChoice = '';
+        for (const node of [...label.childNodes]) if (node !== select) caption.append(node);
+        const container = make('div', 'bd-role-picker bd-role-picker-form bd-plain-picker');
+        const details = make('details');
+        const summary = make('summary', 'bd-button bd-subtle');
+        summary.setAttribute('aria-labelledby', `${caption.id} ${choice.id}`);
+        const description = select.getAttribute('aria-describedby');
+        if (description) summary.setAttribute('aria-describedby', description);
+        summary.append(choice, icon('chevron-down'));
+        const options = make('div', 'bd-role-options');
+        options.append(make('div', 'bd-role-list'));
+        details.append(summary, options);
+        select.hidden = true;
+        container.append(select, details);
+        field.append(caption, container);
+        label.replaceWith(field);
+        pickers.set(select, createDropdown(container));
+    }
+    return pickers;
 }
 
 function showMessage(element, message = '', tone = '') {
@@ -269,18 +351,25 @@ function makeBatches(items, together, retry, stripMetadata) {
 }
 
 export async function mount() {
-    const template = await fetch(new URL('./panel.html', import.meta.url));
+    const template = await fetch(new URL('./panel.html', import.meta.url), { cache: 'no-store' });
     if (!template.ok) throw new Error('无法加载图库投递界面。');
     const container = make('div', 'bd-container');
     container.innerHTML = await template.text();
     document.body.append(container);
+    const dropdownPickers = enhanceDropdowns(container);
+    for (const checkbox of container.querySelectorAll('.bd-privacy input[type="checkbox"]')) {
+        checkbox.classList.add('bd-checkbox');
+        const mark = make('span', 'bd-checkmark');
+        mark.setAttribute('aria-hidden', 'true');
+        checkbox.after(mark);
+    }
 
     const main = container.querySelector('.bd-main');
     const dialogs = Object.fromEntries([...container.querySelectorAll('[data-dialog]')].map(node => [node.dataset.dialog, node]));
     const refs = Object.fromEntries([...container.querySelectorAll('[data-ref]')].map(node => [node.dataset.ref, node]));
     const actions = Object.fromEntries([...container.querySelectorAll('[data-action]')].map(node => [node.dataset.action, node]));
     const dropdowns = [...container.querySelectorAll('.bd-select-menu, .bd-role-picker details')];
-    container.addEventListener('pointerdown', event => {
+    container.addEventListener('click', event => {
         for (const dropdown of dropdowns) {
             if (dropdown.open && dropdown.closest('dialog') === event.target.closest('dialog') && !dropdown.contains(event.target)) dropdown.open = false;
         }
@@ -305,9 +394,11 @@ export async function mount() {
     const newPostFields = refs.newPostForm.elements;
     const syncFields = refs.syncForm.elements;
     const markedFields = refs.markedForm.elements;
-    const galleryRolePicker = createRolePicker(refs.galleryRolePicker);
-    const targetRolePicker = createRolePicker(refs.targetRolePicker);
-    const markedRolePicker = createRolePicker(refs.markedRolePicker);
+    const roleDefaultFields = refs.roleDefaultForm.elements;
+    const galleryRolePicker = createDropdown(refs.galleryRolePicker);
+    const targetRolePicker = createDropdown(refs.targetRolePicker);
+    const markedRolePicker = createDropdown(refs.markedRolePicker);
+    const defaultRolePicker = createDropdown(refs.defaultRolePicker);
     let delivery;
     let deliveryConnection;
     let previewImages = [];
@@ -399,7 +490,9 @@ export async function mount() {
         const target = state.targets.find(item => item.id === refs.targets.value);
         refs.targetLinks.hidden = !target;
         if (target) refs.targetLink.href = threadLink(target);
-        refs.targetHint.textContent = target ? (target.folder ? `自动分发角色 · ${roleName(target.folder)}` : '已选图片会发到这个帖子的回复区。')
+        const role = refs.folders.value;
+        refs.targetHint.textContent = target ? (explicitRoleTarget(state.targets, role) === target ? `角色默认帖子 · ${role}`
+            : target.folder ? `自动分发角色 · ${roleName(target.folder)}` : '已选图片会发到这个帖子的回复区。')
             : refs.targets.value === autoTarget ? '按角色绑定或同名备注选择对应帖子。'
                 : refs.folders.value && state.targets.length ? '给当前角色手动选一个目标帖子。'
                 : delivery?.getNetworkMode() === 'managed' ? '从管理员开放的帖子中选择。'
@@ -410,6 +503,8 @@ export async function mount() {
     function renderSelection() {
         const inactive = state.sending || state.loading || state.checking || state.queueBusy;
         actions['marked-queues'].disabled = inactive || !availableMarkedTargets().length;
+        actions['role-default'].disabled = inactive || !roleDefaultTargets().length
+            || !(state.images.length || currentChatRole() || state.targets.some(target => target.roleNames?.length));
         const waiting = state.marked.reduce((sum, queue) => sum + queue.images.length, 0);
         refs.markedSummary.textContent = waiting ? `${waiting} 张待发` : '';
         refs.source.disabled = inactive;
@@ -724,6 +819,43 @@ export async function mount() {
         if (!adding) fields.webhookUrl.value = '';
     }
 
+    function roleDefaultTargets() {
+        return state.targets.filter(target => !target.id.startsWith('legacy:') && !target.id.startsWith('managed:'));
+    }
+
+    function syncRoleDefault() {
+        const assigned = explicitRoleTarget(state.targets, roleDefaultFields.role.value);
+        setOptions(roleDefaultFields.targetId, [['', '未指定，沿用自动分发'], ...roleDefaultTargets().map(target => [target.id, target.label])], assigned?.id ?? '');
+    }
+
+    function openRoleDefault() {
+        const roles = new Set(galleryRoles(state.images, 'all').keys());
+        for (const target of state.targets) for (const role of target.roleNames ?? []) roles.add(role);
+        const current = currentChatRole();
+        if (current) roles.add(current);
+        const preferred = refs.folders.value || current;
+        setOptions(roleDefaultFields.role, [...roles].sort((a, b) => a.localeCompare(b, 'zh-CN')).map(role => [role, role]), preferred);
+        defaultRolePicker.sync();
+        syncRoleDefault();
+        showMessage(refs.roleDefaultStatus);
+        dialogs['role-default'].showModal();
+    }
+
+    function saveRoleDefault(event) {
+        event.preventDefault();
+        const role = roleDefaultFields.role.value;
+        const targetId = roleDefaultFields.targetId.value;
+        const selectedId = refs.targets.value;
+        return handleConfig(refs.roleDefaultForm, actions['close-role-default'], refs.roleDefaultStatus, '正在保存默认帖子…', async () => {
+            const result = await delivery.setRoleTarget({ role, targetId });
+            const target = matchingRoleTarget(result.targets, state.groups.get(role));
+            applySettings({ ...result, selectedId: refs.folders.value === role ? target?.id ?? '' : selectedId });
+            renderSelection();
+            dialogs['role-default'].close();
+            showMessage(refs.notice, targetId ? `已保存 ${role} 的默认帖子。` : `已清除 ${role} 的默认帖子。`, 'success');
+        });
+    }
+
     function openTarget(target) {
         if (state.sending || state.loading || state.checking || !delivery) return;
         state.editing = target?.id ?? '';
@@ -885,6 +1017,7 @@ export async function mount() {
         const mode = delivery.getNetworkMode();
         refs.networkForm.elements.mode.querySelector('option[value="managed"]').hidden = mode !== 'managed';
         refs.networkForm.elements.mode.value = mode;
+        dropdownPickers.get(refs.networkForm.elements.mode)?.sync();
         showMessage(refs.networkStatus);
         dialogs.network.showModal();
     }
@@ -1324,11 +1457,14 @@ export async function mount() {
         refs.markedTracking.textContent = `${count} / ${maxAttachments} 张待发`;
         markedFields.enabled.checked = queue?.enabled === true;
         for (const field of [markedFields.targetId, markedFields.source, markedFields.enabled]) field.disabled = state.queueBusy;
+        dropdownPickers.get(markedFields.targetId)?.sync();
+        dropdownPickers.get(markedFields.source)?.sync();
         markedRolePicker.setDisabled(state.queueBusy);
         actions['mark-selected'].disabled = state.queueBusy || !target || !marksFor([...state.selected.values()], markedFields.source.value).length;
         actions['mark-role'].disabled = state.queueBusy || !target || !role;
         actions['send-marked'].disabled = state.queueBusy || !count;
-        actions['clear-marked'].disabled = state.queueBusy || !queue;
+        actions['clear-marked'].disabled = state.queueBusy || !count;
+        actions['remove-marked-queue'].disabled = state.queueBusy || !queue;
         showMessage(refs.markedNotice, message ?? queue?.issue, message ? '' : 'warning');
     }
 
@@ -1357,9 +1493,12 @@ export async function mount() {
         try {
             await delivery.withMarkedQueues(async (queues, save) => {
                 let queue = markedQueue(queues, target);
-                if (action === 'clear') {
+                if (action === 'remove-queue') {
                     if (queue) queues.splice(queues.indexOf(queue), 1);
                     message = '已清空这个帖子的待发标记并停止追踪。';
+                } else if (action === 'clear') {
+                    if (queue) clearMarks(queue);
+                    message = '已清空这个帖子的待发标记。追踪规则和自动发送设置已保留。';
                 } else {
                     if (!queue) {
                         queue = { targetId: target.id, threadId: target.threadId, enabled: false, images: [], rules: [] };
@@ -1484,6 +1623,7 @@ export async function mount() {
     actions['mark-selected'].addEventListener('click', () => void changeMarkedQueue('selected'));
     actions['mark-role'].addEventListener('click', () => void changeMarkedQueue('role'));
     actions['clear-marked'].addEventListener('click', () => void changeMarkedQueue('clear'));
+    actions['remove-marked-queue'].addEventListener('click', () => void changeMarkedQueue('remove-queue'));
     actions['send-marked'].addEventListener('click', () => {
         const target = markedTarget();
         if (!target) return;
@@ -1516,6 +1656,11 @@ export async function mount() {
     actions['new-post'].addEventListener('click', openNewPost);
     actions.sync.addEventListener('click', openSync);
     actions.network.addEventListener('click', openNetwork);
+    actions['role-default'].addEventListener('click', openRoleDefault);
+    actions['close-role-default'].addEventListener('click', () => dialogs['role-default'].close());
+    dialogs['role-default'].addEventListener('cancel', event => { if (actions['close-role-default'].disabled) event.preventDefault(); });
+    roleDefaultFields.role.addEventListener('change', syncRoleDefault);
+    refs.roleDefaultForm.addEventListener('submit', saveRoleDefault);
     actions.add.addEventListener('click', () => openTarget());
     actions.edit.addEventListener('click', () => openTarget(state.targets.find(target => target.id === refs.targets.value)));
     actions.delete.addEventListener('click', () => updateTarget());

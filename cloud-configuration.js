@@ -51,6 +51,7 @@ function mergeLocal(remote, local) {
     const threads = new Set(remote.targets.map(target => `${target.guildId}:${target.threadId}`));
     const ids = new Set(remote.targets.map(target => target.id));
     const folders = new Set(remote.targets.map(target => target.folder).filter(Boolean));
+    const assignedRoles = new Set(remote.targets.flatMap(target => target.roleNames ?? []));
     const targets = [...remote.targets];
     const webhooks = { ...local.webhooks, ...remote.webhooks };
     for (const target of local.targets) {
@@ -64,7 +65,12 @@ function mergeLocal(remote, local) {
         }
         const folder = folders.has(target.folder) ? '' : target.folder;
         const id = ids.has(target.id) ? pack(random(16)) : target.id;
-        targets.push({ ...target, id, folder });
+        const roleNames = (target.roleNames ?? []).filter(role => !assignedRoles.has(role));
+        const merged = { ...target, id, folder };
+        if (roleNames.length) merged.roleNames = roleNames;
+        else delete merged.roleNames;
+        targets.push(merged);
+        for (const role of roleNames) assignedRoles.add(role);
         threads.add(destination);
         ids.add(id);
         if (folder) folders.add(folder);

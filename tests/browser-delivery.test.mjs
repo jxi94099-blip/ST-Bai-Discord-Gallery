@@ -73,6 +73,13 @@ test('browser reuses a named Webhook and identifies uploaded images per destinat
     const resend = await reopened.sendBatch({ ...body, images: [image, { ...image, fileName: 'copy.png' }] });
     assert.deepEqual(resend.results.map(result => result.status), ['sent', 'sent']);
     assert.deepEqual(posts.map(post => post.files), [1, 1, 1, 1, 2]);
+    await reopened.setRoleTarget({ role: 'Eddie', targetId: targetA.id });
+    await reopened.setRoleTarget({ role: 'Harry', targetId: targetA.id });
+    await reopened.setRoleTarget({ role: 'Eddie', targetId: targetB.id });
+    await reopened.saveTarget({ id: targetA.id, label: '已更名', link: first, webhookId });
+    assert.deepEqual((await connect().getSettings()).targets.map(target => target.roleNames), [['Harry'], ['Eddie']]);
+    await reopened.setRoleTarget({ role: 'Eddie', targetId: '' });
+    assert.deepEqual((await connect().getSettings()).targets.map(target => target.roleNames), [['Harry'], undefined]);
     await assert.rejects(reopened.deleteWebhook(webhookId), { status: 409 });
     await reopened.deleteTarget(targetA.id);
     await reopened.deleteTarget(targetB.id);

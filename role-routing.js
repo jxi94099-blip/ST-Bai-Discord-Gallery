@@ -44,6 +44,11 @@ export function matchingRoleTarget(targets, folders) {
     return matches.size === 1 ? [...matches][0] : null;
 }
 
+export function explicitRoleTarget(targets, role) {
+    const matches = targets.filter(target => Array.isArray(target.roleNames) && target.roleNames.includes(role));
+    return matches.length === 1 ? matches[0] : null;
+}
+
 export function matchingFolder(folders, characterName, source = 'bai') {
     if (!nameKey(characterName)) return '';
     const exact = source === 'starmap' ? characterName : folderPrefix + characterName;
@@ -54,9 +59,11 @@ export function matchingFolder(folders, characterName, source = 'bai') {
 
 export function matchingTarget(targets, folder, source = isBaiFolder(folder) ? 'bai' : 'starmap') {
     if (!folder) return null;
+    const name = roleName(folder, source);
+    const explicit = explicitRoleTarget(targets, name);
+    if (explicit) return explicit;
     const bound = targets.filter(target => target.folder === folder);
     if (bound.length) return bound.length === 1 ? bound[0] : null;
-    const name = roleName(folder, source);
     const alternateFolder = source === 'bai' ? name : folderPrefix + name;
     const alternate = targets.filter(target => target.folder === alternateFolder);
     if (alternate.length) return alternate.length === 1 ? alternate[0] : null;

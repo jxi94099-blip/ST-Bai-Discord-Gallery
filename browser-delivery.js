@@ -290,7 +290,7 @@ async function saveTarget({ state, save }, body, fetchDiscord) {
         : state.webhooks[webhookId];
     if (!webhook) throw new RequestError(400, '请选择已保存的 Webhook，或添加一个新的。');
     checkDestination(webhook, destination);
-    const target = { id: previous?.id ?? newId(), label: label.trim(), folder: folder || '', ...destination, webhookId: webhook.id };
+    const target = { ...previous, id: previous?.id ?? newId(), label: label.trim(), folder: folder || '', ...destination, webhookId: webhook.id };
     state.webhooks[webhook.id] = webhook;
     state.targets = previous ? state.targets.map(item => item.id === target.id ? target : item) : [...state.targets, target];
     await save();
@@ -880,6 +880,19 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
             return { uploaded, unverified, unreadable, unavailable };
         },
         saveTarget: body => write(context => saveTarget(context, body, fetchDiscord)),
+        setRoleTarget: ({ role, targetId }) => write(async ({ state, save }) => {
+            if (mode === 'managed') throw new RequestError(400, '请使用浏览器直连或个人 VPS 发送设置角色默认帖子。');
+            if (typeof role !== 'string' || !role.trim() || role.length > 255) throw new RequestError(400, '请选择角色。');
+            if (targetId && !state.targets.some(target => target.id === targetId)) throw new RequestError(404, '这个帖子配置已被删除。');
+            for (const target of state.targets) {
+                const names = (target.roleNames ?? []).filter(name => name !== role);
+                if (target.id === targetId) names.push(role);
+                if (names.length) target.roleNames = names;
+                else delete target.roleNames;
+            }
+            await save();
+            return { ...publicSettings(state), selectedId: targetId };
+        }),
         deleteTarget: id => write(context => deleteTarget(context, id)),
         async send(body) {
             if (mode === 'managed') {

@@ -12,6 +12,9 @@ test('all images merge a role across sources while keeping distinct target bindi
     const first = { label: 'A', folder: bai.folder };
     assert.equal(matchingRoleTarget([first], all.get('Eddie')), first);
     assert.equal(matchingRoleTarget([first, { label: 'B', folder: star.folder }], all.get('Eddie')), null);
+    const explicit = { label: '明确指定', roleNames: ['Eddie'] };
+    assert.equal(matchingRoleTarget([first, explicit], all.get('Eddie')), explicit);
+    assert.equal(matchingTarget([first, explicit], star.folder, 'starmap'), explicit);
 });
 
 test('recognizes saved 星航仪 files without mixing other images into the same gallery', () => {
