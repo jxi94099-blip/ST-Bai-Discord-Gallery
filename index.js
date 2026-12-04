@@ -1,8 +1,7 @@
 import { connectBrowserDelivery, galleryImagePath } from './browser-delivery.js';
-import { attachedRole, folderPrefix, matchingFolder, matchingTarget, roleName } from './role-routing.js';
+import { attachedRole, gallerySource, isBaiFolder, matchingFolder, matchingTarget, previewFolder, roleName } from './role-routing.js';
 
 const legacyApi = '/api/plugins/bai-discord';
-const previewFolder = '柏宝绘_画师串';
 const pageSize = 36;
 const maxAttachments = 10;
 const autoTarget = '@auto';
@@ -206,11 +205,12 @@ function niceError(error) {
     return error.message;
 }
 
-async function fetchGallery() {
+async function fetchGallery(source) {
     // TavernHelper exposes chat data but has no user-image listing interface.
     const folders = await request('/api/images/folders', { method: 'POST', data: {} });
     if (!Array.isArray(folders)) throw new Error('酒馆返回了无法读取的图库目录。');
-    const roleFolders = folders.filter(folder => typeof folder === 'string' && folder.startsWith(folderPrefix) && folder !== previewFolder)
+    const roleFolders = folders.filter(folder => typeof folder === 'string' && folder !== previewFolder
+        && (source === 'starmap' || isBaiFolder(folder)))
         .sort((first, second) => first.localeCompare(second, 'zh-CN'));
     const images = [];
     let failed = 0;
@@ -227,13 +227,14 @@ async function fetchGallery() {
             const folder = batch[index];
             for (const fileName of entry.value) {
                 if (typeof fileName !== 'string' || !/\.(png|jpe?g|webp|gif)$/i.test(fileName)) continue;
+                if (gallerySource(folder, fileName) !== source) continue;
                 let src;
                 try {
                     src = galleryImagePath(folder, fileName);
                 } catch {
                     continue;
                 }
-                images.push({ folder, fileName, src, role: roleName(folder) });
+                images.push({ folder, fileName, src, source, role: roleName(folder, source) });
             }
         });
     }
@@ -333,7 +334,11 @@ export async function mount() {
         const total = filtered.length;
         refs.galleryInfo.textContent = state.loading ? '正在读取图库…' : `${total} 张图片 · ${state.groups.length} 个角色${state.galleryIssue ? ` · ${state.galleryIssue}` : ''}`;
         let empty = '';
-        if (!total) empty = state.loading ? '正在读取柏宝绘图库…' : state.galleryIssue || (state.images.length ? '没有匹配的图片，试试其他角色或搜索词。' : '图库里还没有图片。柏宝绘保存的图会出现在这里。');
+        if (!total) {
+            const sourceName = refs.source.selectedOptions[0].textContent;
+            empty = state.loading ? `正在读取${sourceName}图库…` : state.galleryIssue
+                || (state.images.length ? '没有匹配的图片，试试其他角色或搜索词。' : `${sourceName}还没有已保存到酒馆的图片。`);
+        }
         refs.empty.textContent = empty;
         refs.empty.hidden = !empty;
         actions.more.hidden = total <= state.limit;
@@ -341,7 +346,7 @@ export async function mount() {
 
     function renderTargets(preferred = refs.targets.value) {
         const targetOptions = state.targets.map(target => [target.id, target.label]);
-        if (state.groups.some(folder => matchingTarget(state.targets, folder))) targetOptions.unshift([autoTarget, '按角色分发']);
+        if (state.groups.some(folder => matchingTarget(state.targets, folder, refs.source.value))) targetOptions.unshift([autoTarget, '按角色分发']);
         if (!targetOptions.length) targetOptions.push(['', delivery?.getNetworkMode() === 'managed' ? '没有开放的目标帖子' : '请先添加帖子']);
         else if (preferred === '') targetOptions.unshift(['', '请选择目标帖子']);
         setOptions(refs.targets, targetOptions, preferred);
@@ -364,6 +369,7 @@ export async function mount() {
 
     function renderSelection() {
         const inactive = state.sending || state.loading || state.checking;
+        refs.source.disabled = inactive;
         for (const button of refs.grid.querySelectorAll('.bd-choose')) {
             button.disabled = inactive;
             button.setAttribute('aria-pressed', String(state.selected.has(button.dataset.src)));
@@ -571,7 +577,8 @@ export async function mount() {
             delivery ??= await openDelivery();
             return delivery.getSettings();
         };
-        const [gallery, settings] = await Promise.allSettled([settingsOnly ? null : fetchGallery(), getSettings()]);
+        const source = refs.source.value;
+        const [gallery, settings] = await Promise.allSettled([settingsOnly ? null : fetchGallery(source), getSettings()]);
         let preferred = settingsOnly ? (refs.folders.value ? null : undefined) : refs.targets.value || (refs.folders.value ? '' : undefined);
         state.loading = false;
         actions.refresh.disabled = false;
@@ -584,18 +591,20 @@ export async function mount() {
             state.galleryIssue = failed ? `${failed} 个目录读取失败` : '';
             const chatRole = followChat ? currentChatRole() : '';
             const previousFolder = refs.folders.value;
-            const currentFolder = chatRole ? matchingFolder(groups, chatRole) : groups.includes(previousFolder) ? previousFolder : '';
+            const currentFolder = chatRole ? matchingFolder(groups, chatRole, source) : groups.includes(previousFolder) ? previousFolder : '';
             if (currentFolder !== previousFolder) {
                 refs.search.value = '';
                 state.limit = pageSize;
                 state.anchor = '';
             }
-            setOptions(refs.folders, [['', '全部角色'], ...groups.map(folder => [folder, roleName(folder)])], currentFolder);
+            setOptions(refs.folders, [['', '全部角色'], ...groups.map(folder => [folder, roleName(folder, source)])], currentFolder);
             if (chatRole) preferred = currentFolder ? null : '';
             galleryRolePicker.sync();
             if (!failed) {
                 const available = new Set(images.map(image => image.src));
-                for (const key of state.selected.keys()) if (!available.has(key)) state.selected.delete(key);
+                for (const [key, image] of state.selected) {
+                    if (image.source === source && !available.has(key)) state.selected.delete(key);
+                }
             }
         } else if (gallery.status === 'rejected') {
             state.galleryIssue = niceError(gallery.reason);
@@ -614,7 +623,7 @@ export async function mount() {
         syncPostActions();
         showMessage(refs.notice, state.settingsIssue || settings.value?.syncWarning, 'warning');
         renderGallery();
-        renderTargets(preferred === null ? matchingTarget(state.targets, refs.folders.value)?.id ?? '' : preferred ?? (state.targets[0]?.id ?? ''));
+        renderTargets(preferred === null ? matchingTarget(state.targets, refs.folders.value, source)?.id ?? '' : preferred ?? (state.targets[0]?.id ?? ''));
         renderSelection();
     }
 
@@ -635,7 +644,7 @@ export async function mount() {
         fields.label.value = target?.label ?? '';
         fields.link.value = target ? threadLink(target) : '';
         const available = state.groups.filter(folder => !state.targets.some(item => item.id !== target?.id && item.folder === folder));
-        const roleOptions = available.map(folder => [folder, roleName(folder)]);
+        const roleOptions = available.map(folder => [folder, roleName(folder, refs.source.value)]);
         if (target?.folder && !available.includes(target.folder)) roleOptions.push([target.folder, '保留原绑定']);
         setOptions(fields.folder, [['', '仅手动选择此帖'], ...roleOptions], target?.folder ?? refs.folders.value);
         targetRolePicker.sync();
@@ -1030,7 +1039,7 @@ export async function mount() {
         const chosen = refs.targets.value;
         const target = state.targets.find(item => item.id === chosen);
         return images.map(image => {
-            return { image, target: chosen === autoTarget ? matchingTarget(state.targets, image.folder) : target };
+            return { image, target: chosen === autoTarget ? matchingTarget(state.targets, image.folder, image.source) : target };
         });
     }
 
@@ -1156,6 +1165,16 @@ export async function mount() {
     }
 
     actions.refresh.addEventListener('click', () => refresh());
+    refs.source.addEventListener('change', () => {
+        refs.search.value = '';
+        refs.folders.value = '';
+        state.images = [];
+        state.groups = [];
+        state.galleryIssue = '';
+        state.limit = pageSize;
+        state.anchor = '';
+        void refresh({ followChat: true });
+    });
     actions.webhooks.addEventListener('click', openWebhookManager);
     actions.import.addEventListener('click', openImport);
     actions['new-post'].addEventListener('click', openNewPost);
@@ -1199,7 +1218,7 @@ export async function mount() {
         element.addEventListener(event, () => { state.anchor = ''; state.limit = pageSize; renderGallery(); renderSelection(); });
     }
     refs.folders.addEventListener('change', () => {
-        if (refs.folders.value) renderTargets(matchingTarget(state.targets, refs.folders.value)?.id ?? '');
+        if (refs.folders.value) renderTargets(matchingTarget(state.targets, refs.folders.value, refs.source.value)?.id ?? '');
     });
     actions.clear.addEventListener('click', () => { state.anchor = ''; state.selected.clear(); renderSelection(); });
     actions.more.addEventListener('click', () => { state.limit += pageSize; renderGallery(); renderSelection(); });

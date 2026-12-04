@@ -1,6 +1,20 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { attachedRole, matchingFolder, matchingTarget } from '../role-routing.js';
+import { attachedRole, gallerySource, matchingFolder, matchingTarget, roleName } from '../role-routing.js';
+
+test('recognizes saved 星航仪 files without mixing other images into the same gallery', () => {
+    const starFile = 'illust_20261204_101402_7.webp';
+    assert.equal(gallerySource('Eddie', starFile), 'starmap');
+    assert.equal(gallerySource('Eddie', 'other.png'), '');
+    assert.equal(gallerySource('Eddie', 'illust_preview.png'), '');
+    assert.equal(gallerySource('柏宝绘_Eddie', 'other.png'), 'bai');
+    assert.equal(gallerySource('柏宝绘_画师串', starFile), '');
+    assert.equal(roleName('Eddie', 'starmap'), 'Eddie');
+    assert.equal(matchingFolder(['Eddie'], 'eddie', 'starmap'), 'Eddie');
+    const bound = { id: 'old', folder: '柏宝绘_Eddie' };
+    assert.equal(matchingTarget([bound], 'Eddie', 'starmap'), bound);
+    assert.equal(attachedRole([{folder: 'Eddie', source: 'starmap'}, {folder: '柏宝绘_Eddie', source: 'bai'}]), 'Eddie');
+});
 
 test('a chat matches an exact folder first and skips ambiguous normalized names', () => {
     assert.equal(matchingFolder(['柏宝绘_Eddie', '柏宝绘_Alex'], 'eddie'), '柏宝绘_Eddie');

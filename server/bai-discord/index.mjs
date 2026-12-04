@@ -8,7 +8,7 @@ import nacl from './tweetnacl.cjs';
 
 export const info = {
     id: 'bai-discord',
-    version: '2.7.1',
+    version: '2.8.0',
     name: '柏宝绘 · Discord 图库投递',
     description: '将选中的柏宝绘图片发到指定的 Discord 帖子。',
 };
@@ -22,6 +22,9 @@ const maxBatchBytes = 25 * 1024 * 1024 - 32 * 1024;
 const discordHosts = new Set(['discord.com', 'www.discord.com', 'discordapp.com', 'ptb.discord.com', 'canary.discord.com']);
 const apiBase = 'https://discord.com/api/v10/webhooks';
 const folderPrefix = '柏宝绘_';
+const previewFolder = '柏宝绘_画师串';
+// Matches 星航仪's saved illustration names in ordinary character folders.
+const starmapFilename = /^illust_\d{8}_\d{6}_(?:0|[1-9]\d{0,2})\.(?:png|jpe?g|webp)$/i;
 
 class RequestError extends Error {
     constructor(status, message, code) {
@@ -101,8 +104,9 @@ function isImage(bytes, mime) {
 }
 
 async function readGalleryImage(userImages, folder, fileName) {
-    if (!safeName(folder) || !folder.startsWith(folderPrefix) || folder === '柏宝绘_画师串' || !safeName(fileName)) {
-        throw new RequestError(400, '只能发送柏宝绘图库内的图片。');
+    if (!safeName(folder) || folder === previewFolder || !safeName(fileName)
+        || (!folder.startsWith(folderPrefix) && !starmapFilename.test(fileName))) {
+        throw new RequestError(400, '只能发送柏宝绘或星航仪图库内的图片。');
     }
     const mime = imageTypes[extname(fileName).toLowerCase()];
     if (!mime) throw new RequestError(415, '仅支持 PNG、JPEG、WebP 和 GIF。');
@@ -111,7 +115,7 @@ async function readGalleryImage(userImages, folder, fileName) {
         const source = await realpath(join(root, folder, fileName));
         const relativePath = relative(root, source);
         if (isAbsolute(relativePath) || relativePath !== `${folder}${sep}${fileName}`) {
-            throw new RequestError(400, '图片路径超出柏宝绘图库。');
+            throw new RequestError(400, '图片路径超出当前酒馆账号的图库。');
         }
         const file = await open(source, 'r');
         try {
@@ -336,7 +340,8 @@ export async function init(router, {
 
     route('get', '/relay/key', ({ request }) => {
         const expires = Date.now() + envelopeLifetime;
-        return { version: 1, serviceVersion: info.version, publicKey: relayPublicKey, expires, binding: clientBinding(request, expires).toString('base64url') };
+        return { version: 1, serviceVersion: info.version, starmap: true, publicKey: relayPublicKey, expires,
+            binding: clientBinding(request, expires).toString('base64url') };
     }, true);
 
     route('post', '/relay/sealed', ({ request }) => {
@@ -446,7 +451,7 @@ export async function init(router, {
     route('post', '/targets', async ({ request, state, save }) => {
         const { id, label, link, folder, webhookId, webhookUrl } = request.body ?? {};
         if (typeof label !== 'string' || !label.trim() || label.trim().length > 60) throw new RequestError(400, '请给帖子填一个 1–60 字的名称。');
-        if (folder && (!safeName(folder) || !folder.startsWith(folderPrefix) || folder === '柏宝绘_画师串')) throw new RequestError(400, '选中的角色目录无效。');
+        if (folder && (!safeName(folder) || folder === previewFolder)) throw new RequestError(400, '选中的角色目录无效。');
         const destination = parseThread(link);
         const previous = state.targets.find(target => target.id === id);
         if (id && !previous) throw new RequestError(404, '这个帖子配置已被删除，请刷新后重试。');

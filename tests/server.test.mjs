@@ -103,12 +103,13 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
     });
     const directory = await mkdtemp(fileURLToPath(new URL('./.sealed-fixture-', import.meta.url)));
     t.after(() => rm(directory, { recursive: true, force: true }));
-    const folder = '柏宝绘_角色';
-    const fileName = 'fixture.png';
+    const folder = '角色';
+    const fileName = 'illust_20261204_101402_7.png';
     const directories = { root: directory, userImages: join(directory, 'images') };
     const user = { directories };
     await mkdir(join(directories.userImages, folder), { recursive: true });
     await writeFile(join(directories.userImages, folder, fileName), png);
+    await writeFile(join(directories.userImages, folder, 'ordinary.png'), png);
     const routes = new Map();
     const router = Object.fromEntries(['get', 'post', 'delete'].map(method => [method, (path, fn) => routes.set(method + ' ' + path, fn)]));
     const hook = `https://discord.com/api/v10/webhooks/${ids.hook}/${token}`;
@@ -156,7 +157,10 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
     await delivery.getSettings();
     assert.equal(delivery.getNetworkMode(), 'vps');
     const { webhookId } = await delivery.saveWebhook({ webhookUrl: hook });
-    const saved = await delivery.saveTarget({ label: '已有帖子', link: `https://discord.com/channels/${ids.guild}/${ids.thread}`, webhookId });
+    const saved = await delivery.saveTarget({ label: '已有帖子', link: `https://discord.com/channels/${ids.guild}/${ids.thread}`, webhookId, folder });
+    assert.equal(saved.targets[0].folder, folder);
+    await assert.rejects(delivery.send({ folder, fileName: 'ordinary.png', targetId: saved.selectedId, threadId: ids.thread }), { status: 400 });
+    assert.equal(posts.length, 0);
     await install();
     const result = await delivery.send({ folder, fileName, targetId: saved.selectedId, threadId: ids.thread });
     assert.equal(result.status, 'sent');

@@ -2,7 +2,7 @@
   <header class="bd-header">
     <div class="bd-heading">
       <span class="bd-brand" aria-hidden="true"><i class="fa-solid fa-paper-plane"></i></span>
-      <div><span class="bd-brandname">柏宝绘 <span>·</span> Discord</span><h1 id="bd-title" tabindex="-1">图库投递</h1></div>
+      <div><span class="bd-brandname">Discord</span><h1 id="bd-title" tabindex="-1">图库投递</h1></div>
     </div>
     <div class="bd-head-actions">
       <button type="button" class="bd-button bd-subtle" data-action="refresh"><i class="fa-solid fa-rotate" aria-hidden="true"></i> 刷新图库</button>
@@ -12,7 +12,7 @@
   <div class="bd-workspace">
     <section class="bd-gallery" aria-labelledby="bd-gallery-title">
       <div class="bd-section-top">
-        <div><h2 id="bd-gallery-title">柏宝绘图库</h2><p class="bd-muted" data-ref="galleryInfo" role="status"></p></div>
+        <div><h2 id="bd-gallery-title">图库</h2><p class="bd-muted" data-ref="galleryInfo" role="status"></p></div>
         <div class="bd-bulk-actions">
           <details class="bd-select-menu" data-ref="selectMenu">
             <summary class="bd-button bd-subtle">全选 <i class="fa-solid fa-chevron-down" aria-hidden="true"></i></summary>
@@ -34,6 +34,7 @@
         </div>
       </div>
       <div class="bd-filters">
+        <label class="bd-source">图片来源<select data-ref="source"><option value="bai">柏宝绘</option><option value="starmap">星航仪</option></select></label>
         <label class="bd-search"><i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i><input type="search" data-ref="search" aria-label="搜索图片" placeholder="搜索角色或文件名"></label>
         <div class="bd-role-picker" data-ref="galleryRolePicker">
           <select data-ref="folders" hidden><option value="">全部角色</option></select>

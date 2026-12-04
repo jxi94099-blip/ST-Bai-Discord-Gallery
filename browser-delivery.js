@@ -1,5 +1,6 @@
 import { stripGenerationMetadata } from './image-metadata.js';
 import { createCloudConfiguration } from './cloud-configuration.js';
+import { gallerySource, previewFolder } from './role-routing.js';
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const decoder = new TextDecoder('latin1');
@@ -17,7 +18,6 @@ const discordHosts = new Set(['discord.com', 'www.discord.com', 'discordapp.com'
 const apiBase = 'https://discord.com/api/v10/webhooks';
 const relayApi = '/api/plugins/bai-discord/relay';
 const managedApi = '/api/plugins/bai-discord/managed';
-const folderPrefix = '柏宝绘_';
 
 function requiresSealedRelay() {
     const site = globalThis.location;
@@ -86,8 +86,8 @@ function signatureMatches(bytes, mime) {
 }
 
 export function galleryImagePath(folder, fileName, encode = true) {
-    if (!safeName(folder) || !folder.startsWith(folderPrefix) || folder === '柏宝绘_画师串' || !safeName(fileName)) {
-        throw new RequestError(400, '该文件不属于柏宝绘图库。');
+    if (!safeName(folder) || !safeName(fileName) || !gallerySource(folder, fileName)) {
+        throw new RequestError(400, '该文件不属于柏宝绘或星航仪图库。');
     }
     const mime = imageTypes[fileName.match(/\.[a-z]+$/i)?.[0].toLowerCase()];
     if (!mime) throw new RequestError(415, '仅支持 PNG、JPEG、WebP 和 GIF。');
@@ -274,7 +274,7 @@ function failedImage(error) {
 async function saveTarget({ state, save }, body, fetchDiscord) {
     const { id, label, link, folder, webhookId, webhookUrl, webhookAlias } = body;
     if (typeof label !== 'string' || !label.trim() || label.trim().length > 100) throw new RequestError(400, '请给帖子填一个 1–100 字的名称。');
-    if (folder && (!safeName(folder) || !folder.startsWith(folderPrefix) || folder === '柏宝绘_画师串')) throw new RequestError(400, '选中的角色目录无效。');
+    if (folder && (!safeName(folder) || folder === previewFolder)) throw new RequestError(400, '选中的角色目录无效。');
     const destination = parseThread(link);
     const previous = state.targets.find(target => target.id === id);
     if (id && !previous) throw new RequestError(404, '这个帖子配置已被删除，请刷新后重试。');
@@ -583,6 +583,10 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         let response;
         try {
             const { id, token } = data.webhook;
+            if (data.images?.some(({ folder, fileName }) => gallerySource(folder, fileName) === 'starmap')) {
+                const key = await getSealKey();
+                if (!key.starmap) throw new RequestError(503, '星航仪图片需要 2.8.0 或更新版本的 VPS 服务端。', 'relay-not-sent');
+            }
             const body = { ...data, webhook: { id, token } };
             const timeout = data.operation === 'execute' ? 170_000 : 20_000;
             response = requiresSealedRelay() ? await sealedRequest(body, timeout)

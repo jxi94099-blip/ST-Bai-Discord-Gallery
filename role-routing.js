@@ -1,29 +1,46 @@
 export const folderPrefix = '柏宝绘_';
-export const roleName = folder => folder.slice(folderPrefix.length) || '未命名角色';
+export const previewFolder = '柏宝绘_画师串';
+export const isBaiFolder = folder => typeof folder === 'string' && folder.startsWith(folderPrefix) && folder !== previewFolder;
+const starmapFilename = /^illust_\d{8}_\d{6}_(?:0|[1-9]\d{0,2})\.(?:png|jpe?g|webp)$/i;
+
+export function gallerySource(folder, fileName) {
+    if (folder === previewFolder) return '';
+    if (typeof fileName === 'string' && starmapFilename.test(fileName)) return 'starmap';
+    return isBaiFolder(folder) ? 'bai' : '';
+}
+
+export function roleName(folder, source = isBaiFolder(folder) ? 'bai' : 'starmap') {
+    return (source === 'bai' ? folder.slice(folderPrefix.length) : folder) || '未命名角色';
+}
 
 function nameKey(value) {
     return typeof value === 'string' ? value.normalize('NFKC').trim().toLowerCase() : '';
 }
 
-export function matchingFolder(folders, characterName) {
+export function matchingFolder(folders, characterName, source = 'bai') {
     if (!nameKey(characterName)) return '';
-    const exact = folderPrefix + characterName;
+    const exact = source === 'starmap' ? characterName : folderPrefix + characterName;
     if (folders.includes(exact)) return exact;
-    const matches = folders.filter(folder => nameKey(roleName(folder)) === nameKey(characterName));
+    const matches = folders.filter(folder => nameKey(roleName(folder, source)) === nameKey(characterName));
     return matches.length === 1 ? matches[0] : '';
 }
 
-export function matchingTarget(targets, folder) {
+export function matchingTarget(targets, folder, source = isBaiFolder(folder) ? 'bai' : 'starmap') {
     if (!folder) return null;
     const bound = targets.filter(target => target.folder === folder);
     if (bound.length) return bound.length === 1 ? bound[0] : null;
-    const matches = targets.filter(target => !target.folder && nameKey(target.label) === nameKey(roleName(folder)));
+    const name = roleName(folder, source);
+    const alternateFolder = source === 'bai' ? name : folderPrefix + name;
+    const alternate = targets.filter(target => target.folder === alternateFolder);
+    if (alternate.length) return alternate.length === 1 ? alternate[0] : null;
+    const matches = targets.filter(target => !target.folder && nameKey(target.label) === nameKey(name));
     return matches.length === 1 ? matches[0] : null;
 }
 
 export function attachedRole(images) {
-    const folder = images[0]?.folder;
-    if (!folder || !images.every(image => image.folder === folder)) return '';
-    const name = roleName(folder).trim();
+    const first = images[0];
+    if (!first?.folder) return '';
+    const name = roleName(first.folder, first.source).trim();
+    if (!images.every(image => image.folder && roleName(image.folder, image.source).trim() === name)) return '';
     return name.length <= 100 ? name : '';
 }
