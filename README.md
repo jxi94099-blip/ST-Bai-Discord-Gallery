@@ -23,7 +23,7 @@ https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery
 ## Webhook 和目标帖子
 
 - 「管理 Webhook」可以单独保存 Webhook、修改本地备注名、替换已更新的地址，或打开它所属的 Discord 频道。同一个频道的帖子可复用已保存的 Webhook。
-- 「新建帖子」使用已保存的论坛频道 Webhook。填写标题，输入首楼正文或附上已选图片，首楼最多 10 张。创建成功后，新帖自动加入目标列表，备注为完整帖子标题。余下的已选图可以发到新帖的回复区。
+- 「新建帖子」使用已保存的论坛频道 Webhook。填写标题，输入首楼正文或附上已选图片，首楼最多 10 张。首楼图片来自同一角色时，可以勾选使用角色名作为标题。创建成功后，新帖自动加入目标列表，备注为完整帖子标题。余下的已选图可以发到新帖的回复区。
 - 若频道要求标签，请在「论坛标签」填写该频道的有效标签 ID。Discord 未确认建帖结果时，先打开频道核对，再决定是否重试。
 - 「批量添加帖子」可以为同一个 Webhook 一次添加多个帖子。每行粘贴一个帖子链接，链接前可加备注名。重复帖子会跳过，失败的行仍留在输入框中。添加后直接在「目标帖子」列表里选择。
 - 传入 Webhook 可以上传到已知帖子。Discord 为列出频道帖子要求额外的读取授权。批量添加支持从频道中复制的链接。
@@ -33,15 +33,15 @@ https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery
 - 可以点选多张图。在电脑上按住 Shift 点击，可从上次点选的位置连续选中一段。
 - 「全选含已上传」会选择当前筛选结果中的所有图片，包括尚未加载到页面的图片。发送时同一帖子内的已上传记录仍用于去重。
 - 「全选仅未上传」按当前目标帖子核对当前浏览器的插件上传记录，选中当前筛选结果并排除已确认发送的图片。同一张图发过其他帖子仍然可选。Discord 上手动上传的图和 1.x 服务端的记录无法通过这个按钮核对。
-- 点开图片预览，可以用左右按钮、方向键或触屏横滑浏览当前筛选结果。预览底部可勾选或取消选择当前图。
-- 图库的角色筛选和帖子的自动分发角色下拉框都支持按角色名搜索。
+- 点开图片预览，可以用图片两侧的按钮、方向键或在图上横滑来切换。预览底部可勾选或取消选择当前图。
+- 从单人聊天打开图库时会自动选中当前角色。图库的角色筛选和帖子的自动分发角色下拉框都支持按角色名搜索。
 - 图库「删除」菜单可以删除当前筛选结果里已上传到目标帖子的原图，或删除当前筛选结果里的全部原图。确认前会显示张数。删除的是酒馆原图，聊天里引用的原图可能无法显示。Discord 附件会保留。
 
 ## 评论方式
 
 - **逐张发送**按选图顺序排队，每张图发一条评论。
 - **合并发送**把发往同一个帖子的图片放在一起。每条评论最多 10 张，超过张数或单条附件总大小时会拆分并依次发送。
-- 在添加帖子时选「自动分发角色」，可为每个角色绑定一个帖子。批量发送时把目标切到「按角色分发」，确认画面会列出各个帖子将收到的张数。
+- 在添加帖子时选「自动分发角色」，可为每个角色绑定一个帖子。切换图库角色时也会优先选中已绑定的帖子。没有绑定时，可用唯一一个与角色同名的帖子备注匹配。批量发送时把目标切到「按角色分发」，确认画面会列出各个帖子将收到的张数。
 
 ## 图片和设置
 
@@ -60,4 +60,4 @@ https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery
 
 同步文件暂时读不到时，已同步过的设备仍可用最近保存的目标和 Webhook 上传。发送记录先留在本机，恢复后刷新图库即可补同步。
 
-[2.3.1 下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.3.1.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 扩展文档](https://docs.sillytavern.app/for-contributors/writing-extensions/)
+[2.4.0 下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.4.0.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 扩展文档](https://docs.sillytavern.app/for-contributors/writing-extensions/)

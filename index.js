@@ -1,7 +1,7 @@
 import { connectBrowserDelivery, galleryImagePath } from './browser-delivery.js';
+import { attachedRole, folderPrefix, matchingFolder, matchingTarget, roleName } from './role-routing.js';
 
 const legacyApi = '/api/plugins/bai-discord';
-const folderPrefix = '柏宝绘_';
 const previewFolder = '柏宝绘_画师串';
 const pageSize = 36;
 const maxAttachments = 10;
@@ -9,7 +9,14 @@ const autoTarget = '@auto';
 const threadLink = target => `https://discord.com/channels/${target.guildId}/${target.threadId}`;
 const forumLink = hook => `https://discord.com/channels/${hook.guildId}/${hook.channelId}`;
 const hookLabel = hook => `${hook.alias || hook.name} · 频道 …${hook.channelId.slice(-5)}${hook.id.startsWith('legacy:') ? ' · 旧设置' : ''}`;
-const roleName = folder => folder.slice(folderPrefix.length) || '未命名角色';
+
+function currentChatRole() {
+    const context = globalThis.SillyTavern.getContext();
+    if (context.groupId) return '';
+    const name = globalThis.TavernHelper?.getCurrentCharacterName?.();
+    // The standalone extension also runs in installations without Tavern Helper.
+    return name ?? context.characters?.[context.characterId]?.name ?? '';
+}
 
 async function request(path, { method = 'GET', data, signal } = {}) {
     const headers = globalThis.SillyTavern.getContext().getRequestHeaders();
@@ -277,6 +284,7 @@ export async function mount() {
     let previewImages = [];
     let previewIndex = -1;
     let swipeStart;
+    let manualPostTitle = '';
 
     function visibleImages() {
         const folder = refs.folders.value;
@@ -327,8 +335,9 @@ export async function mount() {
 
     function renderTargets(preferred = refs.targets.value) {
         const targetOptions = state.targets.map(target => [target.id, target.label]);
-        if (state.targets.some(target => target.folder)) targetOptions.unshift([autoTarget, '按角色分发']);
+        if (state.groups.some(folder => matchingTarget(state.targets, folder))) targetOptions.unshift([autoTarget, '按角色分发']);
         if (!targetOptions.length) targetOptions.push(['', '请先添加帖子']);
+        else if (preferred === '') targetOptions.unshift(['', '请选择目标帖子']);
         setOptions(refs.targets, targetOptions, preferred);
         refs.targets.disabled = state.sending || !state.targets.length;
         refs.targetField.hidden = !state.targets.length;
@@ -340,7 +349,8 @@ export async function mount() {
         refs.targetLinks.hidden = !target;
         if (target) refs.targetLink.href = threadLink(target);
         refs.targetHint.textContent = target ? (target.folder ? `自动分发角色 · ${roleName(target.folder)}` : '已选图片会发到这个帖子的回复区。')
-            : refs.targets.value === autoTarget ? '每张图会按图库角色发到对应帖子。'
+            : refs.targets.value === autoTarget ? '按角色绑定或同名备注选择对应帖子。'
+                : refs.folders.value && state.targets.length ? '给当前角色手动选一个目标帖子。'
                 : browserHooks().length ? '新建帖子，或添加一个已有的 Discord 帖子。' : '先保存论坛频道的 Webhook，再新建或添加帖子。';
         actions.review.disabled = !state.selected.size || !refs.targets.value || state.sending || state.loading || state.checking;
     }
@@ -538,7 +548,7 @@ export async function mount() {
         showPreviewImage();
     }
 
-    async function refresh() {
+    async function refresh({ followChat = false } = {}) {
         if (state.loading || state.sending || state.checking) return;
         state.loading = true;
         for (const action of ['refresh', 'add', 'edit', 'webhooks', 'import', 'new-post', 'sync']) actions[action].disabled = true;
@@ -549,6 +559,7 @@ export async function mount() {
             return delivery.getSettings();
         };
         const [gallery, settings] = await Promise.allSettled([fetchGallery(), getSettings()]);
+        let preferred = refs.targets.value || (refs.folders.value ? '' : undefined);
         state.loading = false;
         actions.refresh.disabled = false;
         for (const action of ['add', 'edit', 'webhooks', 'sync']) actions[action].disabled = settings.status === 'rejected';
@@ -557,7 +568,15 @@ export async function mount() {
             state.images = images;
             state.groups = groups;
             state.galleryIssue = failed ? `${failed} 个目录读取失败` : '';
-            setOptions(refs.folders, [['', '全部角色'], ...groups.map(folder => [folder, roleName(folder)])], refs.folders.value);
+            const chatRole = followChat ? currentChatRole() : '';
+            const currentFolder = chatRole ? matchingFolder(groups, chatRole) : refs.folders.value;
+            if (chatRole && currentFolder !== refs.folders.value) {
+                refs.search.value = '';
+                state.limit = pageSize;
+                state.anchor = '';
+            }
+            setOptions(refs.folders, [['', '全部角色'], ...groups.map(folder => [folder, roleName(folder)])], currentFolder);
+            if (chatRole) preferred = currentFolder ? null : '';
             galleryRolePicker.sync();
             if (!failed) {
                 const available = new Set(images.map(image => image.src));
@@ -574,7 +593,7 @@ export async function mount() {
         syncPostActions();
         showMessage(refs.notice, state.settingsIssue || settings.value?.syncWarning, 'warning');
         renderGallery();
-        renderTargets();
+        renderTargets(preferred === null ? matchingTarget(state.targets, refs.folders.value)?.id ?? '' : preferred ?? (state.targets[0]?.id ?? ''));
         renderSelection();
     }
 
@@ -772,6 +791,35 @@ export async function mount() {
         newPostFields.retryPending.checked = false;
     }
 
+    function newPostAttachments() {
+        const count = Number(newPostFields.imageCount.value);
+        const images = [];
+        for (const image of state.selected.values()) {
+            if (images.length === count) break;
+            images.push(image);
+        }
+        return images;
+    }
+
+    function syncPostTitle() {
+        const checkbox = newPostFields.useRoleTitle;
+        const images = newPostAttachments();
+        const role = attachedRole(images);
+        if (!role && checkbox.checked) {
+            checkbox.checked = false;
+            newPostFields.title.value = manualPostTitle;
+            resetNewPostRetry();
+        }
+        refs.newPostRoleTitle.hidden = !images.length;
+        checkbox.disabled = !role;
+        refs.newPostRoleTitleHint.textContent = role ? role : '首楼图片需来自同一个角色。';
+        newPostFields.title.readOnly = checkbox.checked;
+        if (checkbox.checked && newPostFields.title.value !== role) {
+            newPostFields.title.value = role;
+            resetNewPostRetry();
+        }
+    }
+
     function syncNewPostImages() {
         const attachCount = Number(newPostFields.imageCount.value);
         newPostFields.content.required = !attachCount;
@@ -781,11 +829,13 @@ export async function mount() {
             ? remaining ? `剩余 ${remaining} 张仍保留在选择中，可以在建帖后发到回复区。` : ''
             : '可先从图库选图，再把图片附在首楼。';
         refs.newPostImagesHelp.hidden = !refs.newPostImagesHelp.textContent;
+        syncPostTitle();
     }
 
     function openNewPost() {
         if (state.loading || state.sending || state.checking || !delivery || !browserHooks().length) return;
         refs.newPostForm.reset();
+        manualPostTitle = '';
         const preferred = state.targets.find(target => target.id === refs.targets.value)?.webhookId;
         setOptions(newPostFields.webhookId, browserHooks().map(hook => [hook.id, hookLabel(hook)]), preferred);
         syncNewPostChannel();
@@ -804,12 +854,7 @@ export async function mount() {
     function submitNewPost(event) {
         event.preventDefault();
         if (refs.newPostSubmit.hidden || refs.newPostSubmit.disabled) return;
-        const images = [];
-        const count = Number(newPostFields.imageCount.value);
-        for (const image of state.selected.values()) {
-            if (images.length === count) break;
-            images.push(image);
-        }
+        const images = newPostAttachments();
         const { webhookId, title, content, tags, stripMetadata, retryPending } = newPostFields;
         const data = { webhookId: webhookId.value, title: title.value, content: content.value, tags: tags.value,
             stripMetadata: stripMetadata.checked, retryPending: retryPending.checked,
@@ -907,6 +952,10 @@ export async function mount() {
             return item;
         }));
         refs.confirmText.textContent = retry ? '如果已在帖子里看到这张图，请返回。确认帖子里没有这张图后，可以重试。' : '下面的图片会作为回复发到对应的 Discord 帖子。';
+        if (!retry && refs.targets.value !== autoTarget && refs.folders.value) {
+            const other = items.filter(item => item.image.folder !== refs.folders.value).length;
+            if (other) refs.confirmText.textContent += ` 已选图里有 ${other} 张来自其他角色，也会发到同一个帖子。`;
+        }
         refs.confirmButton.textContent = retry ? '确认重试' : `上传 ${items.length} 张`;
         refs.deliveryMode.hidden = retry || items.length < 2;
         refs.batchHint.hidden = !usesBatchMode();
@@ -923,9 +972,9 @@ export async function mount() {
 
     function planned(images = [...state.selected.values()]) {
         const chosen = refs.targets.value;
+        const target = state.targets.find(item => item.id === chosen);
         return images.map(image => {
-            const matches = state.targets.filter(target => chosen === autoTarget ? target.folder === image.folder : target.id === chosen);
-            return { image, target: matches.length === 1 ? matches[0] : null };
+            return { image, target: chosen === autoTarget ? matchingTarget(state.targets, image.folder) : target };
         });
     }
 
@@ -1030,7 +1079,7 @@ export async function mount() {
         }
     }
 
-    actions.refresh.addEventListener('click', refresh);
+    actions.refresh.addEventListener('click', () => refresh());
     actions.webhooks.addEventListener('click', openWebhookManager);
     actions.import.addEventListener('click', openImport);
     actions['new-post'].addEventListener('click', openNewPost);
@@ -1060,11 +1109,20 @@ export async function mount() {
     refs.newPostForm.addEventListener('submit', submitNewPost);
     newPostFields.webhookId.addEventListener('change', syncNewPostChannel);
     newPostFields.imageCount.addEventListener('change', syncNewPostImages);
+    newPostFields.useRoleTitle.addEventListener('change', () => {
+        if (newPostFields.useRoleTitle.checked) manualPostTitle = newPostFields.title.value;
+        else newPostFields.title.value = manualPostTitle;
+        resetNewPostRetry();
+        syncPostTitle();
+    });
     newPostFields.title.addEventListener('input', resetNewPostRetry);
     refs.targets.addEventListener('change', syncTarget);
     for (const [element, event] of [[refs.search, 'input'], [refs.folders, 'change']]) {
         element.addEventListener(event, () => { state.anchor = ''; state.limit = pageSize; renderGallery(); renderSelection(); });
     }
+    refs.folders.addEventListener('change', () => {
+        if (refs.folders.value) renderTargets(matchingTarget(state.targets, refs.folders.value)?.id ?? '');
+    });
     actions.clear.addEventListener('click', () => { state.anchor = ''; state.selected.clear(); renderSelection(); });
     actions.more.addEventListener('click', () => { state.limit += pageSize; renderGallery(); renderSelection(); });
     actions['select-all'].addEventListener('click', () => selectAll(false));
@@ -1087,17 +1145,19 @@ export async function mount() {
         event.preventDefault();
         movePreview(event.key === 'ArrowLeft' ? -1 : 1);
     });
-    refs.previewImage.addEventListener('pointerdown', event => {
-        if (event.pointerType === 'touch' && event.isPrimary) swipeStart = { id: event.pointerId, x: event.clientX, y: event.clientY };
-    });
-    refs.previewImage.addEventListener('pointercancel', () => { swipeStart = undefined; });
-    refs.previewImage.addEventListener('pointerup', event => {
-        if (event.pointerId !== swipeStart?.id) return;
-        const dx = event.clientX - swipeStart.x;
-        const dy = event.clientY - swipeStart.y;
+    refs.previewImage.addEventListener('touchstart', event => {
+        const touch = event.touches.length === 1 ? event.touches[0] : null;
+        swipeStart = touch ? { id: touch.identifier, x: touch.clientX, y: touch.clientY } : undefined;
+    }, { passive: true });
+    refs.previewImage.addEventListener('touchcancel', () => { swipeStart = undefined; });
+    refs.previewImage.addEventListener('touchend', event => {
+        const touch = Array.from(event.changedTouches).find(item => item.identifier === swipeStart?.id);
+        if (!touch) return;
+        const dx = touch.clientX - swipeStart.x;
+        const dy = touch.clientY - swipeStart.y;
         swipeStart = undefined;
         if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) movePreview(dx < 0 ? 1 : -1);
-    });
+    }, { passive: true });
     dialogs.preview.addEventListener('close', () => {
         if (dialogs.preview.open) return;
         previewImages = [];
@@ -1114,14 +1174,22 @@ export async function mount() {
     function attachLauncher() {
         const menu = document.querySelector('#extensionsMenu');
         if (!menu) return false;
-        const launch = make('button', 'bd-launch list-group-item flex-container flexGap5 interactable');
-        launch.type = 'button';
-        launch.append(icon('paper-plane'), make('span', '', '柏宝绘 · 图库投递'));
+        const launch = make('div', 'bd-launch flex-container flexGap5');
+        launch.setAttribute('role', 'button');
+        launch.tabIndex = 0;
+        const plane = icon('paper-plane');
+        plane.classList.add('extensionsMenuExtensionButton');
+        launch.append(plane, make('span', '', '柏宝绘 · 图库投递'));
         launch.addEventListener('click', () => {
             if (main.open) return;
             main.showModal();
             main.querySelector('h1').focus();
-            if (!state.sending) void refresh();
+            if (!state.sending) void refresh({ followChat: true });
+        });
+        launch.addEventListener('keydown', event => {
+            if (event.key !== 'Enter' && event.key !== ' ') return;
+            event.preventDefault();
+            if (!event.repeat) launch.click();
         });
         menu.append(launch);
         return true;
