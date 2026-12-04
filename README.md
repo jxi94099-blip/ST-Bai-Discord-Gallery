@@ -23,14 +23,28 @@ https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery
 npx --yes --ignore-scripts --package=https://codeload.github.com/jxi94099-blip/ST-Bai-Discord-Gallery/tar.gz/refs/heads/main bai-discord-install .
 ```
 
-重启酒馆后，用 **HTTPS** 打开云酒馆，在扩展列表更新到 2.5.0 或更高版本，再点「发送网络」。如果测试失败，检查酒馆进程所在环境到 `discord.com:443` 的网络。
+重启酒馆后，用 **HTTPS** 打开云酒馆，在扩展列表更新到 2.6.0 或更高版本，再点「发送网络」。如果测试失败，检查酒馆进程所在环境到 `discord.com:443` 的网络。
+
+### 管理员转发
+
+管理员转发沿用现有酒馆地址和端口，支持 HTTP。管理员在 VPS 的酒馆根目录运行下面一条命令。按提示填写酒馆账号 ID（单人酒馆直接回车）、帖子备注、Discord 帖子链接和 Webhook。输入 Webhook 时终端不会显示内容。
+
+```sh
+npx --yes --ignore-scripts --package=https://codeload.github.com/jxi94099-blip/ST-Bai-Discord-Gallery/tar.gz/refs/heads/main bai-discord-install . --managed
+```
+
+第一次安装或升级服务端后重启酒馆。用户更新扩展后选「图库投递 → 发送网络 → 管理员转发」，即可选管理员给该账号开放的帖子。用户只需在酒馆登录和选图。此模式可以逐张发送或合并成一条评论，也支持无损清理生图参数和核对已上传图片。管理员转发的上传记录随酒馆账号共享。
+
+安装命令一次添加一个目标。同一账号、同一帖子再次录入会更新备注和 Webhook。已有服务端只需录入新目标时，保存后刷新即可。管理员可在 VPS 的 `plugins/bai-discord/data/managed-targets.json` 删除对应条目以收回权限。此模式只允许回复已开放的帖子。自建帖子和自行维护 Webhook 可切回原有发送方式。
+
+此模式把 Webhook 保存在 VPS。若酒馆可从公网访问，请保留现有登录或访问保护。HTTP 入口本身仍是明文连接。
 
 <details>
 <summary>Docker、其他配置路径和手动安装</summary>
 
 Docker 使用官方配置时，在容器内以运行酒馆的账号执行同一条命令，再重启容器。`/home/node/app/plugins` 需要挂载到持久目录。安装器会跟随官方镜像的 `config.yaml` 链接修改挂载中的配置。使用自定义 `--configPath` 时，把该配置文件路径附在命令末尾。
 
-也可以使用 [VPS 服务端 ZIP](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-vps-2.5.0.zip?raw=true)。将包内的 `bai-discord` 目录放进酒馆根目录的 `plugins`，在酒馆配置里设置 `enableServerPlugins: true`，再重启。已有同名插件时，用包内的程序文件覆盖，保留 `data`。
+也可以使用 [VPS 服务端 ZIP](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-vps-2.6.0.zip?raw=true)。将包内的 `bai-discord` 目录放进酒馆根目录的 `plugins`，在酒馆配置里设置 `enableServerPlugins: true`，再重启。已有同名插件时，用包内的程序文件覆盖，保留 `data`。配置管理员转发时，请使用上方的安装命令。
 
 </details>
 
@@ -85,4 +99,4 @@ VPS 模式下，浏览器通过当前酒馆站点把 Webhook 凭据交给转发�
 
 旧的待确认图片会跳过，队列继续发送其余图片。若已在 Discord 核对这些图片尚未发出，可以在「发送记录」单张重试，或点「核对后重试 N 张」统一重试。
 
-[2.5.0 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.5.0.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)
+[2.6.0 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.6.0.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)

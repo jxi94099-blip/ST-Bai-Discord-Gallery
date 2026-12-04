@@ -6,6 +6,7 @@ const { homedir } = require('node:os');
 const { randomUUID } = require('node:crypto');
 const { dirname, join, resolve } = require('node:path');
 const { createInterface } = require('node:readline/promises');
+const { Writable } = require('node:stream');
 
 function isTavernRoot(directory) {
     try {
@@ -71,11 +72,67 @@ function writeAtomically(path, bytes, mode) {
     }
 }
 
+async function configureManagedTarget(plugin) {
+    const { parseManagedTarget } = await import('./server/bai-discord/index.mjs');
+    let hidden = false;
+    const output = new Writable({
+        write(chunk, encoding, done) {
+            if (hidden) done();
+            else process.stdout.write(chunk, encoding, done);
+        },
+    });
+    const terminal = createInterface({ input: process.stdin, output, terminal: Boolean(process.stdin.isTTY) });
+    const lines = process.stdin.isTTY ? null : terminal[Symbol.asyncIterator]();
+    const ask = async prompt => {
+        process.stdout.write(prompt);
+        const answer = lines ? (await lines.next()).value : await terminal.question('');
+        if (answer === undefined) throw new Error('管理员转发设置未完成。');
+        return answer.trim();
+    };
+    let entry;
+    try {
+        const account = await ask('酒馆账号 ID（单人酒馆直接回车） ') || 'default-user';
+        const label = await ask('帖子备注 ');
+        const link = await ask('Discord 帖子链接 ');
+        hidden = true;
+        const webhookUrl = await ask('Discord Webhook URL（输入时隐藏） ');
+        entry = { account, label, link, webhookUrl };
+    } finally {
+        terminal.close();
+        if (hidden) process.stdout.write('\n');
+    }
+    const selected = parseManagedTarget(entry);
+    const directory = join(plugin, 'data');
+    const file = join(directory, 'managed-targets.json');
+    const previous = existsSync(file) ? readFileSync(file, 'utf8') : null;
+    let entries;
+    try {
+        entries = JSON.parse(previous ?? '[]');
+        if (!Array.isArray(entries)) throw new TypeError();
+    } catch {
+        throw new Error('管理员转发配置格式无效，请检查 VPS 上的 managed-targets.json。');
+    }
+    const index = entries.findIndex(item => {
+        const existing = parseManagedTarget(item);
+        return existing.account === selected.account && existing.target.threadId === selected.target.threadId;
+    });
+    if (index < 0) entries.push(entry);
+    else entries[index] = entry;
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    if ((existsSync(file) ? readFileSync(file, 'utf8') : null) !== previous) {
+        throw new Error('管理员转发配置已被另一个进程修改，请重新运行安装命令。');
+    }
+    writeAtomically(file, JSON.stringify(entries, null, 2) + '\n', 0o600);
+    console.log(`已为 ${selected.account} 开放帖子「${selected.target.label}」。`);
+}
+
 async function main() {
-    const selected = await selectRoot(process.argv[2]);
+    const args = process.argv.slice(2);
+    const managed = args.includes('--managed');
+    const [rootArgument, configArgument] = args.filter(arg => arg !== '--managed');
+    const selected = await selectRoot(rootArgument);
     if (!isTavernRoot(selected)) throw new Error(`这个目录不是 SillyTavern 根目录：${selected}`);
     const root = realpathSync(selected);
-    const configArgument = process.argv[3];
     const standardConfig = resolve(root, configArgument ?? 'config.yaml');
     const existingConfig = existsSync(standardConfig);
     if (configArgument !== undefined && !existingConfig) throw new Error(`找不到酒馆配置文件：${standardConfig}`);
@@ -103,6 +160,7 @@ async function main() {
         }
         writeAtomically(config, newConfig, mode);
     }
+    if (managed) await configureManagedTarget(plugin);
     console.log(`图库投递服务端已安装到 ${plugin}`);
     console.log('重启 SillyTavern 后，在酒馆魔法棒菜单打开「柏宝绘 · 图库投递」。');
 }

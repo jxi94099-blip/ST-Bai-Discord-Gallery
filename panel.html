@@ -176,8 +176,9 @@
     <label class="bd-field">此设备的发送方式<select name="mode">
       <option value="browser">浏览器直连</option>
       <option value="vps">经 VPS 发送</option>
+      <option value="managed">管理员转发</option>
     </select></label>
-    <p class="bd-muted">如果浏览器连不上 Discord，可通过已部署转发的云酒馆发送。继续使用已保存的帖子和 Webhook。</p>
+    <p class="bd-muted">经 VPS 发送使用你保存的帖子和 Webhook，需要 HTTPS。管理员转发使用管理员开放的帖子，可以沿用当前酒馆地址。</p>
     <a href="https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery#vps" target="_blank" rel="noopener noreferrer">VPS 部署说明</a>
     <p class="bd-notice" data-ref="networkStatus" role="status" hidden></p>
     <div class="bd-form-actions"><button type="submit" class="bd-button bd-primary">保存发送方式</button></div>

@@ -94,6 +94,95 @@ test('VPS mode reuses browser settings, sends validated files and shares dedupli
     assert.ok(!JSON.stringify(checked).includes(token));
 });
 
+test('managed relay exposes only assigned targets and reuses receipts across devices without sending their secrets', async t => {
+    const directory = await mkdtemp(fileURLToPath(new URL('./.managed-fixture-', import.meta.url)));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const folder = '柏宝绘_角色';
+    const fileName = '图库.png';
+    const directories = { root: join(directory, 'alice'), userImages: join(directory, 'alice', 'images') };
+    const storageDirectory = join(directory, 'private');
+    const managedFile = join(storageDirectory, 'managed-targets.json');
+    const user = { directories, profile: { handle: 'alice' } };
+    const denied = { directories: { ...directories, root: join(directory, 'bob') }, profile: { handle: 'bob' } };
+    const webhookUrl = `https://discord.com/api/v10/webhooks/${ids.hook}/${token}`;
+    const targetId = `managed:${ids.thread}`;
+    await mkdir(join(directories.userImages, folder), { recursive: true });
+    await mkdir(storageDirectory);
+    await writeFile(join(directories.userImages, folder, fileName), png);
+    await writeFile(join(directories.userImages, folder, '另一张.png'), red);
+    await writeFile(managedFile, JSON.stringify([{
+        account: 'alice', label: '角色', link: `https://discord.com/channels/${ids.guild}/${ids.thread}`, webhookUrl,
+    }]));
+    const routes = new Map();
+    const router = Object.fromEntries(['get', 'post', 'delete'].map(method => [method, (path, fn) => routes.set(method + ' ' + path, fn)]));
+    const requests = [];
+    const posts = [];
+    await init(router, {
+        storageDirectory,
+        async fetchDiscord(url, options) {
+            const parsed = new URL(url);
+            assert.equal(parsed.origin + parsed.pathname, webhookUrl);
+            assert.equal(parsed.searchParams.get('thread_id'), ids.thread);
+            assert.equal(options.redirect, 'error');
+            assert.equal(options.method, 'POST');
+            assert.deepEqual(JSON.parse(options.body.get('payload_json')).allowed_mentions, { parse: [] });
+            posts.push([...options.body.keys()].filter(key => key.startsWith('files')));
+            return Response.json({ id: ids.message, channel_id: ids.thread });
+        },
+    });
+    async function relayRequest(path, { method, data, redirect }, actor = user) {
+        assert.equal(redirect, 'error');
+        assert.ok(path.startsWith('/api/plugins/bai-discord/managed/'));
+        const entry = await routes.get(method.toLowerCase() + ' ' + path.replace('/api/plugins/bai-discord', ''));
+        let status = 200;
+        let result;
+        await entry({ user: actor, body: data }, { set() {}, status(value) { status = value; return this; }, json(value) { result = value; return this; } });
+        assert.ok(!JSON.stringify({ data, result }).includes(token));
+        requests.push({ path, data });
+        if (status >= 400) throw Object.assign(new Error(result.error), { status, code: result.code });
+        return result;
+    }
+    const directKey = 'bai-discord/browser-v2/alice';
+    const localConfig = JSON.stringify({ targets: [{ id: 'saved', label: '原目标' }], webhooks: {}, receipts: {} });
+    const device = (actor, values = new Map()) => createBrowserDelivery({
+        account: 'alice',
+        storage: { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) },
+        relayRequest: (path, options) => relayRequest(path, options, actor),
+        fetchGallery: async () => assert.fail('managed mode must read gallery files on the VPS'),
+        fetchDiscord: async () => assert.fail('managed mode must not contact Discord from the browser'),
+    });
+    const values = new Map([[directKey, localConfig]]);
+    const first = device(user, values);
+    const second = device(user);
+    const other = device(denied);
+    const body = { targetId, threadId: ids.thread, folder, fileName };
+    await assert.rejects(other.setNetworkMode('managed'), { status: 403 });
+    assert.equal(other.getNetworkMode(), 'browser');
+    for (const instance of [first, second]) await instance.setNetworkMode('managed');
+    assert.equal(device(user, values).getNetworkMode(), 'managed');
+    const settings = await first.getSettings();
+    assert.deepEqual(settings.targets, [{id: targetId, guildId: ids.guild, threadId: ids.thread, label: '角色', folder: ''}]);
+    assert.deepEqual(settings.webhooks, []);
+    await assert.rejects(first.send({ ...body, threadId: ids.other }), { status: 409 });
+    await assert.rejects(relayRequest('/api/plugins/bai-discord/managed/send', { method: 'POST', redirect: 'error', data: body }, denied), { status: 409 });
+    await assert.rejects(relayRequest('/api/plugins/bai-discord/managed/settings', { method: 'GET', redirect: 'error' }, {}), { status: 401 });
+    assert.equal(posts.length, 0);
+    assert.equal((await first.send({ ...body, webhook: { token } })).status, 'sent');
+    assert.equal((await second.send(body)).status, 'duplicate');
+    const uploaded = await second.findUploaded([{image: { folder, fileName, src: 'photo' }, target: settings.targets[0]}]);
+    assert.deepEqual([...uploaded.uploaded], ['photo']);
+    const results = await second.sendBatch({ ...body, images: [{ folder, fileName }, { folder, fileName: '另一张.png' }] });
+    assert.deepEqual(results.results.map(result => result.status), ['duplicate', 'sent']);
+    assert.equal(posts.length, 2);
+    await writeFile(managedFile, '[]');
+    await assert.rejects(second.send(body), { status: 409 });
+    assert.equal(posts.length, 2);
+    assert.ok(requests.every(({ data }) => data?.webhook === undefined));
+    await first.setNetworkMode('browser');
+    assert.equal((await first.getSettings()).targets[0].label, '原目标');
+    assert.equal(values.get(directKey), localConfig);
+});
+
 test('sends individual and grouped replies, persists receipts, and safely splits rejected batches', async t => {
     const directory = await mkdtemp(fileURLToPath(new URL('./.fixture-', import.meta.url)));
     t.after(() => rm(directory, { recursive: true, force: true }));

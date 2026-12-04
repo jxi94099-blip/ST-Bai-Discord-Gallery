@@ -46,6 +46,7 @@ async function openDelivery() {
     const unwrap = id => isLegacy(id) ? id.slice(prefix.length) : id;
     const combined = async (settings, selectedId) => {
         settings ??= await browser.getSettings();
+        if (browser.getNetworkMode() === 'managed') return settings;
         return {
             ...settings,
             selectedId: selectedId ?? settings.selectedId,
@@ -60,6 +61,7 @@ async function openDelivery() {
     return {
         ...browser,
         async getSettings() {
+            if (browser.getNetworkMode() === 'managed') return browser.getSettings();
             previous = await getSettings(AbortSignal.timeout(2_000)).catch(() => previous);
             return combined();
         },
@@ -337,7 +339,7 @@ export async function mount() {
     function renderTargets(preferred = refs.targets.value) {
         const targetOptions = state.targets.map(target => [target.id, target.label]);
         if (state.groups.some(folder => matchingTarget(state.targets, folder))) targetOptions.unshift([autoTarget, '按角色分发']);
-        if (!targetOptions.length) targetOptions.push(['', '请先添加帖子']);
+        if (!targetOptions.length) targetOptions.push(['', delivery?.getNetworkMode() === 'managed' ? '没有开放的目标帖子' : '请先添加帖子']);
         else if (preferred === '') targetOptions.unshift(['', '请选择目标帖子']);
         setOptions(refs.targets, targetOptions, preferred);
         refs.targets.disabled = state.sending || !state.targets.length;
@@ -352,7 +354,8 @@ export async function mount() {
         refs.targetHint.textContent = target ? (target.folder ? `自动分发角色 · ${roleName(target.folder)}` : '已选图片会发到这个帖子的回复区。')
             : refs.targets.value === autoTarget ? '按角色绑定或同名备注选择对应帖子。'
                 : refs.folders.value && state.targets.length ? '给当前角色手动选一个目标帖子。'
-                : browserHooks().length ? '新建帖子，或添加一个已有的 Discord 帖子。' : '先保存论坛频道的 Webhook，再新建或添加帖子。';
+                : delivery?.getNetworkMode() === 'managed' ? '从管理员开放的帖子中选择。'
+                    : browserHooks().length ? '新建帖子，或添加一个已有的 Discord 帖子。' : '先保存论坛频道的 Webhook，再新建或添加帖子。';
         actions.review.disabled = !state.selected.size || !refs.targets.value || state.sending || state.loading || state.checking;
     }
 
@@ -549,7 +552,7 @@ export async function mount() {
         showPreviewImage();
     }
 
-    async function refresh({ followChat = false } = {}) {
+    async function refresh({ followChat = false, settingsOnly = false } = {}) {
         if (state.loading || state.sending || state.checking) return;
         state.loading = true;
         for (const action of ['refresh', 'add', 'edit', 'webhooks', 'import', 'new-post', 'sync', 'network']) actions[action].disabled = true;
@@ -559,12 +562,13 @@ export async function mount() {
             delivery ??= await openDelivery();
             return delivery.getSettings();
         };
-        const [gallery, settings] = await Promise.allSettled([fetchGallery(), getSettings()]);
-        let preferred = refs.targets.value || (refs.folders.value ? '' : undefined);
+        const [gallery, settings] = await Promise.allSettled([settingsOnly ? null : fetchGallery(), getSettings()]);
+        let preferred = settingsOnly ? (refs.folders.value ? null : undefined) : refs.targets.value || (refs.folders.value ? '' : undefined);
         state.loading = false;
         actions.refresh.disabled = false;
-        for (const action of ['add', 'edit', 'webhooks', 'sync', 'network']) actions[action].disabled = settings.status === 'rejected';
-        if (gallery.status === 'fulfilled') {
+        for (const action of ['add', 'edit', 'webhooks', 'sync']) actions[action].disabled = settings.status === 'rejected';
+        actions.network.disabled = !delivery;
+        if (gallery.status === 'fulfilled' && gallery.value) {
             const { images, groups, failed } = gallery.value;
             state.images = images;
             state.groups = groups;
@@ -583,14 +587,20 @@ export async function mount() {
                 const available = new Set(images.map(image => image.src));
                 for (const key of state.selected.keys()) if (!available.has(key)) state.selected.delete(key);
             }
-        } else {
+        } else if (gallery.status === 'rejected') {
             state.galleryIssue = niceError(gallery.reason);
         }
         if (settings.status === 'fulfilled') {
             state.targets = settings.value.targets;
             state.webhooks = settings.value.webhooks;
             state.settingsIssue = '';
-        } else state.settingsIssue = niceError(settings.reason);
+        } else {
+            state.settingsIssue = niceError(settings.reason);
+            if (delivery?.getNetworkMode() === 'managed' || settingsOnly) {
+                state.targets = [];
+                state.webhooks = [];
+            }
+        }
         syncPostActions();
         showMessage(refs.notice, state.settingsIssue || settings.value?.syncWarning, 'warning');
         renderGallery();
@@ -672,6 +682,8 @@ export async function mount() {
     }
 
     function syncPostActions() {
+        const managed = delivery?.getNetworkMode() === 'managed';
+        for (const action of ['add', 'edit', 'webhooks', 'import', 'new-post', 'sync']) actions[action].hidden = managed;
         actions.import.disabled = actions['new-post'].disabled = state.sending || Boolean(state.settingsIssue) || !browserHooks().length;
     }
 
@@ -761,11 +773,21 @@ export async function mount() {
     function submitNetwork(event) {
         event.preventDefault();
         const mode = refs.networkForm.elements.mode.value;
-        const checking = mode === 'vps' ? '正在检查 VPS 能否访问 Discord…' : '正在保存…';
+        const previous = delivery.getNetworkMode();
+        const checking = mode === 'managed' ? '正在读取管理员开放的帖子…'
+            : mode === 'vps' ? '正在检查 VPS 能否访问 Discord…' : '正在保存…';
         return handleConfig(refs.networkForm, actions['close-network'], refs.networkStatus, checking, async () => {
             await delivery.setNetworkMode(mode);
             dialogs.network.close();
-            showMessage(refs.notice, mode === 'vps' ? '已切换为经 VPS 发送。' : '已切换为浏览器直连。', 'success');
+            if ((previous === 'managed') !== (mode === 'managed')) {
+                state.results = [];
+                renderResults();
+                await refresh({ settingsOnly: true });
+            }
+            if (!state.settingsIssue) {
+                const label = refs.networkForm.elements.mode.selectedOptions[0].textContent;
+                showMessage(refs.notice, `已切换为${label}。`, 'success');
+            }
         });
     }
 

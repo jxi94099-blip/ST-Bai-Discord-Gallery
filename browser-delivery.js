@@ -16,6 +16,7 @@ const maxBatchBytes = 25 * 1024 * 1024 - 32 * 1024;
 const discordHosts = new Set(['discord.com', 'www.discord.com', 'discordapp.com', 'ptb.discord.com', 'canary.discord.com']);
 const apiBase = 'https://discord.com/api/v10/webhooks';
 const relayApi = '/api/plugins/bai-discord/relay';
+const managedApi = '/api/plugins/bai-discord/managed';
 const folderPrefix = '柏宝绘_';
 
 function canUseVps() {
@@ -489,10 +490,27 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
     const key = namespace + String(account);
     const receiptKey = `${key}/unsynced-receipts`;
     const routeKey = `${key}/network`;
-    let mode = storage.getItem(routeKey) === 'vps' ? 'vps' : 'browser';
+    const initialMode = storage.getItem(routeKey);
+    let mode = ['vps', 'managed'].includes(initialMode) ? initialMode : 'browser';
+    const managedRequest = (path, data) => relayRequest(managedApi + path, {
+        method: data === undefined ? 'GET' : 'POST', data, redirect: 'error',
+        signal: AbortSignal.timeout(path.startsWith('/send') ? 170_000 : path === '/check' ? 65_000 : 8_000),
+    });
+    async function managedSettings() {
+        const settings = await managedRequest('/settings').catch(error => {
+            if ([401, 403, 503].includes(error.status)) throw error;
+            return null;
+        });
+        if (settings?.version !== 1 || !Array.isArray(settings.targets)) {
+            throw new RequestError(503, '当前酒馆未启用管理员转发，请联系管理员。');
+        }
+        if (!settings.targets.length) throw new RequestError(403, '管理员还没有为这个酒馆账号开放目标帖子。');
+        return settings;
+    }
     const direct = fetchDiscord;
     fetchDiscord = async (url, options, data) => {
         if (mode === 'browser') return direct(url, options);
+        if (mode === 'managed') throw new RequestError(400, '管理员转发只支持向已开放的帖子上传。', 'relay-not-sent');
         if (!canUseVps()) throw new RequestError(400, '请用 HTTPS 打开云酒馆后再使用 VPS 发送。', 'relay-not-sent');
         let response;
         try {
@@ -659,7 +677,8 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
     return {
         getNetworkMode: () => mode,
         async setNetworkMode(value) {
-            if (value !== 'browser' && value !== 'vps') throw new RequestError(400, '请选择发送网络。');
+            if (!['browser', 'vps', 'managed'].includes(value)) throw new RequestError(400, '请选择发送网络。');
+            if (value === 'managed') await managedSettings();
             if (value === 'vps') {
                 if (!canUseVps()) throw new RequestError(400, '请用 HTTPS 打开云酒馆后再使用 VPS 发送。');
                 const status = await relayRequest?.(`${relayApi}/status`, { redirect: 'error', signal: AbortSignal.timeout(8_000) }).catch(() => null);
@@ -670,6 +689,7 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
             mode = value;
         },
         async getSettings() {
+            if (mode === 'managed') return managedSettings();
             try {
                 const update = await exclusive(syncedState);
                 if (!update) return publicSettings(read());
@@ -699,6 +719,24 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         importTargets: body => write(context => importTargets(context, body)),
         createPost: body => write(context => createPost(context, body, fetchGallery, fetchDiscord)),
         async findUploaded(items) {
+            if (mode === 'managed') {
+                const uploaded = new Set();
+                let unreadable = 0;
+                let unavailable = items.filter(item => !item.target).length;
+                const candidates = items.filter(item => item.target);
+                for (let offset = 0; offset < candidates.length; offset += 40) {
+                    const page = candidates.slice(offset, offset + 40);
+                    const images = page.map(({ image, target }) => ({ folder: image.folder, fileName: image.fileName, targetId: target.id }));
+                    const { results } = await managedRequest('/check', { images });
+                    if (!Array.isArray(results) || results.length !== page.length) throw new RequestError(502, '酒馆返回的上传记录不完整。');
+                    for (const [index, result] of results.entries()) {
+                        if (result === 'sent') uploaded.add(page[index].image.src);
+                        if (result === 'unreadable') unreadable++;
+                        if (result === 'unavailable') unavailable++;
+                    }
+                }
+                return { uploaded, unreadable, unavailable };
+            }
             const update = await cloud?.start();
             const state = update?.state ?? read();
             mergeReceipts(state, readReceipts());
@@ -724,6 +762,10 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         saveTarget: body => write(context => saveTarget(context, body, fetchDiscord)),
         deleteTarget: id => write(context => deleteTarget(context, id)),
         async send(body) {
+            if (mode === 'managed') {
+                const { targetId, threadId, retryPending, stripMetadata, folder, fileName } = body;
+                return managedRequest('/send', { targetId, threadId, retryPending, stripMetadata, folder, fileName });
+            }
             const [result] = await write(context => sendImages(context, body, [body], fetchGallery, fetchDiscord), body);
             if (result.error) throw new RequestError(result.httpStatus, result.error, result.code);
             return result;
@@ -732,6 +774,13 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
             const { images } = body;
             if (!Array.isArray(images) || !images.length) throw new RequestError(400, '请选择要一起发送的图片。');
             if (images.length > maxAttachments) throw splitBatchError();
+            if (mode === 'managed') {
+                const { targetId, threadId, retryPending, stripMetadata } = body;
+                return managedRequest('/send-batch', {
+                    targetId, threadId, retryPending, stripMetadata,
+                    images: images.map(({ folder, fileName }) => ({ folder, fileName })),
+                });
+            }
             return { results: await write(context => sendImages(context, body, images, fetchGallery, fetchDiscord), body) };
         },
     };

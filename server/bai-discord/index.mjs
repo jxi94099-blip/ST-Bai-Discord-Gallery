@@ -52,6 +52,13 @@ function parseWebhook(input) {
     return { id: parts[1], token: parts[2] };
 }
 
+export function parseManagedTarget(entry) {
+    const { account, label, link, webhookUrl } = entry ?? {};
+    if (typeof account !== 'string' || !/^[a-z0-9_-]{1,128}$/i.test(account)) throw new RequestError(400, '请填写有效的酒馆账号 ID。');
+    if (typeof label !== 'string' || !label.trim() || label.trim().length > 100) throw new RequestError(400, '请填写 1–100 字的帖子备注。');
+    return { account, target: { label: label.trim(), folder: '', ...parseThread(link) }, webhook: parseWebhook(webhookUrl) };
+}
+
 function publicSettings({ targets, webhooks }) {
     return {
         targets,
@@ -318,6 +325,73 @@ export async function init(router, {
     }, true);
     route('post', '/relay', context => relayWebhook(context, fetchDiscord), true);
 
+    async function managedSettings(request) {
+        const handle = request.user.profile?.handle;
+        if (typeof handle !== 'string') throw new RequestError(401, '请先登录酒馆。');
+        const source = await readFile(join(storageDirectory, 'managed-targets.json'), 'utf8').catch(error => {
+            if (error.code === 'ENOENT') return '[]';
+            throw error;
+        });
+        const targets = new Map();
+        const webhooks = {};
+        try {
+            const entries = JSON.parse(source);
+            if (!Array.isArray(entries)) throw new TypeError();
+            for (const entry of entries) {
+                if (entry?.account !== handle) continue;
+                const { target, webhook } = parseManagedTarget(entry);
+                const id = `managed:${target.threadId}`;
+                targets.set(id, { ...target, id, webhookId: id });
+                webhooks[id] = webhook;
+            }
+        } catch {
+            throw new RequestError(503, '管理员转发配置无法读取，请联系管理员。');
+        }
+        return { targets: [...targets.values()], webhooks };
+    }
+
+    async function managedContext(request) {
+        const state = await managedSettings(request);
+        const profile = createHash('sha256').update(request.user.directories.root).digest('hex');
+        const file = join(storageDirectory, `managed-${profile}.json`);
+        const stored = await loadState(file);
+        state.receipts = stored.receipts;
+        return { request, state, save: () => saveState(file, { receipts: state.receipts }) };
+    }
+
+    route('get', '/managed/settings', async ({ request }) => {
+        const { targets } = await managedSettings(request);
+        return { version: 1, targets: targets.map(({ webhookId, ...target }) => target), webhooks: [] };
+    }, true);
+
+    route('post', '/managed/check', async ({ request }) => {
+        const images = request.body?.images;
+        if (!Array.isArray(images) || images.length > 40) throw new RequestError(400, '每次最多核对 40 张图片。');
+        const { state } = await managedContext(request);
+        const threads = new Map(state.targets.map(target => [target.id, target.threadId]));
+        const sentThreads = new Set(Object.keys(state.receipts).filter(key => state.receipts[key].messageId).map(key => key.split(':', 1)[0]));
+        const results = [];
+        for (const reference of images) {
+            const threadId = threads.get(reference?.targetId);
+            if (!threadId) {
+                results.push('unavailable');
+                continue;
+            }
+            let result = 'new';
+            if (sentThreads.has(threadId)) {
+                try {
+                    const { bytes, mime } = await prepareImage(request.user.directories.userImages, reference, false);
+                    const sent = buffer => state.receipts[`${threadId}:${createHash('sha256').update(buffer).digest('hex')}`]?.messageId;
+                    result = sent(bytes) || sent(stripGenerationMetadata(bytes, mime)) ? 'sent' : 'new';
+                } catch {
+                    result = 'unreadable';
+                }
+            }
+            results.push(result);
+        }
+        return { results };
+    }, true);
+
     route('get', '/settings', ({ state }) => publicSettings(state));
 
     route('post', '/targets', async ({ request, state, save }) => {
@@ -423,16 +497,21 @@ export async function init(router, {
         return results;
     }
 
-    route('post', '/send', async context => {
+    async function sendOne(context) {
         const [result] = await sendImages(context, [context.request.body]);
         if (result.error) throw new RequestError(result.httpStatus, result.error, result.code);
         return result;
-    });
+    }
 
-    route('post', '/send-batch', async context => {
+    async function sendBatch(context) {
         const references = context.request.body?.images;
         if (!Array.isArray(references) || !references.length) throw new RequestError(400, '请选择要一起发送的图片。');
         if (references.length > maxAttachments) throw splitBatchError();
         return { results: await sendImages(context, references) };
-    });
+    }
+
+    route('post', '/send', sendOne);
+    route('post', '/send-batch', sendBatch);
+    route('post', '/managed/send', async ({ request }) => sendOne(await managedContext(request)), true);
+    route('post', '/managed/send-batch', async ({ request }) => sendBatch(await managedContext(request)), true);
 }
