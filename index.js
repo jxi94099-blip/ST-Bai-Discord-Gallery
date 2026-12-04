@@ -1,12 +1,12 @@
 import { connectBrowserDelivery, galleryImagePath } from './browser-delivery.js';
 import { attachedRole, explicitRoleTarget, galleryRoles, gallerySource, matchingRole, matchingRoleTarget, matchingTarget, previewFolder, roleName } from './role-routing.js';
 import { importStarmapChatImages, importStarmapFiles } from './starmap-gallery.js';
-import { addMarks, cancelDisabledCleanup, clearMarks, collectTrackedMarks, forgetCleanup, marksFor, planMarkedBatch, readyForCleanup, rememberSentForCleanup, removeTrackedRule, trackRole } from './marked-queues.js';
+import { addMarks, cancelDisabledCleanup, clearMarks, collectTrackedMarks, forgetCleanup, groupMarkedDestinations, markedDestination, markedDispatches, marksFor, pinMarkedRoutes, planMarkedBatch, readyForCleanup, rememberSentForCleanup, removeTrackedRule, roleDistributionTarget, trackRole } from './marked-queues.js';
 
 const legacyApi = '/api/plugins/bai-discord';
 const pageSize = 36;
 const maxAttachments = 10;
-const autoTarget = '@auto';
+const autoTarget = roleDistributionTarget.id;
 const threadLink = target => `https://discord.com/channels/${target.guildId}/${target.threadId}`;
 const forumLink = hook => `https://discord.com/channels/${hook.guildId}/${hook.channelId}`;
 const hookLabel = hook => `${hook.alias || hook.name} · 频道 …${hook.channelId.slice(-5)}${hook.id.startsWith('legacy:') ? ' · 旧设置' : ''}`;
@@ -1411,7 +1411,7 @@ export async function mount() {
     }
 
     function markedTarget() {
-        return availableMarkedTargets().find(target => target.id === markedFields.targetId.value);
+        return markedFields.targetId.value === autoTarget ? roleDistributionTarget : availableMarkedTargets().find(target => target.id === markedFields.targetId.value);
     }
 
     function markedQueue(queues, target) {
@@ -1423,6 +1423,9 @@ export async function mount() {
         const queue = markedQueue(state.marked, target);
         const role = markedFields.role.value;
         const count = queue?.images.length ?? 0;
+        const byRole = target?.id === autoTarget;
+        const visibleTargets = availableMarkedTargets();
+        const routes = byRole ? groupMarkedDestinations(visibleTargets, queue?.images ?? []) : null;
         const rules = (queue?.rules ?? []).map(rule => {
             const option = [...markedFields.source.options].find(item => item.value === rule.source);
             const title = `${rule.role} · ${option?.textContent ?? rule.source}`;
@@ -1450,7 +1453,7 @@ export async function mount() {
         refs.markedRules.replaceChildren(...rules);
         refs.markedRules.hidden = !rules.length;
         refs.markedDeleteHelp.hidden = !queue?.rules.some(rule => rule.deleteAfterSend);
-        const rows = availableMarkedTargets().flatMap(item => {
+        const rows = [roleDistributionTarget, ...visibleTargets].flatMap(item => {
             const listed = markedQueue(state.marked, item);
             if (!listed) return [];
             const row = make('li');
@@ -1461,7 +1464,7 @@ export async function mount() {
             open.addEventListener('click', () => {
                 markedFields.targetId.value = item.id;
                 renderMarkedForm();
-                markedFields.targetId.focus();
+                markedFields.targetId.parentElement.querySelector('summary').focus();
             });
             row.append(open, make('span', 'bd-muted', `${listed.images.length} 张 · ${listed.enabled ? '自动发送' : '已暂停'}`));
             return [row];
@@ -1469,7 +1472,11 @@ export async function mount() {
         refs.markedOverview.replaceChildren(...rows);
         refs.markedOverview.hidden = !rows.length;
         const awaitingCleanup = queue?.cleanup?.length ?? 0;
-        refs.markedTracking.textContent = `${count} / ${maxAttachments} 张待发${awaitingCleanup ? ` · ${awaitingCleanup} 张待清理` : ''}`;
+        const progress = routes?.size
+            ? [...routes].map(([post, images]) => post ? `${post.label} ${images.length} / ${maxAttachments} 张` : `${images.length} 张待分配帖子`).join(' · ')
+            : byRole ? '0 张待发' : `${count} / ${maxAttachments} 张待发`;
+        refs.markedTracking.textContent = progress + (awaitingCleanup ? ` · ${awaitingCleanup} 张待清理` : '');
+        refs.markedRoutingHelp.hidden = !byRole;
         markedFields.enabled.checked = queue?.enabled === true;
         for (const field of [markedFields.targetId, markedFields.source, markedFields.enabled]) field.disabled = state.queueBusy;
         dropdownPickers.get(markedFields.targetId)?.sync();
@@ -1477,7 +1484,8 @@ export async function mount() {
         markedRolePicker.setDisabled(state.queueBusy);
         actions['mark-selected'].disabled = state.queueBusy || !target || !marksFor([...state.selected.values()], markedFields.source.value).length;
         actions['mark-role'].disabled = state.queueBusy || !target || !role;
-        actions['send-marked'].disabled = state.queueBusy || !count;
+        actions['send-marked'].textContent = byRole ? '现在发送（每帖最多 10 张）' : '现在发送（最多 10 张）';
+        actions['send-marked'].disabled = state.queueBusy || !count || (byRole && (routes.get(null)?.length ?? 0) === count);
         actions['clear-marked'].disabled = state.queueBusy || !count;
         actions['remove-marked-queue'].disabled = state.queueBusy || !queue;
         showMessage(refs.markedNotice, message ?? queue?.issue, message ? '' : 'warning');
@@ -1487,7 +1495,8 @@ export async function mount() {
         state.marked = readMarkedQueues();
         const targets = availableMarkedTargets();
         if (!targets.length) return;
-        setOptions(markedFields.targetId, targets.map(target => [target.id, target.label]), refs.targets.value);
+        const preferred = targets.some(target => target.id === refs.targets.value) ? refs.targets.value : autoTarget;
+        setOptions(markedFields.targetId, [roleDistributionTarget, ...targets].map(target => [target.id, target.label]), preferred);
         markedFields.source.value = refs.source.value;
         setOptions(markedFields.role, [['', '请选择角色'], ...[...galleryRoles(state.images, 'all').keys()].map(name => [name, name])], refs.folders.value);
         markedRolePicker.sync();
@@ -1510,10 +1519,10 @@ export async function mount() {
                 let queue = markedQueue(queues, target);
                 if (action === 'remove-queue') {
                     if (queue) queues.splice(queues.indexOf(queue), 1);
-                    message = '已清空这个帖子的待发标记并停止追踪。';
+                    message = '已清空当前队列的待发标记并停止追踪。';
                 } else if (action === 'clear') {
                     if (queue) clearMarks(queue);
-                    message = '已清空这个帖子的待发标记。追踪规则和自动发送设置已保留。';
+                    message = '已清空当前队列的待发标记。追踪规则和自动发送设置已保留。';
                 } else {
                     if (!queue) {
                         queue = { targetId: target.id, threadId: target.threadId, enabled: false, images: [], rules: [] };
@@ -1521,7 +1530,9 @@ export async function mount() {
                     }
                     if (action === 'selected') {
                         const selected = marksFor([...state.selected.values()], source);
-                        const { uploaded, unverified } = await delivery.findUploaded(selected.map(image => ({ image, target })));
+                        const targets = availableMarkedTargets();
+                        const items = selected.map(image => ({ image, target: target.id === autoTarget ? markedDestination(targets, image) : target }));
+                        const { uploaded, unverified } = await delivery.findUploaded(items.filter(item => item.target));
                         const added = addMarks(queue, selected.filter(image => !uploaded.has(image.src) && !unverified.has(image.src)));
                         const skipped = selected.length - added;
                         message = `已标记 ${added} 张${skipped ? `，跳过 ${skipped} 张重复或待核对的图片` : ''}。`;
@@ -1563,7 +1574,7 @@ export async function mount() {
         const interrupted = () => document.hidden || Object.values(dialogs).some(dialog => dialog.open);
         for (const { target, queue } of active) {
             if (interrupted()) break;
-            const candidates = readyForCleanup(queue, queues);
+            const candidates = readyForCleanup(queue, queues, target);
             if (!candidates.length) continue;
             try {
                 const { uploaded, unverified } = await delivery.findUploaded(candidates.map(image => ({ image, target })));
@@ -1621,11 +1632,11 @@ export async function mount() {
             }
             const targets = availableMarkedTargets();
             await delivery.withMarkedQueues(async (queues, save) => {
-                const active = targets.map(target => ({ target, queue: markedQueue(queues, target) })).filter(({ queue }) => queue);
-                const roles = new Set(active.flatMap(({ queue }) => [...queue.rules.map(rule => rule.role), ...queue.images.map(image => image.folder)]));
+                const active = [roleDistributionTarget, ...targets].map(target => markedQueue(queues, target)).filter(Boolean);
+                const roles = new Set(active.flatMap(queue => [...queue.rules.map(rule => rule.role), ...queue.images.map(image => image.folder)]));
                 const gallery = rescan && !manualTarget && roles.size ? await fetchGallery(roles) : { images: state.images };
                 const available = rescan && !gallery.failed ? new Set(gallery.images.map(image => image.src)) : null;
-                for (const { queue } of active) {
+                for (const queue of active) {
                     if (available) {
                         const count = queue.images.length;
                         queue.images = queue.images.filter(image => available.has(image.src));
@@ -1633,13 +1644,14 @@ export async function mount() {
                     }
                     if (!manualTarget && collectTrackedMarks(queue, gallery.images)) save(queues);
                 }
-                for (const { target, queue } of active) {
+                const dispatches = markedDispatches(active, targets);
+                for (const { target, queue, routePaths } of dispatches) {
                     if (!manualTarget && document.hidden) break;
-                    if (manualTarget && target.id !== manualTarget.id) continue;
+                    if (manualTarget && queue.targetId !== manualTarget.id) continue;
                     if (!manualTarget && !queue.enabled) continue;
                     try {
                         do {
-                            const { items, blocked } = await planMarkedBatch(queue, target, delivery, maxAttachments, Boolean(manualTarget));
+                            const { items, blocked } = await planMarkedBatch(queue, target, delivery, maxAttachments, Boolean(manualTarget), routePaths);
                             if (!items.length) {
                                 if (blocked) {
                                     queue.enabled = false;
@@ -1650,6 +1662,7 @@ export async function mount() {
                                 break;
                             }
                             if ((!manualTarget && document.hidden) || Object.values(dialogs).some(dialog => dialog.open)) break;
+                            if (routePaths) pinMarkedRoutes(items);
                             save(queues);
                             const outcome = await upload({ items, retry: false, stripMetadata: true, together: true, automatic: true });
                             if (!manualTarget) rememberSentForCleanup(queue, outcome.results);
@@ -1667,7 +1680,9 @@ export async function mount() {
                         save(queues);
                     }
                 }
-                if (!manualTarget && !(rescan ? gallery.failed : state.galleryIssue)) await completeMarkedCleanup(active, queues, save);
+                if (!manualTarget && !(rescan ? gallery.failed : state.galleryIssue)) {
+                    await completeMarkedCleanup(markedDispatches(active, targets), queues, save);
+                }
                 state.marked = queues;
             });
         } catch (error) {

@@ -8,7 +8,7 @@ export function addMarks(queue, images) {
     for (const image of images) {
         if (existing.has(image.src)) continue;
         existing.add(image.src);
-        queue.images.push(image);
+        queue.images.push({ ...image });
         added++;
     }
     return added;
@@ -61,10 +61,11 @@ export function removeTrackedRule(queue, removed) {
     cancelDisabledCleanup(queue);
 }
 
-export function readyForCleanup(queue, queues) {
+export function readyForCleanup(queue, queues, target) {
     if (!queue.enabled) return [];
     const waiting = new Set(queues.flatMap(item => item.images.map(image => image.src)));
-    return (queue.cleanup ?? []).filter(image => deletesAfterSend(queue, image) && !waiting.has(image.src));
+    return (queue.cleanup ?? []).filter(image => deletesAfterSend(queue, image) && !waiting.has(image.src)
+        && (queue.targetId !== roleDistributionTarget.id || (target && image.markedRoute?.id === target.id && image.markedRoute?.threadId === target.threadId)));
 }
 
 export function forgetCleanup(queues, paths) {
@@ -79,12 +80,55 @@ export function clearMarks(queue) {
     queue.issue = '';
 }
 
-export async function planMarkedBatch(queue, target, delivery, limit, sendRemainder) {
-    if (!queue.images.length || (!sendRemainder && queue.images.length < limit)) return { items: [], blocked: 0 };
-    const items = queue.images.map(image => ({ image, target }));
+export async function planMarkedBatch(queue, target, delivery, limit, sendRemainder, routePaths) {
+    const images = routePaths ? queue.images.filter(image => routePaths.has(image.src)) : queue.images;
+    if (!images.length || (!sendRemainder && images.length < limit)) return { items: [], blocked: 0 };
+    const items = images.map(image => ({ image, target }));
     const { uploaded, unverified } = await delivery.findUploaded(items);
     queue.images = queue.images.filter(image => !uploaded.has(image.src));
     const verified = items.filter(({ image }) => !uploaded.has(image.src) && !unverified.has(image.src));
     const batch = verified.length >= limit || sendRemainder ? verified.slice(0, limit) : [];
     return { items: batch, blocked: unverified.size };
 }
+import { matchingTarget } from './role-routing.js';
+
+export const roleDistributionTarget = Object.freeze({ id: '@auto', threadId: '', label: '按角色分发' });
+
+export function markedDestination(targets, image) {
+    if (image.markedRoute) {
+        return targets.find(target => target.id === image.markedRoute.id && target.threadId === image.markedRoute.threadId) ?? null;
+    }
+    return matchingTarget(targets, image.folder, image.source);
+}
+
+export function groupMarkedDestinations(targets, images) {
+    const groups = new Map();
+    for (const image of images) {
+        const target = markedDestination(targets, image);
+        if (!groups.has(target)) groups.set(target, []);
+        groups.get(target).push(image);
+    }
+    return groups;
+}
+
+export function pinMarkedRoutes(items) {
+    for (const { image, target } of items) image.markedRoute = { id: target.id, threadId: target.threadId };
+}
+
+export function markedDispatches(queues, targets) {
+    return queues.flatMap(queue => {
+        if (queue.targetId !== roleDistributionTarget.id) {
+            const target = targets.find(item => item.id === queue.targetId && item.threadId === queue.threadId);
+            return target ? [{ queue, target }] : [];
+        }
+        const groups = groupMarkedDestinations(targets, queue.images);
+        for (const image of queue.cleanup ?? []) {
+            if (!image.markedRoute) continue;
+            const target = markedDestination(targets, image);
+            if (target && !groups.has(target)) groups.set(target, []);
+        }
+        groups.delete(null);
+        return [...groups].map(([target, images]) => ({ queue, target, routePaths: new Set(images.map(image => image.src)) }));
+    });
+}
+
