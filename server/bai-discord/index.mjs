@@ -193,11 +193,85 @@ async function prepareImage(userImages, reference, stripMetadata) {
         try {
             image.bytes = stripGenerationMetadata(image.bytes, image.mime);
         } catch (error) {
-            if (!(error instanceof SyntaxError)) throw error;
+            if (!(error instanceof SyntaxError || error instanceof RangeError)) throw error;
             throw new RequestError(415, '这张图的文件结构无法无损清理参数，附件未发送。若确定可以发送原文件，请取消勾选后重试。');
         }
     }
     return { ...image, fileName };
+}
+
+async function relayWebhook({ request }, fetchDiscord) {
+    const { operation, webhook, threadId, messageId, payload, images } = request.body ?? {};
+    const reject = (message, status = 400) => new RequestError(status, message, 'relay-not-sent');
+    if (typeof webhook?.id !== 'string' || !idPattern.test(webhook.id)
+        || typeof webhook.token !== 'string' || !/^[\w-]{30,150}$/.test(webhook.token)) throw reject('Webhook 配置无效，请重新保存。');
+    let endpoint = webhookEndpoint(webhook);
+    let body;
+    let timeout = 12_000;
+    if (operation === 'receipt') {
+        if (typeof threadId !== 'string' || !idPattern.test(threadId) || typeof messageId !== 'string' || !idPattern.test(messageId)) {
+            throw reject('Discord 回复编号无效。');
+        }
+        endpoint += `/messages/${messageId}?thread_id=${threadId}`;
+    } else if (operation === 'execute') {
+        if (!Array.isArray(images) || images.length > maxAttachments) throw reject('每条评论最多可附 10 张图片。');
+        endpoint += '?wait=true';
+        const firstPost = !threadId;
+        const parameters = { allowed_mentions: { parse: [] } };
+        if (firstPost) {
+            if (typeof payload?.thread_name !== 'string' || !payload.thread_name.trim() || payload.thread_name.length > 100) throw reject('请输入有效的帖子标题。');
+            parameters.thread_name = payload.thread_name;
+            if (payload.content !== undefined) {
+                if (typeof payload.content !== 'string' || payload.content.length > 2000) throw reject('首楼正文最多 2000 字。');
+                parameters.content = payload.content;
+            }
+            if (payload.applied_tags !== undefined) {
+                if (!Array.isArray(payload.applied_tags) || payload.applied_tags.length > 5
+                    || payload.applied_tags.some(tag => typeof tag !== 'string' || !idPattern.test(tag))) throw reject('论坛标签 ID 无效。');
+                parameters.applied_tags = payload.applied_tags;
+            }
+        } else {
+            if (typeof threadId !== 'string' || !idPattern.test(threadId)) throw reject('Discord 帖子编号无效。');
+            endpoint += `&thread_id=${threadId}`;
+        }
+        if (!images.length && !parameters.content?.trim()) throw reject('请填写首楼正文或选择图片。');
+        body = new FormData();
+        body.set('payload_json', JSON.stringify(parameters));
+        let bytes = 0;
+        for (const [index, reference] of images.entries()) {
+            if (typeof reference?.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(reference.sha256)) throw reject('图片校验信息无效。');
+            let image;
+            try {
+                image = await prepareImage(request.user.directories.userImages, reference, reference.stripMetadata !== false);
+            } catch (error) {
+                if (error instanceof RequestError) throw reject(error.message, error.status);
+                throw reject('VPS 无法读取选中的图库文件。', 500);
+            }
+            if (createHash('sha256').update(image.bytes).digest('hex') !== reference.sha256) {
+                throw reject('图库图片已更改，请刷新图库再上传。', 409);
+            }
+            bytes += image.bytes.length;
+            if (bytes > maxBatchBytes) {
+                if (!firstPost && images.length > 1) throw new RequestError(413, '附件太大，需要拆分发送。', 'relay-split');
+                throw reject('附件总大小超过 Discord 限制。', 413);
+            }
+            body.set(`files[${index}]`, new Blob([image.bytes], { type: image.mime }), image.fileName);
+        }
+        timeout = 150_000;
+    } else if (operation !== 'verify') {
+        throw reject('VPS 转发操作无效。');
+    }
+    let response;
+    const signal = AbortSignal.timeout(timeout);
+    try {
+        response = await fetchDiscord(endpoint, { method: body ? 'POST' : 'GET', body, redirect: 'error', signal });
+    } catch (error) {
+        const timedOut = signal.aborted || error?.name === 'TimeoutError';
+        throw new RequestError(502, timedOut ? 'VPS 等待 Discord 响应超时。' : 'VPS 连不上 Discord，或上传连接中断。', 'relay-pending');
+    }
+    const result = await response.json().catch(() => null);
+    const { id, channel_id, guild_id, type, name, code, retry_after } = result ?? {};
+    return { status: response.status, body: { id, channel_id, guild_id, type, name, code, retry_after }, retryAfter: response.headers.get('retry-after') };
 }
 
 function failedImage(error) {
@@ -210,7 +284,7 @@ export async function init(router, {
 } = {}) {
     const active = new Set();
 
-    function route(method, path, action) {
+    function route(method, path, action, stateless = false) {
         router[method](path, async (request, response) => {
             response.set('Cache-Control', 'no-store');
             const directories = request.user?.directories;
@@ -218,10 +292,10 @@ export async function init(router, {
             const profile = createHash('sha256').update(directories.root).digest('hex');
             const file = join(storageDirectory, `${profile}.json`);
             const writes = method !== 'get';
-            if (writes && active.has(profile)) return response.status(409).json({ error: '酒馆正在处理另一项投递操作，请稍后重试。' });
+            if (writes && active.has(profile)) return response.status(409).json({ error: '酒馆正在处理另一项投递操作，请稍后重试。', code: stateless ? 'relay-not-sent' : undefined });
             if (writes) active.add(profile);
             try {
-                const state = await loadState(file);
+                const state = stateless ? null : await loadState(file);
                 const result = await action({ request, state, save: () => saveState(file, state) });
                 return response.json(result);
             } catch (error) {
@@ -232,6 +306,17 @@ export async function init(router, {
             }
         });
     }
+
+    route('get', '/relay/status', async () => {
+        try {
+            const status = await fetchDiscord('https://discord.com/api/v10/gateway', { redirect: 'error', signal: AbortSignal.timeout(5_000) });
+            await status.body?.cancel().catch(() => {});
+            return { version: 1, connected: status.ok || status.status === 429 };
+        } catch {
+            return { version: 1, connected: false };
+        }
+    }, true);
+    route('post', '/relay', context => relayWebhook(context, fetchDiscord), true);
 
     route('get', '/settings', ({ state }) => publicSettings(state));
 

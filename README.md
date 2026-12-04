@@ -11,7 +11,19 @@
 https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery
 ```
 
-2.0 版装一个扩展就能用。本地酒馆和云酒馆的安装步骤相同。云酒馆需要开放「安装扩展」，并允许当前浏览器连接 Discord。图库中显示已经保存到柏宝绘目录的图片。
+浏览器直连模式装一个扩展就能用。本地酒馆和云酒馆的安装步骤相同。图库中显示已经保存到柏宝绘目录的图片。
+
+## VPS
+
+**普通用户**在「图库投递 → 发送网络」选择「经 VPS 发送」并保存。插件会检查 VPS 能否访问 Discord。帖子、Webhook 和发送记录沿用现有配置。每台设备可以独立切换发送方式。
+
+**云酒馆管理员**只需部署一次。
+
+1. 下载 [VPS 服务端 ZIP](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-vps-2.5.0.zip?raw=true)，解压到 **SillyTavern 根目录的 `plugins`**。结果应有 `plugins/bai-discord/index.mjs`。已有同名服务端插件时，用包内文件覆盖对应程序文件，保留现有 `data`。
+2. 在酒馆根目录的 `config.yaml` 中设 `enableServerPlugins: true`，重启酒馆。使用 Docker 时，在容器可读且可持久保存的插件目录做同样配置。默认直连模式的安装方式照常适用。
+3. 用 **HTTPS** 打开云酒馆，在扩展列表更新到 2.5.0 或更高版本，再点「发送网络」。如果测试失败，检查酒馆进程所在环境到 `discord.com:443` 的网络。
+
+VPS 模式下，浏览器通过当前酒馆站点把 Webhook 凭据交给转发接口处理本次请求。VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。该转发接口只连接 Discord 官方 API，凭据随本次请求使用。测试连接使用 Discord 的公开接口。若反向代理在上传途中返回 504，可检查它的读取超时时间，建议至少 180 秒。
 
 ## 第一次发送
 
@@ -62,4 +74,4 @@ https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery
 
 旧的待确认图片会跳过，队列继续发送其余图片。若已在 Discord 核对这些图片尚未发出，可以在「发送记录」单张重试，或点「核对后重试 N 张」统一重试。
 
-[2.4.2 下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.4.2.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 扩展文档](https://docs.sillytavern.app/for-contributors/writing-extensions/)
+[2.5.0 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.5.0.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)

@@ -59,6 +59,7 @@
         <button type="button" class="bd-text" data-action="webhooks" disabled>管理 Webhook</button>
         <button type="button" class="bd-text" data-action="import" disabled>批量添加帖子</button>
         <button type="button" class="bd-text" data-action="sync" disabled>跨设备同步</button>
+        <button type="button" class="bd-text" data-action="network" disabled>发送网络</button>
       </div>
       <div class="bd-target">
         <label class="bd-field" data-ref="targetField">目标帖子<select data-ref="targets"></select></label>
@@ -167,6 +168,20 @@
   </form>
   <p class="bd-notice" data-ref="syncStatus" role="status" hidden></p>
   <button type="button" class="bd-text bd-sync-pause" data-ref="syncPause" hidden>暂停此设备的同步</button>
+</dialog>
+
+<dialog class="bd bd-modal" data-dialog="network" aria-labelledby="bd-network-title">
+  <header class="bd-modal-header"><h2 id="bd-network-title">发送网络</h2><button type="button" class="bd-icon" data-action="close-network" aria-label="关闭发送网络"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></header>
+  <form class="bd-form" data-ref="networkForm">
+    <label class="bd-field">此设备的发送方式<select name="mode">
+      <option value="browser">浏览器直连</option>
+      <option value="vps">经 VPS 发送</option>
+    </select></label>
+    <p class="bd-muted">如果浏览器连不上 Discord，可通过已部署转发的云酒馆发送。继续使用已保存的帖子和 Webhook。</p>
+    <a href="https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery#vps" target="_blank" rel="noopener noreferrer">VPS 部署说明</a>
+    <p class="bd-notice" data-ref="networkStatus" role="status" hidden></p>
+    <div class="bd-form-actions"><button type="submit" class="bd-button bd-primary">保存发送方式</button></div>
+  </form>
 </dialog>
 
 <dialog class="bd bd-modal" data-dialog="confirm" aria-labelledby="bd-confirm-title">

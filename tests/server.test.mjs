@@ -1,14 +1,98 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { init } from '../server/bai-discord/index.mjs';
+import { createBrowserDelivery } from '../browser-delivery.js';
 
 const ids = { hook: '111111111111111111', guild: '222222222222222222', parent: '333333333333333333', thread: '444444444444444444', other: '555555555555555555', message: '666666666666666666', batch: '777777777777777777' };
 const token = 'fixture-only-token-not-a-real-discord-credential';
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==', 'base64');
 const red = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z6D0HwAFRAIhkOgwuQAAAABJRU5ErkJggg==', 'base64');
+
+test('VPS mode reuses browser settings, sends validated files and shares deduplication with direct mode', async t => {
+    const directory = await mkdtemp(fileURLToPath(new URL('./.relay-fixture-', import.meta.url)));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const folder = '柏宝绘_示例';
+    const fileName = '测试图.png';
+    const directories = { root: directory, userImages: join(directory, 'images') };
+    await mkdir(join(directories.userImages, folder), { recursive: true });
+    await writeFile(join(directories.userImages, folder, fileName), png);
+    const routes = new Map();
+    const router = Object.fromEntries(['get', 'post', 'delete'].map(method => [method, (path, fn) => routes.set(method + ' ' + path, fn)]));
+    const webhook = { id: ids.hook, token, guildId: ids.guild, channelId: ids.parent, name: '已保存' };
+    const hookUrl = `https://discord.com/api/v10/webhooks/${ids.hook}/${token}`;
+    const replies = [];
+    let reachable = true;
+    await init(router, {
+        storageDirectory: join(directory, 'private'),
+        async fetchDiscord(url, options) {
+            assert.equal(options.redirect, 'error');
+            if (url === 'https://discord.com/api/v10/gateway') {
+                return new Response('fixture', { status: reachable ? 200 : 502 });
+            }
+            const parsed = new URL(url);
+            assert.equal(parsed.origin + parsed.pathname, hookUrl);
+            if (options.method === 'GET') return Response.json({ ...webhook, type: 1, guild_id: ids.guild, channel_id: ids.parent });
+            const metadata = JSON.parse(options.body.get('payload_json'));
+            assert.deepEqual(metadata.allowed_mentions, { parse: [] });
+            replies.push({ thread: parsed.searchParams.get('thread_id'), metadata });
+            if (metadata.thread_name) return Response.json({ id: ids.message, channel_id: ids.other });
+            const file = options.body.get('files[0]');
+            assert.equal(file.name, fileName);
+            assert.deepEqual(Buffer.from(await file.arrayBuffer()), png);
+            return Response.json({ id: ids.message, channel_id: ids.thread });
+        },
+    });
+    async function relayRequest(path, { method = 'GET', data, redirect } = {}, user = { directories }) {
+        assert.equal(redirect, 'error');
+        let status = 200;
+        let result;
+        const response = { set() {}, status(value) { status = value; return this; }, json(value) { result = value; return this; } };
+        await routes.get(method.toLowerCase() + ' ' + path.replace('/api/plugins/bai-discord', ''))({ user, body: data }, response);
+        if (status >= 400) throw Object.assign(new Error(result.error), { status, code: result.code });
+        return result;
+    }
+    const reference = { folder, fileName, sha256: createHash('sha256').update(png).digest('hex') };
+    const path = '/api/plugins/bai-discord/relay';
+    const routeData = { operation: 'execute', webhook, threadId: ids.thread, images: [reference] };
+    const options = data => ({ method:'POST', redirect:'error', data });
+    await assert.rejects(relayRequest(path, options(routeData), {}), { status: 401 });
+    await assert.rejects(relayRequest(path, options({ ...routeData, webhook: { ...webhook, token: 'invalid/url' } })), { code:'relay-not-sent' });
+    await assert.rejects(relayRequest(path, options({ ...routeData, images: [{ ...reference, fileName:'../测试图.png' }] })), { code:'relay-not-sent' });
+    await assert.rejects(relayRequest(path, options({ ...routeData, images: [{ ...reference, sha256:'a'.repeat(64) }] })), { status:409, code:'relay-not-sent' });
+    assert.equal(replies.length, 0);
+    const settingsKey = 'bai-discord/browser-v2/test';
+    const values = new Map([[settingsKey, JSON.stringify({
+        targets: [{id:'target', label:'已保存', folder:'', guildId:ids.guild, threadId:ids.thread, webhookId:ids.hook}],
+        webhooks: { [ids.hook]: webhook }, receipts: {},
+    })]]);
+    const makeDelivery = () => createBrowserDelivery({
+        account:'test', storage: { getItem:key => values.get(key), setItem:(key,value) => values.set(key,value) }, relayRequest,
+        fetchGallery:async () => new Response(png),
+        fetchDiscord:async () => assert.fail('a relay upload must not reach Discord from the browser'),
+    });
+    const delivery = makeDelivery();
+    reachable = false;
+    await assert.rejects(delivery.setNetworkMode('vps'), { status:503 });
+    assert.equal(delivery.getNetworkMode(),'browser');
+    reachable = true;
+    await delivery.setNetworkMode('vps');
+    assert.equal(makeDelivery().getNetworkMode(), 'vps');
+    const body = { folder, fileName, targetId:'target', threadId:ids.thread };
+    assert.equal((await makeDelivery().send(body)).status, 'sent');
+    const created = await delivery.createPost({ title:'新帖子', content:'首楼', webhookId:ids.hook });
+    assert.equal(created.targets.at(-1).threadId, ids.other);
+    assert.equal(replies[1].metadata.content, '首楼');
+    await delivery.setNetworkMode('browser');
+    assert.equal((await delivery.send(body)).status, 'duplicate');
+    assert.equal(replies.length, 2);
+    assert.deepEqual(await readdir(directory), ['images']);
+    const checked = await relayRequest(path, options({operation:'verify', webhook}));
+    assert.ok(!JSON.stringify(checked).includes(token));
+});
 
 test('sends individual and grouped replies, persists receipts, and safely splits rejected batches', async t => {
     const directory = await mkdtemp(fileURLToPath(new URL('./.fixture-', import.meta.url)));

@@ -15,7 +15,13 @@ const maxAttachments = 10;
 const maxBatchBytes = 25 * 1024 * 1024 - 32 * 1024;
 const discordHosts = new Set(['discord.com', 'www.discord.com', 'discordapp.com', 'ptb.discord.com', 'canary.discord.com']);
 const apiBase = 'https://discord.com/api/v10/webhooks';
+const relayApi = '/api/plugins/bai-discord/relay';
 const folderPrefix = '柏宝绘_';
+
+function canUseVps() {
+    const site = globalThis.location;
+    return !site || site.protocol === 'https:' || ['localhost', '127.0.0.1', '[::1]'].includes(site.hostname);
+}
 
 class RequestError extends Error {
     constructor(status, message, code) {
@@ -122,8 +128,10 @@ async function verifyWebhook(input, fetchDiscord) {
     const webhook = parseWebhook(input);
     let response;
     try {
-        response = await fetchDiscord(webhookEndpoint(webhook), { credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', signal: AbortSignal.timeout(12_000) });
-    } catch {
+        response = await fetchDiscord(webhookEndpoint(webhook), { credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', signal: AbortSignal.timeout(12_000) },
+            { operation: 'verify', webhook });
+    } catch (error) {
+        if (typeof error.code === 'string' && error.code.startsWith('relay-')) throw error;
         throw new RequestError(502, '浏览器无法连接 Discord，请检查当前设备能否访问 Discord。');
     }
     if (!response.ok) {
@@ -164,8 +172,12 @@ async function executeWebhook(webhook, { threadId, payload, images }, fetchDisco
         const signal = AbortSignal.timeout(images.length ? 150_000 : 45_000);
         let response;
         try {
-            response = await fetchDiscord(endpoint, { method: 'POST', body: form, credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', signal });
+            response = await fetchDiscord(endpoint, { method: 'POST', body: form, credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', signal },
+                { operation: 'execute', webhook, threadId, payload, images: images.map(image => image.source) });
         } catch (error) {
+            if (error.code === 'relay-split') throw splitBatchError();
+            if (error.code === 'relay-not-sent') throw new RequestError(error.status, error.message, 'rejected');
+            if (typeof error.code === 'string' && error.code.startsWith('relay-')) throw creating ? pendingPostError() : pendingError(error.message);
             if (creating) throw pendingPostError();
             const timedOut = signal.aborted || error?.name === 'TimeoutError';
             throw pendingError(timedOut
@@ -206,7 +218,7 @@ async function confirmWebhookReply(webhook, threadId, messageId, fetchDiscord) {
     try {
         const response = await fetchDiscord(endpoint, {
             credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', signal: AbortSignal.timeout(10_000),
-        });
+        }, { operation: 'receipt', webhook, messageId, threadId });
         const result = response.ok ? await response.json() : null;
         return result?.id === messageId && result.channel_id === threadId ? result : null;
     } catch {
@@ -240,7 +252,8 @@ async function prepareImage(fetchGallery, reference, stripMetadata) {
     }
     const hash = await imageHash(clean);
     const rawHash = clean === bytes ? hash : await imageHash(bytes);
-    return { bytes: stripMetadata ? clean : bytes, mime, fileName, hash, rawHash };
+    const source = { folder, fileName, stripMetadata, sha256: stripMetadata ? hash : rawHash };
+    return { bytes: stripMetadata ? clean : bytes, mime, fileName, hash, rawHash, source };
 }
 
 function failedImage(error) {
@@ -472,9 +485,37 @@ async function sendImages({ state, save }, body, references, fetchGallery, fetch
     return results;
 }
 
-export function createBrowserDelivery({ account, storage = globalThis.localStorage, fetchGallery = globalThis.fetch, fetchDiscord = globalThis.fetch, locks = globalThis.navigator?.locks, syncRequest, syncFetch }) {
+export function createBrowserDelivery({ account, storage = globalThis.localStorage, fetchGallery = globalThis.fetch, fetchDiscord = globalThis.fetch, locks = globalThis.navigator?.locks, syncRequest, syncFetch, relayRequest }) {
     const key = namespace + String(account);
     const receiptKey = `${key}/unsynced-receipts`;
+    const routeKey = `${key}/network`;
+    let mode = storage.getItem(routeKey) === 'vps' ? 'vps' : 'browser';
+    const direct = fetchDiscord;
+    fetchDiscord = async (url, options, data) => {
+        if (mode === 'browser') return direct(url, options);
+        if (!canUseVps()) throw new RequestError(400, '请用 HTTPS 打开云酒馆后再使用 VPS 发送。', 'relay-not-sent');
+        let response;
+        try {
+            const { id, token } = data.webhook;
+            response = await relayRequest(relayApi, { method: 'POST', data: { ...data, webhook: { id, token } }, redirect: 'error',
+                signal: AbortSignal.timeout(data.operation === 'execute' ? 170_000 : 20_000) });
+        } catch (error) {
+            if (typeof error.code === 'string' && error.code.startsWith('relay-')) throw error;
+            if ([401, 403, 404, 405].includes(error.status)) {
+                throw new RequestError(error.status, 'VPS 转发接口不可用，请检查酒馆登录和服务端插件安装。', 'relay-not-sent');
+            }
+            throw new RequestError(502, '浏览器未收到 VPS 的发送回执，请检查服务器或反向代理连接。', 'relay-pending');
+        }
+        if (!Number.isInteger(response?.status) || response.status < 200 || response.status > 599) {
+            throw new RequestError(502, 'VPS 返回了无法核对的回执。', 'relay-pending');
+        }
+        return {
+            status: response.status,
+            ok: response.status < 300,
+            headers: new Headers(response.retryAfter ? { 'retry-after': response.retryAfter } : {}),
+            json: async () => response.body,
+        };
+    };
     const cloud = syncRequest && createCloudConfiguration({ request: syncRequest, storage, keyPrefix: key, fetchFile: syncFetch });
     let active = false;
     let unavailableUntil = 0;
@@ -616,6 +657,18 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         });
     }
     return {
+        getNetworkMode: () => mode,
+        async setNetworkMode(value) {
+            if (value !== 'browser' && value !== 'vps') throw new RequestError(400, '请选择发送网络。');
+            if (value === 'vps') {
+                if (!canUseVps()) throw new RequestError(400, '请用 HTTPS 打开云酒馆后再使用 VPS 发送。');
+                const status = await relayRequest?.(`${relayApi}/status`, { redirect: 'error', signal: AbortSignal.timeout(8_000) }).catch(() => null);
+                if (status?.version !== 1) throw new RequestError(503, '当前云酒馆未启用兼容的 VPS 转发。请先按 GitHub 安装说明部署服务端。');
+                if (!status.connected) throw new RequestError(503, 'VPS 转发已启用，但服务器暂时连不上 Discord。');
+            }
+            storage.setItem(routeKey, value);
+            mode = value;
+        },
         async getSettings() {
             try {
                 const update = await exclusive(syncedState);
@@ -693,7 +746,7 @@ export async function connectBrowserDelivery(request) {
         const currentKey = namespace + profile.handle;
         const old = fallback && localStorage.getItem(namespace + fallback);
         if (old && !localStorage.getItem(currentKey)) localStorage.setItem(currentKey, old);
-        return createBrowserDelivery({ account: profile.handle, syncRequest: request });
+        return createBrowserDelivery({ account: profile.handle, syncRequest: request, relayRequest: request });
     }
 
     // Older hosts can still isolate credentials per account through a random settings key.
@@ -703,5 +756,5 @@ export async function connectBrowserDelivery(request) {
         account = newId();
         context.accountStorage.setItem(key, account);
     }
-    return createBrowserDelivery({ account, syncRequest: request });
+    return createBrowserDelivery({ account, syncRequest: request, relayRequest: request });
 }

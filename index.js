@@ -18,13 +18,14 @@ function currentChatRole() {
     return name ?? context.characters?.[context.characterId]?.name ?? '';
 }
 
-async function request(path, { method = 'GET', data, signal } = {}) {
+async function request(path, { method = 'GET', data, signal, redirect = 'follow' } = {}) {
     const headers = globalThis.SillyTavern.getContext().getRequestHeaders();
     const response = await fetch(path, {
         method,
         headers,
         credentials: 'same-origin',
         cache: 'no-store',
+        redirect,
         body: data === undefined ? undefined : JSON.stringify(data),
         signal: signal ?? AbortSignal.timeout(65_000),
     });
@@ -551,7 +552,7 @@ export async function mount() {
     async function refresh({ followChat = false } = {}) {
         if (state.loading || state.sending || state.checking) return;
         state.loading = true;
-        for (const action of ['refresh', 'add', 'edit', 'webhooks', 'import', 'new-post', 'sync']) actions[action].disabled = true;
+        for (const action of ['refresh', 'add', 'edit', 'webhooks', 'import', 'new-post', 'sync', 'network']) actions[action].disabled = true;
         renderGallery();
         renderSelection();
         const getSettings = async () => {
@@ -562,7 +563,7 @@ export async function mount() {
         let preferred = refs.targets.value || (refs.folders.value ? '' : undefined);
         state.loading = false;
         actions.refresh.disabled = false;
-        for (const action of ['add', 'edit', 'webhooks', 'sync']) actions[action].disabled = settings.status === 'rejected';
+        for (const action of ['add', 'edit', 'webhooks', 'sync', 'network']) actions[action].disabled = settings.status === 'rejected';
         if (gallery.status === 'fulfilled') {
             const { images, groups, failed } = gallery.value;
             state.images = images;
@@ -748,6 +749,24 @@ export async function mount() {
         } catch (error) {
             if (dialogs.sync.open) showMessage(refs.syncStatus, niceError(error), 'warning');
         }
+    }
+
+    function openNetwork() {
+        if (state.loading || state.sending || state.checking || !delivery) return;
+        refs.networkForm.elements.mode.value = delivery.getNetworkMode();
+        showMessage(refs.networkStatus);
+        dialogs.network.showModal();
+    }
+
+    function submitNetwork(event) {
+        event.preventDefault();
+        const mode = refs.networkForm.elements.mode.value;
+        const checking = mode === 'vps' ? '正在检查 VPS 能否访问 Discord…' : '正在保存…';
+        return handleConfig(refs.networkForm, actions['close-network'], refs.networkStatus, checking, async () => {
+            await delivery.setNetworkMode(mode);
+            dialogs.network.close();
+            showMessage(refs.notice, mode === 'vps' ? '已切换为经 VPS 发送。' : '已切换为浏览器直连。', 'success');
+        });
     }
 
     function submitSync(event) {
@@ -1008,7 +1027,7 @@ export async function mount() {
 
     function setSending(sending) {
         state.sending = sending;
-        for (const action of ['add', 'edit', 'refresh', 'webhooks', 'sync']) actions[action].disabled = sending;
+        for (const action of ['add', 'edit', 'refresh', 'webhooks', 'sync', 'network']) actions[action].disabled = sending;
         syncPostActions();
         refs.targets.disabled = sending || !state.targets.length;
         renderSelection();
@@ -1106,6 +1125,7 @@ export async function mount() {
     actions.import.addEventListener('click', openImport);
     actions['new-post'].addEventListener('click', openNewPost);
     actions.sync.addEventListener('click', openSync);
+    actions.network.addEventListener('click', openNetwork);
     actions.add.addEventListener('click', () => openTarget());
     actions.edit.addEventListener('click', () => openTarget(state.targets.find(target => target.id === refs.targets.value)));
     actions.delete.addEventListener('click', () => updateTarget());
@@ -1114,7 +1134,7 @@ export async function mount() {
     dialogs.target.addEventListener('close', () => { fields.webhookUrl.value = ''; });
     refs.targetForm.addEventListener('submit', updateTarget);
     fields.webhookId.addEventListener('change', syncWebhook);
-    for (const name of ['webhook', 'import', 'new-post', 'sync']) {
+    for (const name of ['webhook', 'import', 'new-post', 'sync', 'network']) {
         const close = actions[`close-${name}`];
         close.addEventListener('click', () => dialogs[name].close());
         dialogs[name].addEventListener('cancel', event => { if (close.disabled) event.preventDefault(); });
@@ -1126,6 +1146,7 @@ export async function mount() {
     refs.importForm.addEventListener('submit', importPosts);
     importFields.webhookId.addEventListener('change', syncImport);
     refs.syncForm.addEventListener('submit', submitSync);
+    refs.networkForm.addEventListener('submit', submitNetwork);
     refs.syncPause.addEventListener('click', pauseSync);
     dialogs.sync.addEventListener('close', () => refs.syncForm.reset());
     refs.newPostForm.addEventListener('submit', submitNewPost);
