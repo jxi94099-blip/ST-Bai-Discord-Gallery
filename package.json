@@ -1,9 +1,9 @@
 {
   "name": "st-bai-discord-gallery",
-  "version": "2.8.1",
+  "version": "2.8.2",
   "private": true,
   "type": "module",
-  "description": "柏宝绘 · Discord 图库投递服务端",
+  "description": "图库投递服务端",
   "main": "server/bai-discord/index.mjs",
   "bin": {
     "bai-discord-install": "install-server.cjs"

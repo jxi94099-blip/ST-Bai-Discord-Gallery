@@ -8,9 +8,9 @@ import nacl from './tweetnacl.cjs';
 
 export const info = {
     id: 'bai-discord',
-    version: '2.8.1',
-    name: '柏宝绘 · Discord 图库投递',
-    description: '将选中的柏宝绘图片发到指定的 Discord 帖子。',
+    version: '2.8.2',
+    name: '图库投递',
+    description: '将图库中选中的图片发到指定的 Discord 帖子。',
 };
 
 const idPattern = /^\d{17,20}$/;

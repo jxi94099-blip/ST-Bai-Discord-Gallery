@@ -164,7 +164,7 @@ async function main() {
     if (managed) await configureManagedTarget(plugin);
     const { info } = await import('./server/bai-discord/index.mjs');
     console.log(`图库投递服务端 ${info.version} 已安装到 ${plugin}`);
-    console.log('重启酒馆后，在魔法棒菜单打开「柏宝绘 · 图库投递」。');
+    console.log('重启酒馆后，在魔法棒菜单打开「图库投递」。');
 }
 
 main().catch(error => {

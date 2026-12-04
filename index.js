@@ -1281,7 +1281,7 @@ export async function mount() {
         launch.tabIndex = 0;
         const plane = icon('paper-plane');
         plane.classList.add('extensionsMenuExtensionButton');
-        launch.append(plane, make('span', '', '柏宝绘 · 图库投递'));
+        launch.append(plane, make('span', '', '图库投递'));
         launch.addEventListener('click', () => {
             if (main.open) return;
             main.showModal();

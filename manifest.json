@@ -1,9 +1,9 @@
 {
-  "display_name": "柏宝绘 · Discord 图库投递",
+  "display_name": "图库投递",
   "loading_order": 100,
   "js": "index.js",
   "css": "style.css",
   "author": "Codex",
-  "version": "2.8.1",
+  "version": "2.8.2",
   "auto_update": false
 }
