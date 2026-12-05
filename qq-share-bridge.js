@@ -1,4 +1,4 @@
-const destination = 'https://jxi94099-blip.github.io/ST-Bai-Discord-Gallery/qq-share/';
+const destination = 'https://jxi94099-blip.github.io/ST-Bai-Discord-Gallery/qq-share/?v=2.10.2';
 const channel = 'bai-discord-qq-share';
 
 export function openQQSharePage(files, signal) {
@@ -8,6 +8,7 @@ export function openQQSharePage(files, signal) {
     url.hash = new URLSearchParams({ token, origin: location.origin });
     const page = window.open(url.href, '_blank');
     if (!page) throw new Error('浏览器拦截了分享页，请允许打开新标签页后重试。');
+    if (page.closed) throw new Error('浏览器断开了两个标签页的连接。请下载图片，再到分享页选择本机图片。');
 
     return new Promise((resolve, reject) => {
         let transferred = false;
@@ -35,7 +36,7 @@ export function openQQSharePage(files, signal) {
                 finish(new Error('分享页无法读取这批图片。可以直接下载图片。'));
             }
         };
-        const timeout = setTimeout(() => finish(new Error('分享页未就绪。请保留酒馆标签页，或下载图片后发送。')), 18_000);
+        const timeout = setTimeout(() => finish(new Error('分享页没有收到图片。请下载图片，再到分享页选择本机图片。')), 20_000);
         window.addEventListener('message', receive);
         signal.addEventListener('abort', abort, { once: true });
     });

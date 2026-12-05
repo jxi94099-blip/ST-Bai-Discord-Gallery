@@ -7,15 +7,17 @@
   <meta name="robots" content="noindex, nofollow">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
   <title>分享到 QQ · 图库投递</title>
-  <link rel="stylesheet" href="./share.css">
-  <script src="./share.js" type="module"></script>
+  <link rel="stylesheet" href="./share.css?v=2.10.2">
+  <script src="./share.js?v=2.10.2" type="module"></script>
 </head>
 <body>
   <main>
     <p class="product">图库投递</p>
     <h1>分享到 QQ</h1>
-    <p id="status" role="status">正在等待图库投递准备的图片…</p>
-    <button id="share" type="button" disabled>打开分享菜单</button>
+    <p id="status" role="status">正在接收图片…</p>
+    <button id="share" type="button" hidden>打开分享菜单</button>
+    <button id="choose" type="button" hidden>选择本机图片</button>
+    <input id="pick-files" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
     <details id="downloads" hidden>
       <summary>下载图片</summary>
       <ul id="files"></ul>
