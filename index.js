@@ -1,4 +1,4 @@
-import { connectBrowserDelivery, galleryImagePath, galleryThemeKey, unboundWebhook } from './browser-delivery.js';
+import { connectBrowserDelivery, galleryImagePath, galleryThemeKey, maxShareImages, unboundWebhook } from './browser-delivery.js';
 import { attachedRole, explicitRoleTarget, galleryRoles, gallerySource, matchingRole, matchingRoleTarget, matchingTarget, previewFolder, roleName } from './role-routing.js';
 import { importStarmapChatImages, importStarmapFiles, starmapChatGallery } from './starmap-gallery.js';
 import { imageSourceLabel, installedImageSourceOptions } from './image-sources.js';
@@ -453,6 +453,9 @@ export async function mount() {
     let swipeStart;
     let manualPostTitle = '';
     let refreshAfterQueue = false;
+    let qqShareImages = [];
+    let qqShareFiles = [];
+    let qqSharing = false;
 
     async function connectedDelivery() {
         if (delivery) return delivery;
@@ -557,6 +560,8 @@ export async function mount() {
 
     function renderSelection() {
         const inactive = state.sending || state.loading || state.checking || state.queueBusy;
+        actions['open-qq-share'].hidden = !delivery?.isQQShareUnlocked();
+        actions['open-qq-share'].disabled = inactive || !state.selected.size;
         actions['manage-posts'].disabled = inactive || !delivery || Boolean(state.settingsIssue);
         actions['marked-queues'].disabled = inactive || !availableMarkedTargets().length;
         actions['role-default'].disabled = inactive || !roleDefaultTargets().length
@@ -1172,6 +1177,118 @@ export async function mount() {
                 showMessage(refs.notice, `已切换为${label}。`, 'success');
             }
         });
+    }
+
+    function openFeatureUnlock() {
+        const unlocked = delivery.isQQShareUnlocked();
+        refs.shareUnlockForm.reset();
+        refs.shareUnlockForm.hidden = unlocked;
+        actions['lock-qq-share'].hidden = !unlocked;
+        showMessage(refs.shareUnlockStatus, unlocked ? '分享功能已解锁。' : '');
+        dialogs['feature-unlock'].showModal();
+    }
+
+    function unlockShare(event) {
+        event.preventDefault();
+        const field = refs.shareUnlockForm.elements.accessKey;
+        return handleConfig(refs.shareUnlockForm, actions['close-feature-unlock'], refs.shareUnlockStatus, '正在验证密钥…', async () => {
+            const value = field.value;
+            field.value = '';
+            await delivery.unlockQQShare(value);
+            dialogs['feature-unlock'].close();
+            dialogs.network.close();
+            renderSelection();
+            showMessage(refs.notice, '分享功能已解锁。', 'success');
+        });
+    }
+
+    function lockShare() {
+        try {
+            delivery.lockQQShare();
+            dialogs['feature-unlock'].close();
+            renderSelection();
+            showMessage(refs.networkStatus, '分享功能已锁定。', 'success');
+        } catch (error) {
+            showMessage(refs.shareUnlockStatus, niceError(error), 'warning');
+        }
+    }
+
+    function clearPreparedShare() {
+        qqShareFiles = [];
+        for (const item of refs.qqShareDownloadList.querySelectorAll('a')) URL.revokeObjectURL(item.href);
+        refs.qqShareDownloadList.replaceChildren();
+        refs.qqShareDownloads.hidden = true;
+        refs.qqShareDownloads.open = false;
+        actions['share-with-system'].disabled = true;
+        showMessage(refs.qqShareStatus);
+    }
+
+    function canSharePreparedFiles() {
+        return qqShareFiles.length > 0 && typeof navigator.share === 'function'
+            && navigator.canShare?.({ files: qqShareFiles }) !== false;
+    }
+
+    function closeQQShare() {
+        if (actions['close-qq-share'].disabled) return;
+        qqShareImages = [];
+        clearPreparedShare();
+        dialogs['qq-share'].close();
+    }
+
+    function openQQShare() {
+        if (!delivery?.isQQShareUnlocked() || !state.selected.size || qqSharing) return;
+        if (state.selected.size > maxShareImages) {
+            showMessage(refs.notice, `一次最多分享 ${maxShareImages} 张，请减少选图数量。`, 'warning');
+            return;
+        }
+        qqShareImages = [...state.selected.values()];
+        clearPreparedShare();
+        refs.qqShareForm.reset();
+        refs.qqShareCount.textContent = `已选 ${qqShareImages.length} 张图片`;
+        dialogs['qq-share'].showModal();
+    }
+
+    async function prepareQQShare(event) {
+        event.preventDefault();
+        if (qqSharing || actions['close-qq-share'].disabled) return;
+        clearPreparedShare();
+        const stripMetadata = refs.qqShareForm.elements.stripMetadata.checked;
+        await handleConfig(refs.qqShareForm, actions['close-qq-share'], refs.qqShareStatus, '正在准备图片…', async () => {
+            qqShareFiles = await delivery.prepareShareFiles(qqShareImages, stripMetadata);
+            for (const file of qqShareFiles) {
+                const row = make('li');
+                const download = make('a', '', file.name);
+                download.href = URL.createObjectURL(file);
+                download.download = file.name;
+                row.append(download);
+                refs.qqShareDownloadList.append(row);
+            }
+            const canShare = canSharePreparedFiles();
+            refs.qqShareDownloads.hidden = false;
+            refs.qqShareDownloads.open = !canShare;
+            showMessage(refs.qqShareStatus, canShare
+                ? '图片已准备好。打开分享菜单后选择 QQ。'
+                : '此浏览器无法直接分享这批图片。请下载图片后到 QQ 发送。', canShare ? 'success' : 'warning');
+        });
+        actions['share-with-system'].disabled = !canSharePreparedFiles();
+    }
+
+    async function shareWithSystem() {
+        if (qqSharing || !delivery.isQQShareUnlocked() || !canSharePreparedFiles()) return;
+        qqSharing = true;
+        actions['share-with-system'].disabled = true;
+        try {
+            await navigator.share({ files: qqShareFiles });
+            showMessage(refs.qqShareStatus, '已交给系统分享。发送结果请在 QQ 中查看。', 'success');
+        } catch (error) {
+            if (error.name !== 'AbortError') {
+                refs.qqShareDownloads.open = true;
+                showMessage(refs.qqShareStatus, '系统分享未完成。可以下载图片后到 QQ 发送。', 'warning');
+            }
+        } finally {
+            qqSharing = false;
+            actions['share-with-system'].disabled = !canSharePreparedFiles();
+        }
     }
 
     function openLocalReset() {
@@ -1936,6 +2053,19 @@ export async function mount() {
     actions['new-post'].addEventListener('click', openNewPost);
     actions.sync.addEventListener('click', openSync);
     actions.network.addEventListener('click', openNetwork);
+    actions['open-feature-unlock'].addEventListener('click', openFeatureUnlock);
+    actions['lock-qq-share'].addEventListener('click', lockShare);
+    refs.shareUnlockForm.addEventListener('submit', unlockShare);
+    dialogs['feature-unlock'].addEventListener('close', () => refs.shareUnlockForm.reset());
+    actions['open-qq-share'].addEventListener('click', openQQShare);
+    actions['share-with-system'].addEventListener('click', shareWithSystem);
+    refs.qqShareForm.addEventListener('submit', prepareQQShare);
+    refs.qqShareForm.elements.stripMetadata.addEventListener('change', clearPreparedShare);
+    actions['close-qq-share'].addEventListener('click', closeQQShare);
+    dialogs['qq-share'].addEventListener('cancel', event => {
+        event.preventDefault();
+        closeQQShare();
+    });
     actions['reset-local'].addEventListener('click', openLocalReset);
     actions['cancel-reset-local'].addEventListener('click', () => dialogs['reset-local'].close());
     refs.resetLocalForm.addEventListener('input', syncLocalResetConfirmation);
@@ -1953,7 +2083,7 @@ export async function mount() {
     dialogs.target.addEventListener('close', () => { fields.webhookUrl.value = ''; });
     refs.targetForm.addEventListener('submit', updateTarget);
     fields.webhookId.addEventListener('change', syncWebhook);
-    for (const name of ['webhook', 'import', 'new-post', 'sync', 'network', 'reset-local']) {
+    for (const name of ['webhook', 'import', 'new-post', 'sync', 'network', 'feature-unlock', 'reset-local']) {
         const close = actions[`close-${name}`];
         close.addEventListener('click', () => dialogs[name].close());
         dialogs[name].addEventListener('cancel', event => { if (close.disabled) event.preventDefault(); });

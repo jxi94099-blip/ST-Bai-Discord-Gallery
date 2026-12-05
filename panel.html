@@ -100,6 +100,7 @@
         <button type="button" class="bd-button bd-primary" data-action="review" disabled><i class="fa-solid fa-paper-plane" aria-hidden="true"></i> 上传未上传过的</button>
         <button type="button" class="bd-button bd-subtle" data-action="review-all" disabled>上传全部</button>
       </div>
+      <button type="button" class="bd-button bd-subtle bd-share-entry" data-action="open-qq-share" hidden disabled><i class="fa-solid fa-share-nodes" aria-hidden="true"></i> 分享到 QQ</button>
       <p class="bd-notice" data-ref="notice" role="status" hidden></p>
       <section class="bd-results" data-ref="resultsSection" aria-labelledby="bd-results-title" hidden>
         <h3 id="bd-results-title">发送记录</h3>
@@ -266,8 +267,41 @@
     <p class="bd-muted">两种方式都使用你自己保存的帖子和 Webhook，可以添加已有帖子或新建帖子。经 VPS 发送沿用当前酒馆地址和端口。</p>
     <a href="https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery#vps" target="_blank" rel="noopener noreferrer">VPS 部署说明</a>
     <p class="bd-notice" data-ref="networkStatus" role="status" hidden></p>
-    <div class="bd-form-actions bd-network-actions"><button type="button" class="bd-text bd-danger-text" data-action="reset-local">清除本机数据</button><button type="submit" class="bd-button bd-primary">保存发送方式</button></div>
+    <div class="bd-form-actions bd-network-actions">
+      <div class="bd-network-links">
+        <button type="button" class="bd-text" data-action="open-feature-unlock">功能解锁</button>
+        <button type="button" class="bd-text bd-danger-text" data-action="reset-local">清除本机数据</button>
+      </div>
+      <button type="submit" class="bd-button bd-primary">保存发送方式</button>
+    </div>
   </form>
+</dialog>
+
+<dialog class="bd bd-modal" data-dialog="feature-unlock" aria-labelledby="bd-feature-unlock-title">
+  <header class="bd-modal-header"><h2 id="bd-feature-unlock-title">功能解锁</h2><button type="button" class="bd-icon" data-action="close-feature-unlock" aria-label="关闭功能解锁"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></header>
+  <form class="bd-form" data-ref="shareUnlockForm">
+    <label class="bd-field">功能密钥<input name="accessKey" type="password" maxlength="128" required autocomplete="off" spellcheck="false" autocapitalize="off" autofocus></label>
+    <div class="bd-form-actions"><button type="submit" class="bd-button bd-primary">解锁</button></div>
+  </form>
+  <button type="button" class="bd-button bd-subtle" data-action="lock-qq-share" hidden>重新锁定</button>
+  <p class="bd-notice" data-ref="shareUnlockStatus" role="status" hidden></p>
+</dialog>
+
+<dialog class="bd bd-modal" data-dialog="qq-share" aria-labelledby="bd-qq-share-title">
+  <header class="bd-modal-header"><h2 id="bd-qq-share-title">分享到 QQ</h2><button type="button" class="bd-icon" data-action="close-qq-share" aria-label="关闭分享到 QQ"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></header>
+  <form class="bd-form" data-ref="qqShareForm">
+    <p class="bd-muted" data-ref="qqShareCount"></p>
+    <label class="bd-privacy"><input type="checkbox" name="stripMetadata" checked><span>移除生图参数</span></label>
+    <div class="bd-form-actions">
+      <button type="submit" class="bd-button bd-subtle">准备图片</button>
+      <button type="button" class="bd-button bd-primary" data-action="share-with-system" disabled>打开分享菜单</button>
+    </div>
+  </form>
+  <details class="bd-help" data-ref="qqShareDownloads" hidden>
+    <summary>下载图片</summary>
+    <ul class="bd-destination-list" data-ref="qqShareDownloadList"></ul>
+  </details>
+  <p class="bd-notice" data-ref="qqShareStatus" role="status" hidden></p>
 </dialog>
 
 <dialog class="bd bd-modal" data-dialog="reset-local" aria-labelledby="bd-reset-local-title" aria-describedby="bd-reset-local-description">

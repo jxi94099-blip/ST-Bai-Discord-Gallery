@@ -1,5 +1,6 @@
 import { stripGenerationMetadata } from './image-metadata.js';
 import { stripStealthPng } from './stealth-png.js';
+import { qqShareKeyHash } from './qq-share-key.js';
 import { createCloudConfiguration } from './cloud-configuration.js';
 import { gallerySource, isGeneratedStarmapImage, isImportedStarmapImage, previewFolder } from './role-routing.js';
 
@@ -14,6 +15,8 @@ const idPattern = /^\d{17,20}$/;
 const imageTypes = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
 export const maxImageBytes = 20 * 1024 * 1024;
 const maxAttachments = 10;
+export const maxShareImages = 10;
+const maxShareBytes = 64 * 1024 * 1024;
 // Leave room for multipart headers below Discord's 25 MiB request limit.
 const maxBatchBytes = 25 * 1024 * 1024 - 32 * 1024;
 const discordHosts = new Set(['discord.com', 'www.discord.com', 'discordapp.com', 'ptb.discord.com', 'canary.discord.com']);
@@ -260,8 +263,7 @@ function splitBatchError() {
     return new RequestError(413, '这条评论的附件超过 Discord 限制，需要拆成多条发送。', 'split-batch');
 }
 
-async function prepareImage(fetchGallery, reference, stripMetadata) {
-    const { folder, fileName } = reference ?? {};
+async function prepareGalleryAttachment(fetchGallery, { folder, fileName } = {}, stripMetadata) {
     const { bytes, mime } = await readGalleryImage(fetchGallery, folder, fileName);
     let clean = bytes;
     let attachment = bytes;
@@ -274,10 +276,16 @@ async function prepareImage(fetchGallery, reference, stripMetadata) {
             throw new RequestError(415, '这张图的文件结构无法无损清理参数，附件未发送。若确定可以发送原文件，请取消勾选后重试。');
         }
     }
-    const hash = await imageHash(clean);
-    const rawHash = clean === bytes ? hash : await imageHash(bytes);
-    const source = { folder, fileName, stripMetadata, sha256: stripMetadata ? hash : rawHash };
     if (attachment.length > maxImageBytes) throw new RequestError(413, '清理参数后，单张图片仍超过 20 MiB。');
+    return { raw: bytes, clean, attachment, mime };
+}
+
+async function prepareImage(fetchGallery, reference, stripMetadata) {
+    const { folder, fileName } = reference ?? {};
+    const { raw, clean, attachment, mime } = await prepareGalleryAttachment(fetchGallery, { folder, fileName }, stripMetadata);
+    const hash = await imageHash(clean);
+    const rawHash = clean === raw ? hash : await imageHash(raw);
+    const source = { folder, fileName, stripMetadata, sha256: stripMetadata ? hash : rawHash };
     if (stripMetadata && attachment !== clean) source.stealthPng = true;
     return { bytes: attachment, mime, fileName, hash, rawHash, source };
 }
@@ -524,6 +532,11 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
     const receiptKey = `${key}/unsynced-receipts`;
     const routeKey = `${key}/network`;
     const markedKey = `${key}/marked-queues`;
+    const qqShareKey = `${key}/qq-share`;
+    function isQQShareUnlocked() {
+        try { return Boolean(qqShareKeyHash && storage.getItem(qqShareKey) === qqShareKeyHash); }
+        catch { return false; }
+    }
     function rawMarkedQueues() {
         const raw = storage.getItem(markedKey);
         const queues = raw ? JSON.parse(raw) : [];
@@ -818,16 +831,42 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
     }
     return {
         getNetworkMode: () => mode,
+        isQQShareUnlocked,
+        async unlockQQShare(value) {
+            const input = typeof value === 'string' ? value.trim() : '';
+            if (!qqShareKeyHash || !input || input.length > 128 || await imageHash(new TextEncoder().encode(input)) !== qqShareKeyHash) {
+                throw new RequestError(403, '密钥不正确。');
+            }
+            storage.setItem(qqShareKey, qqShareKeyHash);
+        },
+        lockQQShare() {
+            storage.removeItem(qqShareKey);
+        },
+        async prepareShareFiles(references, stripMetadata) {
+            if (!isQQShareUnlocked()) throw new RequestError(403, '请先解锁分享功能。');
+            if (!references.length || references.length > maxShareImages) {
+                throw new RequestError(400, `请选择 1–${maxShareImages} 张图片。`);
+            }
+            const files = [];
+            let size = 0;
+            for (const reference of references) {
+                const { attachment, mime } = await prepareGalleryAttachment(fetchGallery, reference, stripMetadata);
+                size += attachment.length;
+                if (size > maxShareBytes) throw new RequestError(413, '这批图片超过 64 MiB，请减少选图数量再分享。');
+                files.push(new File([attachment], reference.fileName, { type: mime }));
+            }
+            return files;
+        },
         readMarkedQueues: rawMarkedQueues,
         withMarkedQueues(action) {
             return withMarkedQueueLock(() => action(rawMarkedQueues(), queues => storage.setItem(markedKey, JSON.stringify(queues))));
         },
         resetLocalData() {
             return withMarkedQueueLock(() => exclusive(() => {
-                const keys = [`${key}/sync`, receiptKey, markedKey, key, galleryThemeKey];
+                const keys = [`${key}/sync`, receiptKey, markedKey, qqShareKey, key, galleryThemeKey];
                 if (legacyAccount !== account && typeof legacyAccount === 'string' && /^[a-f0-9]{32}$/.test(legacyAccount)) {
                     const legacyKey = namespace + legacyAccount;
-                    for (const suffix of ['/sync', '/unsynced-receipts', '/marked-queues', '/network', '']) keys.push(legacyKey + suffix);
+                    for (const suffix of ['/sync', '/unsynced-receipts', '/marked-queues', '/network', '/qq-share', '']) keys.push(legacyKey + suffix);
                 }
                 try {
                     for (const name of keys) storage.removeItem(name);

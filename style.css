@@ -362,6 +362,8 @@
 .bd-form-actions { display: flex; justify-content: flex-end; align-items: center; gap: 10px; padding-top: 14px; }
 .bd-network-actions { justify-content: space-between; flex-wrap: wrap; }
 .bd-network-actions button { min-height: 44px; }
+.bd-network-links { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.bd-share-entry { width: 100%; min-height: 44px; margin-top: 8px; }
 .bd-form-actions .bd-delete { margin-right: auto; }
 .bd-delete-details { display: grid; gap: 8px; }
 .bd .bd-danger-text { color: var(--bd-warning); }
