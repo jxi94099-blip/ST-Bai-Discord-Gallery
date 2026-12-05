@@ -96,7 +96,7 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 ## 选图
 
 - 点「刷新图库」旁的灯泡，可以选择「夜间」「牛皮纸」「纯白」。主题应用到图库、预览和设置，选择会保存在当前浏览器。
-- 「图片来源」默认显示全部图片，可切换到柏宝绘或星航仪。同名角色在「全部图片」里合并显示。
+- 「图片来源」默认显示全部图片。「图片来源」和「标记来源」只列出酒馆中已经安装且适配的生图扩展。卸载后，已经保存的图仍可在「全部图片」里查看。同名角色会合并显示。
 - 可以点选多张图。在电脑上按住 Shift 点击，可从上次点选的位置连续选中一段。
 - 「选择」菜单中的「全选」「已上传」「未上传」适用于当前筛选结果，包括尚未显示的图片。「已上传」和「未上传」按当前目标帖子核对插件发送记录，结果待确认的图会跳过。同一张图发过其他帖子，仍可算作当前帖子的未上传图。
 - 点开图片预览，可以用图片两侧的按钮、方向键或在图上横滑来切换。预览底部可勾选或取消选择当前图。
@@ -144,4 +144,4 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 
 旧的待确认图片会跳过，队列继续发送其余图片。若已在 Discord 核对这些图片尚未发出，可以在「发送记录」单张重试，或点「核对后重试 N 张」，选择「逐张发送」或「合并发送」。合并重试会按目标和原来的生图参数清理设置分组，每条回复最多 10 张。
 
-[2.9.5 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.9.5.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)
+[2.9.6 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.9.6.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)

@@ -1,6 +1,7 @@
 import { connectBrowserDelivery, galleryImagePath } from './browser-delivery.js';
 import { attachedRole, explicitRoleTarget, galleryRoles, gallerySource, matchingRole, matchingRoleTarget, matchingTarget, previewFolder, roleName } from './role-routing.js';
 import { importStarmapChatImages, importStarmapFiles, starmapChatGallery } from './starmap-gallery.js';
+import { imageSourceLabel, installedImageSourceOptions } from './image-sources.js';
 import { addMarks, cancelDisabledCleanup, clearMarks, collectTrackedMarks, forgetCleanup, groupMarkedDestinations, markedDestination, markedDispatches, markedScanScope, marksFor, pinMarkedRoutes, planMarkedBatch, readyForCleanup, rememberSentForCleanup, removeTrackedRule, roleDistributionTarget, trackRole } from './marked-queues.js';
 
 const legacyApi = '/api/plugins/bai-discord';
@@ -425,6 +426,7 @@ export async function mount() {
         groups: new Map(), images: [], targets: [], webhooks: [], selected: new Map(), limit: pageSize, loading: false,
         sending: false, checking: false, anchor: '', editing: '', results: [], galleryIssue: '', settingsIssue: '', draft: null, deleteDraft: null,
         marked: [], queueBusy: false,
+        starmapFileImport: false,
     };
     const fields = refs.targetForm.elements;
     const hookFields = refs.webhookForm.elements;
@@ -546,7 +548,10 @@ export async function mount() {
         const waiting = state.marked.reduce((sum, queue) => sum + queue.images.length, 0);
         refs.markedSummary.textContent = waiting ? `${waiting} 张待发` : '';
         refs.source.disabled = inactive;
-        actions['import-chat-images'].hidden = refs.source.value === 'bai';
+        const showStarmapImport = [...refs.source.options].some(option => option.value === 'starmap')
+            && ['all', 'starmap'].includes(refs.source.value);
+        actions['import-chat-images'].hidden = !showStarmapImport;
+        actions['import-image-files'].hidden = !showStarmapImport || !state.starmapFileImport;
         actions['import-chat-images'].disabled = inactive;
         actions['import-image-files'].disabled = inactive;
         for (const button of refs.grid.querySelectorAll('.bd-choose')) {
@@ -669,7 +674,8 @@ export async function mount() {
             }
         }
         const counts = [added && `已补收 ${added} 张`, skipped && `${skipped} 张已在图库`, failed && `${failed} 张无法读取或保存`].filter(Boolean);
-        actions['import-image-files'].hidden = !failed && !!counts.length;
+        state.starmapFileImport = Boolean(failed) || !counts.length;
+        renderSelection();
         showMessage(refs.galleryNotice, counts.join(' · ') || '当前聊天没有可补收的星航仪图片。', failed || !counts.length ? 'warning' : 'success');
     }
 
@@ -805,12 +811,24 @@ export async function mount() {
         renderGallery();
         renderSelection();
         const getSettings = async () => (await connectedDelivery()).getSettings();
-        const [gallery, settings] = await Promise.allSettled([settingsOnly ? null : fetchGallery(), getSettings()]);
+        // Tavern Helper has no installed-extension list. Use the host's extension discovery.
+        const [gallery, settings, extensions] = await Promise.allSettled([
+            settingsOnly ? null : fetchGallery(),
+            getSettings(),
+            settingsOnly ? null : request('/api/extensions/discover', { signal: AbortSignal.timeout(5_000) }),
+        ]);
         let preferred = settingsOnly ? (refs.folders.value ? null : undefined) : refs.targets.value || (refs.folders.value ? '' : undefined);
         state.loading = false;
         actions.refresh.disabled = false;
         for (const action of ['add', 'edit', 'webhooks', 'sync']) actions[action].disabled = settings.status === 'rejected';
         actions.network.disabled = !delivery;
+        if (extensions.status === 'fulfilled' && Array.isArray(extensions.value)) {
+            const options = installedImageSourceOptions(extensions.value);
+            const source = refs.source.value;
+            setOptions(refs.source, [['all', '全部图片'], ...options], source);
+            setOptions(markedFields.source, [['all', '全部来源'], ...options], markedFields.source.value);
+            if (refs.source.value !== source) updateRoleOptions();
+        }
         if (gallery.status === 'fulfilled' && gallery.value) {
             const { images, failed } = gallery.value;
             state.images = images;
@@ -909,7 +927,7 @@ export async function mount() {
             for (const [folder, source] of folders) {
                 if (!folder || folder.includes('/')) continue;
                 if (state.targets.some(item => item.id !== target?.id && item.folder === folder)) continue;
-                const sourceName = source === 'bai' ? '柏宝绘' : '星航仪';
+                const sourceName = imageSourceLabel(source);
                 roleOptions.push([folder, folders.size > 1 ? `${name} · ${sourceName}` : name]);
             }
         }
@@ -1467,8 +1485,7 @@ export async function mount() {
         const visibleTargets = availableMarkedTargets();
         const routes = byRole ? groupMarkedDestinations(visibleTargets, queue?.images ?? []) : null;
         const rules = (queue?.rules ?? []).map(rule => {
-            const option = [...markedFields.source.options].find(item => item.value === rule.source);
-            const title = `${rule.role || '全部角色'} · ${option?.textContent ?? rule.source}`;
+            const title = `${rule.role || '全部角色'} · ${rule.source === 'all' ? '全部来源' : imageSourceLabel(rule.source)}`;
             const row = make('li');
             const controls = make('div', 'bd-marked-rule-controls');
             const label = make('label', 'bd-muted');
@@ -1771,7 +1788,7 @@ export async function mount() {
     });
     refs.source.addEventListener('change', () => {
         showMessage(refs.galleryNotice);
-        actions['import-image-files'].hidden = true;
+        state.starmapFileImport = false;
         state.limit = pageSize;
         state.anchor = '';
         updateRoleOptions();
