@@ -117,7 +117,7 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 
 在图片预览点「跳过自动发送」，可将这张图从所有待发队列移除。角色追踪、重新标记和队列自动删除都会跳过这张图，图库里的手动上传仍可使用。点「恢复自动发送」后，符合追踪规则的图片可以重新入队，也可以手动重新标记。
 
-待发队列、追踪规则和单张图的跳过设置保存在当前设备的浏览器里，按酒馆账号区分。个人 VPS 或浏览器直连用户更新扩展即可使用。管理员转发用户更新服务端到 2.9.0 后，也可以在批量选择和队列里识别待确认的记录。
+待发队列、追踪规则和单张图的跳过设置可随酒馆账号同步。开启同步后，由一台设备执行待发队列，图库里的手动上传仍可在各设备使用。换设备或把酒馆地址从 HTTP 换成 HTTPS 时，可到「跨设备同步 → 在此设备自动发送」切换。个人 VPS 或浏览器直连用户更新扩展即可使用。管理员转发用户更新服务端到 2.9.0 后，也可以在批量选择和队列里识别待确认的记录。
 
 ## 评论方式
 
@@ -139,7 +139,9 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 1. 在还能看到原来帖子和 Webhook 的设备上，打开「跨设备同步 → 开启同步」，设置至少 10 位的同步口令。
 2. 在另一台设备用同一个酒馆账号打开「跨设备同步」，输入同一个同步口令。之后打开图库或刷新即可读取共享配置。
 
-同步包括浏览器版的帖子、Webhook 和发送记录。首次解锁时会合并本机独有的帖子，同一个帖子优先用云端配置。配置在浏览器加密后存进酒馆账号的文件区。同步口令不会发送给酒馆，需自行保留。暂停此设备的同步会保留本机配置和已保存的云端配置。
+同步包括帖子、Webhook、角色默认帖子、发送记录、待发队列、追踪和自动删除规则、单图跳过、QQ 分享解锁状态、发送网络和主题。配置在浏览器加密后保存到酒馆账号的文件区。同步口令和 QQ 分享原始密钥需自行保留。
+
+从旧版升级时，请先在还保有原配置的地址打开图库，确认该地址已开启同步，再到新地址刷新或解锁。新同步的设置会从有旧配置的浏览器补齐。云端已有的同项设置优先，本机独有的帖子会合并。暂停此设备同步会保留本机设置和云端配置，并暂停此设备的自动发送。
 
 同步使用酒馆自带的用户文件接口。在 HTTP 环境下，扩展内的加密兼容代码来自 `@noble/ciphers` 和 `@noble/hashes` 2.4.0，许可证见 `sync-crypto.LICENSE.txt`。
 
@@ -149,4 +151,4 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 
 旧的待确认图片会跳过，队列继续发送其余图片。若已在 Discord 核对这些图片尚未发出，可以在「发送记录」单张重试，或点「核对后重试 N 张」，选择「逐张发送」或「合并发送」。合并重试会按目标和原来的生图参数清理设置分组，每条回复最多 10 张。
 
-[2.10.3 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.10.3.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)
+[2.11.0 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.11.0.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)

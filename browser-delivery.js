@@ -1,7 +1,7 @@
 import { stripGenerationMetadata } from './image-metadata.js';
 import { stripStealthPng } from './stealth-png.js';
 import { qqShareKeyHash } from './qq-share-key.js';
-import { createCloudConfiguration } from './cloud-configuration.js';
+import { createCloudConfiguration, linkMarkedTargets } from './cloud-configuration.js';
 import { gallerySource, isGeneratedStarmapImage, isImportedStarmapImage, previewFolder } from './role-routing.js';
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -10,6 +10,8 @@ const toHex = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, '
 const newId = () => toHex(crypto.getRandomValues(new Uint8Array(16)));
 const namespace = 'bai-discord/browser-v2/';
 export const galleryThemeKey = 'bai-discord/gallery-theme';
+const galleryThemes = new Set(['dark', 'light', 'white']);
+const networkModes = new Set(['browser', 'vps', 'managed']);
 
 const idPattern = /^\d{17,20}$/;
 const imageTypes = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
@@ -532,6 +534,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
     const receiptKey = `${key}/unsynced-receipts`;
     const routeKey = `${key}/network`;
     const markedKey = `${key}/marked-queues`;
+    const deviceKey = `${key}/queue-device`;
     const qqShareKey = `${key}/qq-share`;
     function isQQShareUnlocked() {
         try { return Boolean(qqShareKeyHash && storage.getItem(qqShareKey) === qqShareKeyHash); }
@@ -546,7 +549,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         return { queues: saved.queues, excluded: new Set(saved.excluded) };
     }
     const initialMode = storage.getItem(routeKey);
-    let mode = ['vps', 'managed'].includes(initialMode) ? initialMode : 'browser';
+    let mode = networkModes.has(initialMode) ? initialMode : 'browser';
     let sealKey;
     let sealFetchedAt;
     const probeRelay = (path, timeout = 8000) => relayRequest?.(`${relayApi}/${path}`, {
@@ -690,9 +693,58 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             throw new RequestError(500, '浏览器无法读取图库投递配置。请检查站点是否允许本地存储。');
         }
     }
+    function queueDevice() {
+        const saved = storage.getItem(deviceKey);
+        if (saved) return saved;
+        const id = newId();
+        storage.setItem(deviceKey, id);
+        return id;
+    }
+    function canRunMarked(marked) {
+        return !marked?.owner || marked.owner === queueDevice();
+    }
+    function localPreferences() {
+        const theme = storage.getItem(galleryThemeKey);
+        const network = storage.getItem(routeKey);
+        const share = storage.getItem(qqShareKey);
+        const settings = {};
+        if (galleryThemes.has(theme)) settings.theme = theme;
+        if (networkModes.has(network)) settings.network = network;
+        if (qqShareKeyHash && share === qqShareKeyHash) settings.qqShare = share;
+        return settings;
+    }
+    function applyPreferences(settings = {}) {
+        if (galleryThemes.has(settings.theme)) storage.setItem(galleryThemeKey, settings.theme);
+        if (networkModes.has(settings.network)) {
+            storage.setItem(routeKey, settings.network);
+            mode = settings.network;
+        }
+        if (Object.hasOwn(settings, 'qqShare')) {
+            if (qqShareKeyHash && settings.qqShare === qqShareKeyHash) storage.setItem(qqShareKey, qqShareKeyHash);
+            else storage.removeItem(qqShareKey);
+        }
+    }
+    function storeMarked({ queues, excluded }) {
+        storage.setItem(markedKey, JSON.stringify(excluded.length ? { queues, excluded } : queues));
+    }
+    function readPreferencesForSync(state) {
+        const local = localPreferences();
+        const preferences = { ...local, ...state.preferences };
+        if (Object.keys(preferences).length) state.preferences = preferences;
+        if (!state.marked) {
+            let marked;
+            try { marked = readMarkedState(); } catch { return state; }
+            if (marked.queues.length || marked.excluded.size) state.marked = linkMarkedTargets({
+                queues: marked.queues, excluded: [...marked.excluded], owner: marked.queues.length ? queueDevice() : null,
+            }, state.targets);
+        }
+        return state;
+    }
     function cache(state, required = false) {
         try {
             storage.setItem(key, JSON.stringify(state));
+            applyPreferences(state.preferences ?? {});
+            if (state.marked) storeMarked(state.marked);
         } catch {
             if (required) throw new RequestError(500, '浏览器无法保存投递记录。请检查该站点的存储空间和权限。');
         }
@@ -741,7 +793,10 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         unavailableUntil = 0;
         if (!update) return null;
         const receipts = readReceipts();
-        if (Object.keys(receipts).length) {
+        const prior = JSON.stringify(update.state.preferences);
+        const hadMarked = Boolean(update.state.marked);
+        readPreferencesForSync(update.state);
+        if (Object.keys(receipts).length || prior !== JSON.stringify(update.state.preferences) || (!hadMarked && update.state.marked)) {
             mergeReceipts(update.state, receipts);
             await update.save(update.state);
             storage.removeItem(receiptKey);
@@ -785,16 +840,18 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
     }
     function write(action, destination) {
         return exclusive(async () => {
-            if (destination && cloud?.paired() && Date.now() < unavailableUntil) return sendWithCache(action, destination);
+            const scheduled = destination?.scheduled && cloud?.paired();
+            if (destination && !scheduled && cloud?.paired() && Date.now() < unavailableUntil) return sendWithCache(action, destination);
             let update;
             try {
                 update = await syncedState();
             } catch (failure) {
-                if (!destination || !cloud?.paired() || !['sync-invalid', 'sync-offline'].includes(failure.code)) throw failure;
+                if (scheduled || !destination || !cloud?.paired() || !['sync-invalid', 'sync-offline'].includes(failure.code)) throw failure;
                 unavailableUntil = Date.now() + 15_000;
                 return sendWithCache(action, destination);
             }
             const state = update?.state ?? read();
+            if (scheduled && !canRunMarked(state.marked)) throw new RequestError(409, '自动发送已交给另一台设备。', 'sync-queue-owner');
             if (!update) mergeReceipts(state, readReceipts());
             const saveReceipts = update && destination ? receiptJournal(state) : null;
             let localOnly = false;
@@ -818,7 +875,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
                         try {
                             await update.save(state);
                         } catch (error) {
-                            if (!saveReceipts || (!confirmed?.length && !['sync-invalid', 'sync-offline'].includes(error.code))) throw error;
+                            if (!saveReceipts || (!confirmed?.length && (scheduled || !['sync-invalid', 'sync-offline'].includes(error.code)))) throw error;
                             if (!savedLocally) saveReceipts();
                             localOnly = true;
                             unavailableUntil = Date.now() + 15_000;
@@ -831,19 +888,53 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             });
         });
     }
+    async function setPreference(name, value) {
+        if (!cloud?.paired()) {
+            applyPreferences({ [name]: value });
+            return;
+        }
+        await write(async ({ state, save }) => {
+            state.preferences = { ...state.preferences, [name]: value };
+            await save();
+        });
+    }
+
+    async function syncMarked(action, automatic) {
+        const update = await exclusive(syncedState);
+        const marked = update.state.marked;
+        if (automatic && !canRunMarked(marked)) return;
+        const queues = marked?.queues ?? [];
+        const excluded = new Set(marked?.excluded);
+        let expected = JSON.stringify(marked);
+        const save = next => write(async ({ state, save: saveCloud }) => {
+            if (JSON.stringify(state.marked) !== expected) {
+                throw new RequestError(409, '另一台设备修改了待发队列，请刷新后重试。', 'sync-queue-conflict');
+            }
+            const owner = state.marked?.owner ?? (next.length ? queueDevice() : null);
+            state.marked = { queues: next, excluded: [...excluded], owner };
+            await saveCloud();
+            expected = JSON.stringify(state.marked);
+        });
+        return action(queues, save, excluded);
+    }
+    async function checkScheduledOwner() {
+        if (!cloud?.paired()) return;
+        const update = await exclusive(syncedState);
+        if (!canRunMarked(update.state.marked)) throw new RequestError(409, '自动发送已交给另一台设备。', 'sync-queue-owner');
+    }
     return {
         getNetworkMode: () => mode,
+        getGalleryTheme: () => storage.getItem(galleryThemeKey) ?? 'dark',
+        setGalleryTheme: theme => setPreference('theme', theme),
         isQQShareUnlocked,
         async unlockQQShare(value) {
             const input = typeof value === 'string' ? value.trim() : '';
             if (!qqShareKeyHash || !input || input.length > 128 || await imageHash(new TextEncoder().encode(input)) !== qqShareKeyHash) {
                 throw new RequestError(403, '密钥不正确。');
             }
-            storage.setItem(qqShareKey, qqShareKeyHash);
+            await setPreference('qqShare', qqShareKeyHash);
         },
-        lockQQShare() {
-            storage.removeItem(qqShareKey);
-        },
+        lockQQShare: () => setPreference('qqShare', null),
         async prepareShareFiles(references, stripMetadata) {
             if (!isQQShareUnlocked()) throw new RequestError(403, '请先解锁分享功能。');
             if (!references.length || references.length > maxShareImages) {
@@ -861,8 +952,19 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         },
         readMarkedQueues: () => readMarkedState().queues,
         readMarkedExclusions: () => readMarkedState().excluded,
-        withMarkedQueues(action) {
+        canRunMarkedQueues: () => !cloud?.paired() || canRunMarked(read().marked),
+        async mayDeleteMarkedImage(src) {
+            await checkScheduledOwner();
+            return !readMarkedState().excluded.has(src);
+        },
+        takeOverMarkedQueues: () => write(async ({ state, save }) => {
+            if (!cloud?.paired() || !state.marked) return;
+            state.marked.owner = queueDevice();
+            await save();
+        }),
+        withMarkedQueues(action, { automatic = false } = {}) {
             return withMarkedQueueLock(() => {
+                if (cloud?.paired()) return syncMarked(action, automatic);
                 let raw = storage.getItem(markedKey);
                 const { queues, excluded } = readMarkedState(raw);
                 const save = next => {
@@ -876,7 +978,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         },
         resetLocalData() {
             return withMarkedQueueLock(() => exclusive(() => {
-                const keys = [`${key}/sync`, receiptKey, markedKey, qqShareKey, key, galleryThemeKey];
+                const keys = [`${key}/sync`, receiptKey, markedKey, qqShareKey, deviceKey, key, galleryThemeKey];
                 if (legacyAccount !== account && typeof legacyAccount === 'string' && /^[a-f0-9]{32}$/.test(legacyAccount)) {
                     const legacyKey = namespace + legacyAccount;
                     for (const suffix of ['/sync', '/unsynced-receipts', '/marked-queues', '/network', '/qq-share', '']) keys.push(legacyKey + suffix);
@@ -904,36 +1006,37 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
                 if (status?.version !== 1) throw new RequestError(503, '当前云酒馆未启用兼容的 VPS 转发。请先按 GitHub 安装说明部署服务端。');
                 if (!status.connected) throw new RequestError(503, 'VPS 转发已启用，但服务器暂时连不上 Discord。');
             }
-            storage.setItem(routeKey, value);
-            mode = value;
+            await setPreference('network', value);
         },
         async getSettings() {
-            if (mode === 'managed') return managedSettings();
             if (mode === 'browser' && requiresSealedRelay() && !storage.getItem(routeKey)) {
                 const available = await getSealKey({ timeout: 2000, diagnose: false }).catch(() => null);
                 if (available && !storage.getItem(routeKey)) mode = 'vps';
             }
             try {
                 const update = await exclusive(syncedState);
-                if (!update) return publicSettings(read());
-                cache(update.state);
-                return publicSettings(update.state);
+                if (mode === 'managed') return managedSettings();
+                return publicSettings(update?.state ?? read());
             } catch (error) {
                 if (!error.code?.startsWith('sync-')) throw error;
-                return { ...publicSettings(read()), syncWarning: error.message };
+                const current = mode === 'managed' ? await managedSettings() : publicSettings(read());
+                return { ...current, syncWarning: error.message };
             }
         },
         syncStatus: () => cloud.status(),
         connectSync: ({ password, setup }) => exclusive(async () => {
-            const state = await cloud.connect(password, read(), setup);
+            const { preferences, marked, ...local } = read();
+            const state = await cloud.connect(password, readPreferencesForSync(local), setup);
             cache(state);
-            return publicSettings(state);
+            return mode === 'managed' ? managedSettings() : publicSettings(state);
         }),
         disconnectSync: () => exclusive(async () => {
             const state = read();
             mergeReceipts(state, readReceipts());
             cache(state, true);
             cloud.disconnect();
+            const { queues, excluded } = readMarkedState();
+            if (queues.length) storeMarked({ queues: queues.map(queue => ({ ...queue, enabled: false })), excluded: [...excluded] });
             storage.removeItem(receiptKey);
             return publicSettings(state);
         }),
@@ -1006,6 +1109,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             if (mode === 'managed') {
                 const { targetId, threadId, retryPending, stripMetadata, resendUploaded, folder, fileName } = body;
                 await checkManagedImageSupport([body], stripMetadata);
+                if (body.scheduled) await checkScheduledOwner();
                 return managedRequest('/send', { targetId, threadId, retryPending, stripMetadata, resendUploaded, folder, fileName });
             }
             const [result] = await write(context => sendImages(context, body, [body], fetchGallery, fetchDiscord), body);
@@ -1019,6 +1123,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             if (mode === 'managed') {
                 const { targetId, threadId, retryPending, stripMetadata, resendUploaded } = body;
                 await checkManagedImageSupport(images, stripMetadata);
+                if (body.scheduled) await checkScheduledOwner();
                 return managedRequest('/send-batch', {
                     targetId, threadId, retryPending, stripMetadata, resendUploaded,
                     images: images.map(({ folder, fileName }) => ({ folder, fileName })),

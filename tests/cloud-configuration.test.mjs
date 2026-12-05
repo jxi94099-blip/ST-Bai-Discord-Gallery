@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createCloudConfiguration } from '../cloud-configuration.js';
 import { createBrowserDelivery, galleryThemeKey } from '../browser-delivery.js';
+import { qqShareKeyHash } from '../qq-share-key.js';
 
 const password = 'fixture: a unique gallery passphrase';
 const path = '/user/files/bai-discord-sync-v1.txt';
@@ -77,6 +78,81 @@ test('old local settings migrate to the same account and a new device can edit t
     await assert.rejects(desktop.deleteTarget('old-id'), { code: 'sync-offline' });
     assert.equal((await desktop.disconnectSync()).targets.length, 2);
     assert.equal((await desktop.getSettings()).targets.length, 2);
+});
+
+test('an already paired old address restores all portable settings and queues at a new address', async () => {
+    const cloud = sharedAccount();
+    const oldStorage = localStore();
+    const newStorage = localStore();
+    const key = 'bai-discord/browser-v2/test';
+    const title = '原来的待发角色';
+    const image = { src: '/user/images/test/pending.png', folder: 'test', fileName: 'pending.png', role: title };
+    const queue = {
+        targetId: 'fixture-post', threadId: first, enabled: true, images: [image],
+        rules: [{ role: title, source: 'all', seen: [image.src], deleteAfterSend: true }],
+    };
+    const oldSync = createCloudConfiguration({ keyPrefix: key, storage: oldStorage, request: cloud.request, fetchFile: cloud.fetchFile });
+    await oldSync.connect(password, { ...empty(), targets: [{ id: 'synced-post', guildId: guild, threadId: first }] }, true);
+    oldStorage.setItem(galleryThemeKey, 'light');
+    oldStorage.setItem(key + '/network', 'vps');
+    oldStorage.setItem(key + '/qq-share', qqShareKeyHash);
+    oldStorage.setItem(key + '/marked-queues', JSON.stringify({ queues: [queue], excluded: ['/user/images/test/skip.png'] }));
+    const device = storage => createBrowserDelivery({ account: 'test', storage, syncRequest: cloud.request, syncFetch: cloud.fetchFile });
+    const old = device(oldStorage);
+    const fresh = device(newStorage);
+    await old.getSettings();
+    assert.doesNotMatch(cloud.file, /原来的待发角色|pending\.png|skip\.png/);
+    assert.equal(cloud.file.includes(qqShareKeyHash), false);
+    await fresh.connectSync({ password, setup: false });
+    assert.equal(fresh.getGalleryTheme(), 'light');
+    assert.equal(fresh.getNetworkMode(), 'vps');
+    assert.equal(fresh.isQQShareUnlocked(), true);
+    assert.deepEqual(fresh.readMarkedQueues(), [{ ...queue, targetId: 'synced-post' }]);
+    assert.deepEqual([...fresh.readMarkedExclusions()], ['/user/images/test/skip.png']);
+    assert.equal(fresh.canRunMarkedQueues(), false);
+    await fresh.withMarkedQueues(() => assert.fail('only the selected device may run automatically'), { automatic: true });
+
+    await fresh.takeOverMarkedQueues();
+    await old.withMarkedQueues(() => assert.fail('the previous device should stop'), { automatic: true });
+    await assert.rejects(old.send({ scheduled: true, targetId: 'fixture-post', threadId: first }), { code: 'sync-queue-owner' });
+    await fresh.withMarkedQueues(async (queues, save, excluded) => {
+        queues[0].images = [];
+        excluded.add(image.src);
+        await save(queues);
+    }, { automatic: true });
+    await fresh.setGalleryTheme('white');
+    await fresh.setNetworkMode('browser');
+    await fresh.lockQQShare();
+    await old.getSettings();
+    assert.equal(old.getGalleryTheme(), 'white');
+    assert.equal(old.getNetworkMode(), 'browser');
+    assert.equal(old.isQQShareUnlocked(), false);
+    assert.deepEqual(old.readMarkedQueues()[0].images, []);
+    assert.equal(old.readMarkedExclusions().has(image.src), true);
+
+    await fresh.disconnectSync();
+    assert.equal(fresh.readMarkedQueues()[0].enabled, false);
+    await old.getSettings();
+    assert.equal(old.readMarkedQueues()[0].enabled, true);
+    cloud.goOffline();
+    await assert.rejects(old.send({ scheduled: true, targetId: 'fixture-post', threadId: first }), { code: 'sync-offline' });
+});
+
+test('a stale marked queue edit cannot replace a concurrent edit on another address', async () => {
+    const cloud = sharedAccount();
+    const device = () => createBrowserDelivery({ account: 'test', storage: localStore(), syncRequest: cloud.request, syncFetch: cloud.fetchFile, locks: null });
+    const a = device();
+    const b = device();
+    await a.connectSync({ password, setup: true });
+    await b.connectSync({ password, setup: false });
+    await a.withMarkedQueues(async (queues, save) => {
+        await b.withMarkedQueues(async (current, commit, excluded) => {
+            excluded.add('skip');
+            await commit(current);
+        });
+        await assert.rejects(save(queues), { code: 'sync-queue-conflict' });
+    });
+    assert.deepEqual([...a.readMarkedExclusions()], ['skip']);
 });
 
 test('local reset clears corrupt browser data and disconnects only this device from the cloud', async () => {

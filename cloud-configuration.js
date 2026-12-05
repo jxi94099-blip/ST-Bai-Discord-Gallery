@@ -47,6 +47,20 @@ function validRecord(record) {
         && record.data.length <= MAX_FILE_LENGTH;
 }
 
+export function linkMarkedTargets(marked, targets) {
+    const byThread = new Map(targets.map(target => [target.threadId, target]));
+    const relink = image => {
+        const target = byThread.get(image.markedRoute?.threadId);
+        return target ? { ...image, markedRoute: { ...image.markedRoute, id: target.id } } : image;
+    };
+    return { ...marked, queues: marked.queues.map(queue => ({
+        ...queue,
+        targetId: byThread.get(queue.threadId)?.id ?? queue.targetId,
+        images: queue.images.map(relink),
+        ...(queue.cleanup && { cleanup: queue.cleanup.map(relink) }),
+    })) };
+}
+
 function mergeLocal(remote, local) {
     const threads = new Set(remote.targets.map(target => `${target.guildId}:${target.threadId}`));
     const ids = new Set(remote.targets.map(target => target.id));
@@ -79,7 +93,10 @@ function mergeLocal(remote, local) {
     for (const [key, receipt] of Object.entries(local.receipts)) {
         if (!receipts[key] || (receipt.messageId && !receipts[key].messageId)) receipts[key] = receipt;
     }
-    return { targets, webhooks, receipts, pendingPosts: { ...local.pendingPosts, ...remote.pendingPosts } };
+    const merged = { ...remote, targets, webhooks, receipts, pendingPosts: { ...local.pendingPosts, ...remote.pendingPosts } };
+    if (local.preferences || remote.preferences) merged.preferences = { ...local.preferences, ...remote.preferences };
+    if (local.marked && !remote.marked) merged.marked = linkMarkedTargets(local.marked, targets);
+    return merged;
 }
 
 export function createCloudConfiguration({ request, storage, keyPrefix, fetchFile = globalThis.fetch, subtle = globalThis.crypto.subtle }) {
@@ -184,7 +201,8 @@ export function createCloudConfiguration({ request, storage, keyPrefix, fetchFil
             const key = await deriveKey(password, unpack(salt), subtle);
             const saved = remote ? await decrypt(remote, key) : null;
             const hasLocalData = local.targets.length || Object.keys(local.webhooks).length
-                || Object.keys(local.receipts).length || Object.keys(local.pendingPosts ?? {}).length;
+                || Object.keys(local.receipts).length || Object.keys(local.pendingPosts ?? {}).length
+                || local.preferences || local.marked;
             const state = saved && hasLocalData ? mergeLocal(saved, local) : saved ?? local;
             if (!saved || JSON.stringify(saved) !== JSON.stringify(state)) await upload(state, key, salt, remote);
             try {
