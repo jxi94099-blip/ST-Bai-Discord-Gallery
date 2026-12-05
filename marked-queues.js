@@ -30,6 +30,8 @@ export function markedScanScope(queues) {
 
 const ruleKey = rule => JSON.stringify([rule.role, rule.source]);
 const deletesAfterSend = (queue, image) => queue.rules.some(rule => rule.deleteAfterSend === true && image.trackedBy?.includes(ruleKey(rule)));
+export const clearsReceiptAfterDelete = (queue, image) => queue.rules.some(rule =>
+    rule.deleteAfterSend === true && rule.clearReceiptAfterDelete === true && image.trackedBy?.includes(ruleKey(rule)));
 
 export function collectTrackedMarks(queue, images, excluded) {
     let changed = false;

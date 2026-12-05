@@ -134,6 +134,23 @@ test('an already paired old address restores all portable settings and queues at
     assert.equal(fresh.readMarkedQueues()[0].enabled, false);
     await old.getSettings();
     assert.equal(old.readMarkedQueues()[0].enabled, true);
+    await old.takeOverMarkedQueues();
+    await old.withMarkedQueues(async (queues, save, excluded, protectedPaths) => {
+        excluded.delete(image.src);
+        protectedPaths.add(image.src);
+        await save(queues);
+    });
+    assert.equal(await old.mayDeleteMarkedImage(image.src), false);
+    assert.equal(await old.mayDeleteImage(image.src), false);
+    const other = device(localStore());
+    await other.connectSync({ password, setup: false });
+    assert.equal(other.readProtectedImages().has(image.src), true);
+    await other.withMarkedQueues(async (queues, save, excluded, protectedPaths) => {
+        protectedPaths.delete(image.src);
+        await save(queues);
+    });
+    assert.equal(await old.mayDeleteImage(image.src), true);
+    assert.equal(await old.mayDeleteMarkedImage(image.src), true);
     cloud.goOffline();
     await assert.rejects(old.send({ scheduled: true, targetId: 'fixture-post', threadId: first }), { code: 'sync-offline' });
 });

@@ -468,7 +468,7 @@ async function sendImages({ state, save }, body, references, fetchGallery, fetch
     if (!target) throw new RequestError(409, '目标帖子配置已变更，请刷新后重新选择。');
     const webhook = state.webhooks[target.webhookId];
     if (!webhook) throw new RequestError(400, '请先为目标帖子配置 Webhook。');
-    const messageLink = messageId => `https://discord.com/channels/${target.guildId}/${target.threadId}/${messageId}`;
+    const messageLink = messageId => `https://discord.com/channels/${target.guildId}/${target.threadId}${messageId ? '/' + messageId : ''}`;
     const results = [];
     const pending = new Map();
     const attachments = [];
@@ -485,12 +485,14 @@ async function sendImages({ state, save }, body, references, fetchGallery, fetch
         }
         const key = `${target.threadId}:${image.hash}`;
         const receipt = state.receipts[key];
-        const rawReceipt = state.receipts[`${target.threadId}:${image.rawHash}`];
-        const previousMessage = receipt?.messageId ?? rawReceipt?.messageId;
-        const hasPending = (receipt ?? rawReceipt)?.pending === true;
+        const rawKey = `${target.threadId}:${image.rawHash}`;
+        const rawReceipt = state.receipts[rawKey];
+        const previous = [receipt, rawReceipt].find(value => value?.messageId || value?.reviewed === 'uploaded');
+        const reviewToken = receipt?.reviewToken ?? rawReceipt?.reviewToken;
+        const hasPending = receipt?.pending || rawReceipt?.pending;
         const resend = resendUploaded === true && (retryPending !== true || hasPending);
-        if (previousMessage && !resend) {
-            results[index] = { status: 'duplicate', link: messageLink(previousMessage) };
+        if (previous && !resend && !(hasPending && retryPending === true)) {
+            results[index] = { status: 'duplicate', link: messageLink(previous.messageId) };
         } else if (hasPending && retryPending !== true) {
             results[index] = failedImage(new RequestError(409, '上次发送未确认，本次已跳过。', 'pending-existing'));
         } else {
@@ -499,12 +501,14 @@ async function sendImages({ state, save }, body, references, fetchGallery, fetch
                 if (bytes > maxBatchBytes) throw splitBatchError();
                 attachments.push(image);
             }
-            if (!pending.has(key)) pending.set(key, { receipt, previousMessage, indices: [] });
-            pending.get(key).indices.push(index);
+            if (!pending.has(key)) pending.set(key, { receipt, previous, reviewToken, rawKeys: new Set(), indices: [] });
+            const entry = pending.get(key);
+            if (rawKey !== key && rawReceipt?.pending) entry.rawKeys.add(rawKey);
+            entry.indices.push(index);
         }
     }
     if (!pending.size) return results;
-    for (const [key, { previousMessage }] of pending) state.receipts[key] = { messageId: previousMessage, pending: true };
+    for (const [key, { previous, reviewToken }] of pending) state.receipts[key] = { ...previous, reviewToken, pending: true };
     await save();
     let messageId;
     try {
@@ -525,8 +529,9 @@ async function sendImages({ state, save }, body, references, fetchGallery, fetch
         }
         return results;
     }
-    for (const [key, { indices }] of pending) {
-        state.receipts[key] = { messageId };
+    for (const [key, { indices, reviewToken, rawKeys }] of pending) {
+        state.receipts[key] = { messageId, reviewToken };
+        for (const rawKey of rawKeys) state.receipts[rawKey] = { messageId, reviewToken: state.receipts[rawKey]?.reviewToken };
         for (const [position, index] of indices.entries()) {
             results[index] = { status: position === 0 || resendUploaded === true ? 'sent' : 'duplicate', link: messageLink(messageId) };
         }
@@ -539,6 +544,10 @@ async function sendImages({ state, save }, body, references, fetchGallery, fetch
     }
     return results;
 }
+
+const receiptIdPattern = /^\d{17,20}:[a-f0-9]{64}$/;
+const isRecordedUpload = receipt => Boolean(receipt && !receipt.pending && (receipt.messageId || receipt.reviewed === 'uploaded'));
+const imageReceiptIds = (threadId, { hash, rawHash }) => [...new Set([hash, rawHash].filter(value => typeof value === 'string').map(value => `${threadId}:${value}`))];
 
 export function createBrowserDelivery({ account, legacyAccount, storage = globalThis.localStorage, fetchGallery = globalThis.fetch, fetchDiscord = globalThis.fetch, locks = globalThis.navigator?.locks, syncRequest, syncFetch, relayRequest }) {
     const key = namespace + String(account);
@@ -553,11 +562,11 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
     }
     function readMarkedState(raw = storage.getItem(markedKey)) {
         const saved = raw ? JSON.parse(raw) : [];
-        if (Array.isArray(saved)) return { queues: saved, excluded: new Set() };
-        if (!Array.isArray(saved?.queues) || !Array.isArray(saved?.excluded)) {
+        if (Array.isArray(saved)) return { queues: saved, excluded: new Set(), protectedPaths: new Set() };
+        if (!Array.isArray(saved?.queues) || !Array.isArray(saved?.excluded) || (saved.protected !== undefined && !Array.isArray(saved.protected))) {
             throw new RequestError(500, '无法读取本设备的待发队列。');
         }
-        return { queues: saved.queues, excluded: new Set(saved.excluded) };
+        return { queues: saved.queues, excluded: new Set(saved.excluded), protectedPaths: new Set(saved.protected) };
     }
     const initialMode = storage.getItem(routeKey);
     let mode = networkModes.has(initialMode) ? initialMode : 'browser';
@@ -685,7 +694,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
     }
     const managedRequest = (path, data, signal) => relayRequest(managedApi + path, {
         method: data === undefined ? 'GET' : 'POST', data, redirect: 'error',
-        signal: signal ?? AbortSignal.timeout(path.startsWith('/send') ? 170_000 : path === '/prune-receipts' ? 45_000 : 8_000),
+        signal: signal ?? AbortSignal.timeout(path.startsWith('/send') ? 170_000 : path.includes('prune') ? 45_000 : path === '/resolve-pending' ? 30_000 : 8_000),
     });
     async function managedSettings({ requireTargets = true } = {}) {
         const settings = await managedRequest('/settings').catch(error => {
@@ -799,8 +808,8 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             else storage.removeItem(qqShareKey);
         }
     }
-    function storeMarked({ queues, excluded }) {
-        storage.setItem(markedKey, JSON.stringify(excluded.length ? { queues, excluded } : queues));
+    function storeMarked({ queues, excluded, protected: protectedPaths = [] }) {
+        storage.setItem(markedKey, JSON.stringify(excluded.length || protectedPaths.length ? { queues, excluded, protected: protectedPaths } : queues));
     }
     function readPreferencesForSync(state) {
         const local = localPreferences();
@@ -809,7 +818,8 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         if (!state.marked) {
             let marked;
             try { marked = readMarkedState(); } catch { return state; }
-            if (marked.queues.length || marked.excluded.size) state.marked = linkMarkedTargets({
+            if (marked.protectedPaths.size) state.deleteProtection ??= [...marked.protectedPaths];
+            if (marked.queues.length || marked.excluded.size || marked.protectedPaths.size) state.marked = linkMarkedTargets({
                 queues: marked.queues, excluded: [...marked.excluded], owner: marked.queues.length ? queueDevice() : null,
             }, state.targets);
         }
@@ -819,7 +829,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         try {
             storage.setItem(key, JSON.stringify(state));
             applyPreferences(state.preferences ?? {});
-            if (state.marked) storeMarked(state.marked);
+            if (state.marked) storeMarked({ ...state.marked, protected: state.deleteProtection });
         } catch {
             if (required) throw new RequestError(500, '浏览器无法保存投递记录。请检查该站点的存储空间和权限。');
         }
@@ -834,6 +844,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
     function mergeReceipts(state, receipts) {
         for (const [id, receipt] of Object.entries(receipts)) {
             const current = state.receipts[id];
+            if (current?.reviewToken && receipt.reviewToken !== current.reviewToken) continue;
             const localId = receipt.messageId;
             const remoteId = current?.messageId;
             if (!remoteId || (receipt.pending && localId === remoteId)
@@ -980,17 +991,21 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         if (automatic && !canRunMarked(marked)) return;
         const queues = marked?.queues ?? [];
         const excluded = new Set(marked?.excluded);
+        const protectedPaths = new Set(update.state.deleteProtection);
         let expected = JSON.stringify(marked);
+        let expectedProtection = JSON.stringify(update.state.deleteProtection);
         const save = next => write(async ({ state, save: saveCloud }) => {
-            if (JSON.stringify(state.marked) !== expected) {
+            if (JSON.stringify(state.marked) !== expected || JSON.stringify(state.deleteProtection) !== expectedProtection) {
                 throw new RequestError(409, '另一台设备修改了待发队列，请刷新后重试。', 'sync-queue-conflict');
             }
             const owner = state.marked?.owner ?? (next.length ? queueDevice() : null);
             state.marked = { queues: next, excluded: [...excluded], owner };
+            if (protectedPaths.size || state.deleteProtection) state.deleteProtection = [...protectedPaths];
             await saveCloud();
             expected = JSON.stringify(state.marked);
+            expectedProtection = JSON.stringify(state.deleteProtection);
         });
-        return action(queues, save, excluded);
+        return action(queues, save, excluded, protectedPaths);
     }
     async function checkScheduledOwner() {
         if (!cloud?.paired()) return;
@@ -1027,10 +1042,19 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         },
         readMarkedQueues: () => readMarkedState().queues,
         readMarkedExclusions: () => readMarkedState().excluded,
+        readProtectedImages: () => readMarkedState().protectedPaths,
         canRunMarkedQueues: () => !cloud?.paired() || canRunMarked(read().marked),
         async mayDeleteMarkedImage(src) {
             await checkScheduledOwner();
-            return !readMarkedState().excluded.has(src);
+            const { excluded, protectedPaths } = readMarkedState();
+            return !excluded.has(src) && !protectedPaths.has(src);
+        },
+        async mayDeleteImage(src) {
+            if (cloud?.paired()) {
+                const update = await exclusive(syncedState);
+                return !update.state.deleteProtection?.includes(src);
+            }
+            return !readMarkedState().protectedPaths.has(src);
         },
         takeOverMarkedQueues: () => write(async ({ state, save }) => {
             if (!cloud?.paired() || !state.marked) return;
@@ -1041,14 +1065,15 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             return withMarkedQueueLock(() => {
                 if (cloud?.paired()) return syncMarked(action, automatic);
                 let raw = storage.getItem(markedKey);
-                const { queues, excluded } = readMarkedState(raw);
+                const { queues, excluded, protectedPaths } = readMarkedState(raw);
                 const save = next => {
-                    const value = JSON.stringify(excluded.size ? { queues: next, excluded: [...excluded] } : next);
+                    const value = JSON.stringify(excluded.size || protectedPaths.size
+                        ? { queues: next, excluded: [...excluded], protected: [...protectedPaths] } : next);
                     if (storage.getItem(markedKey) !== raw) throw new RequestError(409, '另一个标签页已更新待发队列，请重试。');
                     storage.setItem(markedKey, value);
                     raw = value;
                 };
-                return action(queues, save, excluded);
+                return action(queues, save, excluded, protectedPaths);
             });
         },
         resetLocalData() {
@@ -1111,8 +1136,8 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             mergeReceipts(state, readReceipts());
             cache(state, true);
             cloud.disconnect();
-            const { queues, excluded } = readMarkedState();
-            if (queues.length) storeMarked({ queues: queues.map(queue => ({ ...queue, enabled: false })), excluded: [...excluded] });
+            const { queues, excluded, protectedPaths } = readMarkedState();
+            if (queues.length) storeMarked({ queues: queues.map(queue => ({ ...queue, enabled: false })), excluded: [...excluded], protected: [...protectedPaths] });
             storage.removeItem(receiptKey);
             return publicSettings(state);
         }),
@@ -1120,12 +1145,12 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         deleteWebhook: id => write(context => deleteWebhook(context, id)),
         importTargets: body => write(context => importTargets(context, body)),
         createPost: body => write(context => createPost(context, body, fetchGallery, fetchDiscord, inspectImages)),
-        async pruneMissingReceipts() {
+        async pruneMissingReceipts(ids) {
             try {
-                if (mode === 'managed') return (await managedRequest('/prune-receipts', {})).removed;
+                if (mode === 'managed') return (await managedRequest(ids ? '/prune-selected-receipts' : '/prune-receipts', ids ? { ids } : {})).removed;
                 return await write(async ({ state, save }) => {
-                    const known = Object.keys(state.receipts).filter(id => /^(\d{17,20}):[a-f0-9]{64}$/.test(id)
-                        && state.receipts[id]?.messageId && !state.receipts[id].pending);
+                    const known = (ids ?? Object.keys(state.receipts)).filter(id => receiptIdPattern.test(id)
+                        && (isRecordedUpload(state.receipts[id]) || (!ids && state.receipts[id]?.reviewed === 'new' && !state.receipts[id].pending)));
                     if (!known.length) return 0;
                     if (!relayRequest) throw new RequestError(404, '找不到图库核对接口。');
                     const result = await probeRelay('gallery-hashes', 45_000);
@@ -1140,12 +1165,57 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
                     return removed.length;
                 });
             } catch (error) {
-                if (error.status === 404) throw new RequestError(404, '清理旧上传记录需要 2.9.6 或更新的图库投递服务端。');
+                if (error.status === 404) throw new RequestError(404, `清理上传记录需要 ${ids && mode === 'managed' ? '2.9.7' : '2.9.6'} 或更新的图库投递服务端。`);
                 throw error;
             }
         },
-        async findUploaded(items) {
+        async resolvePending(items, disposition) {
+            if (!['uploaded', 'new'].includes(disposition)) throw new RequestError(400, '请选择核对结果。');
+            const updated = new Set();
+            const candidates = items.filter(({ target }) => target && !target.id.startsWith('legacy:'));
+            if (!candidates.length) return updated;
+            if (mode === 'managed') {
+                try {
+                    for (let offset = 0; offset < candidates.length; offset += 40) {
+                        const page = candidates.slice(offset, offset + 40);
+                        const images = page.map(({ image, target }) => ({
+                            folder: image.folder, fileName: image.fileName, targetId: target.id, threadId: target.threadId,
+                        }));
+                        const result = await managedRequest('/resolve-pending', { images, disposition });
+                        for (const index of result.updated) if (page[index]) updated.add(page[index].image.src);
+                    }
+                    return updated;
+                } catch (error) {
+                    if (error.status === 404) throw new RequestError(404, '管理员转发的待核对管理需要更新服务端到 2.9.7。');
+                    throw error;
+                }
+            }
+            const signal = AbortSignal.timeout(30_000);
+            return write(async ({ state, save }) => {
+                const valid = new Map(state.targets.map(target => [target.id, target.threadId]));
+                const reviewToken = newId();
+                let offset = 0;
+                for await (const inspected of scanGalleryHashes(candidates.map(({ image }) => image), signal)) {
+                    for (const result of inspected) {
+                        const { target, image } = candidates[offset++];
+                        if (result.error || valid.get(target.id) !== target.threadId) continue;
+                        const ids = imageReceiptIds(target.threadId, result).filter(id => state.receipts[id]);
+                        if (!ids.some(id => state.receipts[id]?.pending)) continue;
+                        for (const id of ids) {
+                            state.receipts[id] = { reviewed: disposition, reviewToken,
+                                ...(disposition === 'uploaded' && state.receipts[id].messageId && { messageId: state.receipts[id].messageId }) };
+                        }
+                        if (ids.length) updated.add(image.src);
+                    }
+                }
+                if (updated.size) await save();
+                return updated;
+            });
+        },
+        async findUploaded(items, includeKeys = false) {
             const uploaded = new Set();
+            const pending = new Set();
+            const receiptKeys = new Map();
             const unverified = new Set(items.filter(item => !item.target).map(item => item.image.src));
             let unreadable = 0;
             let unavailable = unverified.size;
@@ -1156,16 +1226,22 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
                     if (signal.aborted) throw signal.reason;
                     const page = candidates.slice(offset, offset + 40);
                     const images = page.map(({ image, target }) => ({ folder: image.folder, fileName: image.fileName, targetId: target.id }));
-                    const { results } = await managedRequest('/check', { images }, signal);
+                    const result = await managedRequest('/check', { images, includeKeys }, signal);
+                    const { results } = result;
                     if (!Array.isArray(results) || results.length !== page.length) throw new RequestError(502, '酒馆返回的上传记录不完整。');
-                    for (const [index, result] of results.entries()) {
-                        if (result === 'sent') uploaded.add(page[index].image.src);
-                        else if (result !== 'new') unverified.add(page[index].image.src);
-                        if (result === 'unreadable') unreadable++;
-                        if (result === 'unavailable') unavailable++;
+                    if (includeKeys && !Array.isArray(result.receiptKeys)) throw new RequestError(409, '自动清理上传记录需要 2.9.7 或更新的图库投递服务端。');
+                    for (const [index, status] of results.entries()) {
+                        const { src } = page[index].image;
+                        if (status === 'sent') {
+                            uploaded.add(src);
+                            if (includeKeys) receiptKeys.set(src, result.receiptKeys[index]);
+                        } else if (status !== 'new') unverified.add(src);
+                        if (status === 'pending') pending.add(src);
+                        if (status === 'unreadable') unreadable++;
+                        if (status === 'unavailable') unavailable++;
                     }
                 }
-                return { uploaded, unverified, unreadable, unavailable };
+                return { uploaded, pending, receiptKeys, unverified, unreadable, unavailable };
             }
             const update = await cloud?.start();
             const state = update?.state ?? read();
@@ -1177,17 +1253,20 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             for await (const inspected of scanGalleryHashes(candidates.map(({ image }) => image), signal)) {
                 for (const result of inspected) {
                     const { image, target } = candidates[offset++];
-                    const raw = receipts[`${target.threadId}:${result.rawHash}`];
-                    const clean = receipts[`${target.threadId}:${result.hash}`];
-                    if (raw?.pending || clean?.pending) unverified.add(image.src);
-                    else if (raw?.messageId || clean?.messageId) uploaded.add(image.src);
-                    else if (result.error) {
+                    const ids = imageReceiptIds(target.threadId, result);
+                    if (ids.some(id => receipts[id]?.pending)) {
+                        pending.add(image.src);
+                        unverified.add(image.src);
+                    } else if (ids.some(id => isRecordedUpload(receipts[id]))) {
+                        uploaded.add(image.src);
+                        if (includeKeys) receiptKeys.set(image.src, ids.filter(id => isRecordedUpload(receipts[id])));
+                    } else if (result.error) {
                         unreadable++;
                         unverified.add(image.src);
                     }
                 }
             }
-            return { uploaded, unverified, unreadable, unavailable };
+            return { uploaded, pending, receiptKeys, unverified, unreadable, unavailable };
         },
         saveTarget: body => write(context => saveTarget(context, body, fetchDiscord)),
         setRoleTarget: ({ role, targetId }) => write(async ({ state, save }) => {

@@ -1,9 +1,9 @@
 import { connectBrowserDelivery, galleryImagePath, galleryThemeKey, maxShareImages, unboundWebhook } from './browser-delivery.js';
-import { attachedRole, explicitRoleTarget, galleryRoles, gallerySource, matchingRole, matchingRoleTarget, matchingTarget, previewFolder, roleName } from './role-routing.js';
-import { importStarmapChatImages, importStarmapFiles, starmapChatGallery } from './starmap-gallery.js';
+import { attachedRole, explicitRoleTarget, galleryRoles, gallerySource, isBaiFolder, matchingRole, matchingRoleTarget, matchingTarget, roleName } from './role-routing.js';
+import { starmapChatGallery } from './starmap-gallery.js';
 import { openQQSharePage } from './qq-share-bridge.js';
 import { imageSourceLabel, installedImageSourceOptions } from './image-sources.js';
-import { addMarks, cancelDisabledCleanup, clearMarks, collectTrackedMarks, excludeMarkedImage, forgetCleanup, groupMarkedDestinations, markedDestination, markedDispatches, markedScanScope, marksFor, pinMarkedRoutes, planMarkedBatch, readyForCleanup, rememberSentForCleanup, removeTrackedRule, roleDistributionTarget, trackRole } from './marked-queues.js';
+import { addMarks, cancelDisabledCleanup, clearMarks, clearsReceiptAfterDelete, collectTrackedMarks, excludeMarkedImage, forgetCleanup, groupMarkedDestinations, markedDestination, markedDispatches, markedScanScope, marksFor, pinMarkedRoutes, planMarkedBatch, readyForCleanup, rememberSentForCleanup, removeTrackedRule, roleDistributionTarget, trackRole } from './marked-queues.js';
 
 const legacyApi = '/api/plugins/bai-discord';
 const pageSize = 36;
@@ -84,9 +84,9 @@ async function openDelivery() {
         async connectSync(data) { return combined(await browser.connectSync(data)); },
         async disconnectSync() { return combined(await browser.disconnectSync()); },
         async resetLocalData() { return combined(await browser.resetLocalData()); },
-        async findUploaded(items) {
+        async findUploaded(items, includeKeys) {
             const eligible = items.filter(item => !isLegacy(item.target?.id));
-            const result = await browser.findUploaded(eligible);
+            const result = await browser.findUploaded(eligible, includeKeys);
             for (const { image, target } of items) if (isLegacy(target?.id)) result.unverified.add(image.src);
             return { ...result, unavailable: (result.unavailable ?? 0) + items.length - eligible.length };
         },
@@ -300,10 +300,15 @@ async function fetchGallery(onlyRoles, signal) {
         ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : signal ?? AbortSignal.timeout(ms);
     const context = globalThis.SillyTavern.getContext();
     const chatRole = context.groupId ? String(context.groupId) : currentChatRole();
-    const chatGallery = starmapChatGallery({ context, helper: globalThis.TavernHelper });
+    const activeChat = () => {
+        const current = globalThis.SillyTavern.getContext();
+        return current.getCurrentChatId?.() ?? current.chat;
+    };
+    const chatId = activeChat();
+    const chatGallery = starmapChatGallery({ context }).catch(() => []);
     const folders = await request('/api/images/folders', { method: 'POST', data: {}, signal: timeout(65_000) });
     if (!Array.isArray(folders)) throw new Error('酒馆返回了无法读取的图库目录。');
-    const roleFolders = folders.filter(folder => typeof folder === 'string' && folder !== previewFolder
+    const roleFolders = folders.filter(folder => isBaiFolder(folder)
         && (!onlyRoles || onlyRoles.has(folder) || onlyRoles.has(roleName(folder))))
         .sort((first, second) => first.localeCompare(second, 'zh-CN'));
     const images = [];
@@ -323,7 +328,7 @@ async function fetchGallery(onlyRoles, signal) {
             for (const fileName of entry.value) {
                 if (typeof fileName !== 'string' || !/\.(png|jpe?g|webp|gif)$/i.test(fileName)) continue;
                 const source = gallerySource(folder, fileName);
-                if (!source) continue;
+                if (source !== 'bai') continue;
                 let src;
                 try {
                     src = galleryImagePath(folder, fileName);
@@ -334,11 +339,11 @@ async function fetchGallery(onlyRoles, signal) {
             }
         });
     }
-    const knownPaths = new Set(images.map(image => image.src));
     if (signal?.aborted) throw signal.reason;
-    const chatImages = (await chatGallery).map(image => ({
+    const archive = await chatGallery;
+    const chatImages = (chatId === activeChat() ? archive : []).map(image => ({
         ...image, source: 'starmap', role: chatRole || roleName(image.folder, 'starmap'),
-    })).filter(image => !knownPaths.has(image.src) && (!onlyRoles || onlyRoles.has(image.role) || onlyRoles.has(image.folder)));
+    })).filter(image => !onlyRoles || onlyRoles.has(image.role) || onlyRoles.has(image.folder));
     for (let offset = 0; offset < chatImages.length; offset += 5) {
         if (signal?.aborted) throw signal.reason;
         const batch = chatImages.slice(offset, offset + 5);
@@ -437,7 +442,6 @@ export async function mount() {
         groups: new Map(), images: [], targets: [], webhooks: [], selected: new Map(), limit: pageSize, loading: false,
         sending: false, automaticSend: false, checking: '', pruning: false, anchor: '', editing: '', results: [], galleryIssue: '', settingsIssue: '', draft: null, deleteDraft: null,
         marked: [], markedSyncIssue: '', queueBusy: false,
-        starmapFileImport: false,
     };
     const fields = refs.targetForm.elements;
     const hookFields = refs.webhookForm.elements;
@@ -457,6 +461,7 @@ export async function mount() {
     let previewImages = [];
     let previewIndex = -1;
     let previewExclusions = new Set();
+    let previewProtected = new Set();
     let swipeStart;
     let manualPostTitle = '';
     let refreshAfterQueue = false;
@@ -464,6 +469,8 @@ export async function mount() {
     let qqShareFiles = [];
     let qqSharing = false;
     let qqShareHandoff;
+    let pendingRows = [];
+    let updatingPending = false;
 
     async function connectedDelivery() {
         if (delivery) return delivery;
@@ -529,7 +536,9 @@ export async function mount() {
         if (!total) {
             const sourceName = refs.source.selectedOptions[0].textContent;
             empty = state.loading ? `正在读取${sourceName}图库…` : state.galleryIssue
-                || (state.groups.size ? '没有匹配的图片，试试其他角色或搜索词。' : `${sourceName}图库里还没有图片。`);
+                || (state.groups.size ? '没有匹配的图片，试试其他角色或搜索词。'
+                    : refs.source.value === 'starmap' ? '未读取到当前存档的星航仪图片。可以打开星航仪的「本存档画廊」后再刷新。'
+                        : `${sourceName}图库里还没有图片。`);
         }
         refs.empty.textContent = empty;
         refs.empty.hidden = !empty;
@@ -587,12 +596,6 @@ export async function mount() {
         const waiting = state.marked.reduce((sum, queue) => sum + queue.images.length, 0);
         refs.markedSummary.textContent = waiting ? `${waiting} 张待发` : '';
         refs.source.disabled = Boolean(state.checking);
-        const showStarmapImport = [...refs.source.options].some(option => option.value === 'starmap')
-            && ['all', 'starmap'].includes(refs.source.value);
-        actions['import-chat-images'].hidden = !showStarmapImport;
-        actions['import-image-files'].hidden = !showStarmapImport || !state.starmapFileImport;
-        actions['import-chat-images'].disabled = inactive;
-        actions['import-image-files'].disabled = inactive;
         for (const button of refs.grid.querySelectorAll('.bd-choose')) {
             button.disabled = selectionDisabled;
             button.setAttribute('aria-pressed', String(state.selected.has(button.dataset.src)));
@@ -615,6 +618,7 @@ export async function mount() {
         actions['select-all'].disabled = !hasImages || selectionDisabled;
         actions['select-new'].disabled = !canSelect;
         actions['select-uploaded'].disabled = !canSelect;
+        actions['review-pending-gallery'].disabled = !canSelect || !refs.targets.value || !delivery;
         actions['delete-selected'].disabled = inactive || !state.selected.size;
         actions['delete-uploaded'].disabled = !canSelect;
         actions['delete-all'].disabled = !canSelect;
@@ -684,6 +688,82 @@ export async function mount() {
         renderSelection();
     }
 
+    function syncPendingControls() {
+        const selected = pendingRows.filter(row => row.checkbox.checked && !row.checkbox.disabled).length;
+        const available = pendingRows.filter(row => !row.checkbox.disabled).length;
+        refs.pendingCount.textContent = `已选 ${selected} 张 · ${available} 张待核对`;
+        actions['select-pending-all'].disabled = updatingPending || !available;
+        actions['select-pending-all'].textContent = selected && selected === available ? '取消全选' : '全选';
+        actions['pending-uploaded'].disabled = actions['pending-not-uploaded'].disabled = updatingPending || !selected;
+    }
+
+    async function openPendingGallery() {
+        refs.selectMenu.open = false;
+        if (actions['review-pending-gallery'].disabled || updatingPending) return;
+        const items = planned(visibleImages());
+        pendingRows = [];
+        refs.pendingList.replaceChildren();
+        showMessage(refs.pendingNotice, '正在读取待核对记录…');
+        syncPendingControls();
+        dialogs['gallery-pending'].showModal();
+        setGalleryChecking('正在读取待核对记录…');
+        try {
+            const { pending, unverified } = await delivery.findUploaded(items);
+            if (!dialogs['gallery-pending'].open) return;
+            pendingRows = items.filter(({ image }) => pending.has(image.src)).map(item => {
+                const { image, target } = item;
+                const row = make('li');
+                const label = make('label', 'bd-privacy');
+                const checkbox = make('input', 'bd-checkbox');
+                checkbox.type = 'checkbox';
+                checkbox.addEventListener('change', syncPendingControls);
+                const mark = make('span', 'bd-checkmark');
+                mark.setAttribute('aria-hidden', 'true');
+                const thumb = make('img', 'bd-pending-thumb');
+                thumb.src = image.src;
+                thumb.alt = '';
+                thumb.loading = 'lazy';
+                label.append(checkbox, mark, thumb, make('span', '', `${image.role} · ${image.fileName}`));
+                row.append(label, link(`核对「${target.label}」`, threadLink(target)));
+                return { item, row, checkbox };
+            });
+            refs.pendingList.replaceChildren(...pendingRows.map(row => row.row));
+            const skipped = unverified.size - pending.size;
+            showMessage(refs.pendingNotice, [
+                !pendingRows.length && '当前筛选和目标帖子里没有待核对图片。',
+                skipped > 0 && `另有 ${skipped} 张未分配目标或无法读取。`,
+            ].filter(Boolean).join(' '), skipped > 0 ? 'warning' : '');
+        } catch (error) {
+            showMessage(refs.pendingNotice, niceError(error), 'warning');
+        } finally {
+            setGalleryChecking();
+            syncPendingControls();
+        }
+    }
+
+    async function updatePendingGallery(disposition) {
+        if (updatingPending) return;
+        const selected = pendingRows.filter(row => row.checkbox.checked && !row.checkbox.disabled);
+        if (!selected.length) return;
+        updatingPending = true;
+        syncPendingControls();
+        showMessage(refs.pendingNotice, '正在保存核对结果…');
+        try {
+            const updated = await delivery.resolvePending(selected.map(row => row.item), disposition);
+            pendingRows = pendingRows.filter(row => !updated.has(row.item.image.src));
+            refs.pendingList.replaceChildren(...pendingRows.map(row => row.row));
+            state.results = state.results.filter(result => !(result.pending && selected.some(({ item }) =>
+                item.target.threadId === result.target.threadId && item.image.src === result.image.src && updated.has(item.image.src))));
+            renderResults();
+            showMessage(refs.pendingNotice, `已更新 ${updated.size} 张。${updated.size < selected.length ? ' 部分记录已变更或原图无法读取，请重新核对。' : ''}`, updated.size === selected.length ? 'success' : 'warning');
+        } catch (error) {
+            showMessage(refs.pendingNotice, niceError(error), 'warning');
+        } finally {
+            updatingPending = false;
+            syncPendingControls();
+        }
+    }
+
     async function pruneReceipts() {
         if (!delivery || state.loading || state.checking || state.sending || state.queueBusy || state.pruning) return;
         state.pruning = true;
@@ -699,49 +779,18 @@ export async function mount() {
         }
     }
 
-    async function importChatImages(files) {
-        if (state.sending || state.loading || state.checking) return;
-        const context = globalThis.SillyTavern.getContext();
-        const folder = context.groupId ? String(context.groupId) : currentChatRole();
-        if (!folder) return showMessage(refs.galleryNotice, '先打开有星航仪插图的聊天，再补收图片。', 'warning');
-        setGalleryChecking(files ? '正在存入选中的图片…' : '正在补收当前聊天里的图片…');
-        showMessage(refs.galleryNotice, files ? '正在存入选中的图片…' : '正在查找当前聊天里未存入图库的星航仪图片…');
-        let result;
-        try {
-            const options = {
-                folder, request,
-                knownFiles: new Set(state.images.filter(image => image.folder === folder).map(image => image.fileName)),
-                knownPaths: new Set(state.images.map(image => image.src)),
-            };
-            result = files ? await importStarmapFiles(files, options)
-                : await importStarmapChatImages({ ...options, context, helper: globalThis.TavernHelper });
-        } catch (error) {
-            return showMessage(refs.galleryNotice, niceError(error), 'warning');
-        } finally {
-            setGalleryChecking();
-        }
-        const { added, skipped, failed } = result;
-        if (added) {
-            refs.search.value = '';
-            await refresh({ followChat: true });
-            if (state.groups.has(folder)) {
-                refs.folders.value = folder;
-                refs.folders.dispatchEvent(new Event('change'));
-            }
-        }
-        const counts = [added && `已补收 ${added} 张`, skipped && `${skipped} 张已在图库`, failed && `${failed} 张无法读取或保存`].filter(Boolean);
-        state.starmapFileImport = Boolean(failed) || !counts.length;
-        renderSelection();
-        showMessage(refs.galleryNotice, counts.join(' · ') || '当前聊天没有可补收的星航仪图片。', failed || !counts.length ? 'warning' : 'success');
-    }
-
     async function reviewDeletion(mode) {
         refs.deleteMenu.open = false;
         const selectedOnly = mode === 'selected';
         const onlyUploaded = mode === 'uploaded';
         const visible = visibleImages();
         let images = selectedOnly ? [...state.selected.values()] : visible;
-        if (state.sending || state.checking || state.loading || !images.length) return;
+        if (state.sending || state.checking || state.loading || !images.length || !delivery) return;
+        let protectedPaths;
+        try { protectedPaths = delivery.readProtectedImages(); }
+        catch { return showMessage(refs.notice, '无法读取删除保护，已保留原图。', 'warning'); }
+        const protectedCount = images.filter(image => protectedPaths.has(image.src)).length;
+        images = images.filter(image => !protectedPaths.has(image.src));
         let items = [];
         let scope = selectedOnly ? '已勾选的图片' : '当前筛选结果里的全部图片';
         const visiblePaths = selectedOnly ? new Set(visible.map(image => image.src)) : null;
@@ -766,12 +815,13 @@ export async function mount() {
             scope = `当前筛选结果里已有「${target}」成功发送记录的图片`;
         }
         if (!images.length) {
-            const message = unchecked ? `没有核对到可删除的已上传图。另有 ${unchecked} 张记录无法核对，已保留。` : '当前筛选结果里没有可删除的已上传图。';
+            const message = ['没有可删除的图片。', protectedCount && `${protectedCount} 张开启了删除保护。`,
+                unchecked && `${unchecked} 张记录无法核对，已保留。`].filter(Boolean).join(' ');
             return showMessage(refs.notice, message, 'warning');
         }
         showMessage(refs.notice);
         refs.deleteTitle.textContent = selectedOnly ? '删除已选图片' : onlyUploaded ? '删除已上传图片' : '删除全部图片';
-        refs.deleteSummary.textContent = `${scope}，共 ${images.length} 张。${outsideFilter ? `其中 ${outsideFilter} 张不在当前筛选结果里。` : ''}${unchecked ? `另有 ${unchecked} 张记录无法核对，会保留。` : ''}`;
+        refs.deleteSummary.textContent = `${scope}，共 ${images.length} 张。${outsideFilter ? `其中 ${outsideFilter} 张不在当前筛选结果里。` : ''}${unchecked ? `另有 ${unchecked} 张记录无法核对，会保留。` : ''}${protectedCount ? `已跳过 ${protectedCount} 张受保护的图。` : ''}`;
         refs.deleteButton.textContent = `删除 ${images.length} 张原图`;
         state.deleteDraft = { images, items };
         dialogs['delete-images'].returnValue = '';
@@ -784,6 +834,8 @@ export async function mount() {
         let removed = 0;
         let failed = 0;
         let skipped = 0;
+        let protectedCount = 0;
+        let issue = '';
         const deletedPaths = new Set();
         try {
             const { deleteMediaFromServer } = await import('/scripts/chats.js');
@@ -797,6 +849,7 @@ export async function mount() {
             for (const [index, image] of images.entries()) {
                 showMessage(refs.notice, `正在删除 ${index + 1} / ${images.length} 张原图…`);
                 const path = galleryImagePath(image.folder, image.fileName, false);
+                if (!await delivery.mayDeleteImage(image.src)) { protectedCount++; continue; }
                 if (await deleteMediaFromServer(path, true)) {
                     removed++;
                     deletedPaths.add(image.src);
@@ -804,8 +857,7 @@ export async function mount() {
                 } else failed++;
             }
         } catch (error) {
-            showMessage(refs.notice, niceError(error), 'warning');
-            return;
+            issue = niceError(error);
         } finally {
             setGalleryChecking();
         }
@@ -821,16 +873,22 @@ export async function mount() {
             } catch { /* The next queue scan reconciles deleted files. */ }
         }
         await refresh();
-        const summary = [`已删除 ${removed} 张原图`, failed && `${failed} 张删除失败`, skipped && `${skipped} 张复核未通过，已保留`].filter(Boolean).join(' · ');
-        showMessage(refs.notice, summary, failed || skipped ? 'warning' : 'success');
+        const summary = [`已删除 ${removed} 张原图`, failed && `${failed} 张删除失败`, skipped && `${skipped} 张复核未通过，已保留`,
+            protectedCount && `跳过 ${protectedCount} 张受保护的图`, issue].filter(Boolean).join(' · ');
+        showMessage(refs.notice, summary, failed || skipped || protectedCount || issue ? 'warning' : 'success');
     }
 
     function openPreview(image) {
         previewImages = visibleImages();
         previewIndex = previewImages.findIndex(item => item.src === image.src);
         if (previewIndex < 0) return;
-        try { previewExclusions = delivery?.readMarkedExclusions() ?? new Set(); }
-        catch { previewExclusions = new Set(); }
+        try {
+            previewExclusions = delivery?.readMarkedExclusions() ?? new Set();
+            previewProtected = delivery?.readProtectedImages() ?? new Set();
+        } catch {
+            previewExclusions = new Set();
+            previewProtected = new Set();
+        }
         showPreviewImage();
         dialogs.preview.showModal();
     }
@@ -857,6 +915,8 @@ export async function mount() {
         const button = actions['preview-auto-send'];
         button.textContent = previewExclusions.has(image?.src) ? '恢复自动发送' : '跳过自动发送';
         button.disabled = refs.previewSelected.disabled || !delivery || state.queueBusy;
+        refs.previewDeleteProtection.checked = previewProtected.has(image?.src);
+        refs.previewDeleteProtection.disabled = button.disabled;
     }
 
     async function togglePreviewAutoSend() {
@@ -889,6 +949,33 @@ export async function mount() {
             if (dialogs.preview.open && previewImages[previewIndex]?.src === image.src) {
                 showMessage(refs.previewAutoSendStatus, message, level);
             }
+        }
+    }
+
+    async function togglePreviewProtection() {
+        const image = previewImages[previewIndex];
+        if (!image || refs.previewDeleteProtection.disabled) return;
+        const enabled = refs.previewDeleteProtection.checked;
+        state.queueBusy = true;
+        syncPreviewSelection();
+        let message;
+        let tone = 'success';
+        try {
+            await delivery.withMarkedQueues(async (queues, save, excluded, protectedPaths) => {
+                if (enabled) protectedPaths.add(image.src);
+                else protectedPaths.delete(image.src);
+                await save(queues);
+                previewProtected = protectedPaths;
+                state.marked = queues;
+            });
+            message = enabled ? '已保护这张图片。手动和自动删除都会跳过它。' : '已关闭这张图片的删除保护。';
+        } catch (error) {
+            message = niceError(error);
+            tone = 'warning';
+        } finally {
+            state.queueBusy = false;
+            renderSelection();
+            if (dialogs.preview.open && previewImages[previewIndex]?.src === image.src) showMessage(refs.previewAutoSendStatus, message, tone);
         }
     }
 
@@ -1451,7 +1538,6 @@ export async function mount() {
             state.deleteDraft = null;
             state.anchor = '';
             state.limit = pageSize;
-            state.starmapFileImport = false;
             refs.search.value = '';
             refs.source.value = 'all';
             dropdownPickers.get(refs.source)?.sync();
@@ -1886,12 +1972,22 @@ export async function mount() {
             checkmark.setAttribute('aria-hidden', 'true');
             label.append(cleanup, checkmark, make('span', '', '发送后删除原图'));
             cleanup.addEventListener('change', () => void changeMarkedQueue('rule-delete', { ...rule, deleteAfterSend: cleanup.checked }));
+            const history = make('label', 'bd-muted');
+            const clearHistory = make('input', 'bd-checkbox');
+            clearHistory.type = 'checkbox';
+            clearHistory.checked = cleanup.checked && rule.clearReceiptAfterDelete === true;
+            clearHistory.disabled = state.queueBusy || !cleanup.checked;
+            clearHistory.setAttribute('aria-label', `${title}，删图后清理上传记录`);
+            const historyMark = make('span', 'bd-checkmark');
+            historyMark.setAttribute('aria-hidden', 'true');
+            history.append(clearHistory, historyMark, make('span', '', '删图后清理上传记录'));
+            clearHistory.addEventListener('change', () => void changeMarkedQueue('rule-receipts', { ...rule, clearReceiptAfterDelete: clearHistory.checked }));
             const remove = make('button', 'bd-text', '移除');
             remove.type = 'button';
             remove.disabled = state.queueBusy;
             remove.setAttribute('aria-label', `移除追踪规则 ${title}`);
             remove.addEventListener('click', () => void changeMarkedQueue('remove-rule', rule));
-            controls.append(label, remove);
+            controls.append(label, history, remove);
             row.append(make('span', '', title), controls);
             return row;
         });
@@ -2004,12 +2100,18 @@ export async function mount() {
                     } else if (action === 'remove-rule') {
                         removeTrackedRule(queue, changedRule);
                         message = '已移除追踪规则，已经标记的图片仍在队列里。';
-                    } else if (action === 'rule-delete') {
+                    } else if (action === 'rule-delete' || action === 'rule-receipts') {
                         const rule = queue.rules.find(item => item.role === changedRule.role && item.source === changedRule.source);
                         if (!rule) throw new Error('这条追踪规则已移除。');
-                        rule.deleteAfterSend = changedRule.deleteAfterSend;
-                        cancelDisabledCleanup(queue);
-                        message = rule.deleteAfterSend ? '已开启发送后删除酒馆原图。' : '已关闭这条规则的自动删除。';
+                        if (action === 'rule-delete') {
+                            rule.deleteAfterSend = changedRule.deleteAfterSend;
+                            if (!rule.deleteAfterSend) delete rule.clearReceiptAfterDelete;
+                            cancelDisabledCleanup(queue);
+                            message = rule.deleteAfterSend ? '已开启发送后删除酒馆原图。' : '已关闭这条规则的自动删除。';
+                        } else {
+                            rule.clearReceiptAfterDelete = rule.deleteAfterSend && changedRule.clearReceiptAfterDelete;
+                            message = rule.clearReceiptAfterDelete ? '这条规则会在自动删图后清理上传记录。' : '已关闭这条规则的上传记录清理。';
+                        }
                     } else {
                         queue.enabled = enabled;
                         queue.issue = '';
@@ -2030,24 +2132,45 @@ export async function mount() {
         }
     }
 
-    async function completeMarkedCleanup(active, queues, save, interrupted) {
+    async function completeMarkedCleanup(active, queues, save, interrupted, currentStarMap) {
         const removed = new Set();
+        const plans = [];
+        const ledger = delivery.getNetworkMode() === 'managed' ? 'managed' : 'personal';
         let issue = '';
         let deleteMediaFromServer;
         for (const { target, queue } of active) {
             if (interrupted()) break;
-            const candidates = readyForCleanup(queue, queues, target);
+            const candidates = readyForCleanup(queue, queues, target).filter(image => image.source !== 'starmap' || currentStarMap.has(image.src));
             if (!candidates.length) continue;
+            const includeKeys = candidates.some(image => clearsReceiptAfterDelete(queue, image));
+            const checked = await delivery.findUploaded(candidates.map(image => ({ image, target })), includeKeys);
+            plans.push({ queue, candidates, ...checked });
+        }
+        for (const { queue, candidates, uploaded, unverified } of plans) {
+            if (interrupted()) break;
             try {
-                const { uploaded, unverified } = await delivery.findUploaded(candidates.map(image => ({ image, target })));
                 for (const image of candidates) {
                     if (interrupted()) break;
-                    if (unverified.has(image.src)) continue;
+                    if (removed.has(image.src) || unverified.has(image.src)) continue;
                     if (uploaded.has(image.src)) {
                         deleteMediaFromServer ??= (await import('/scripts/chats.js')).deleteMediaFromServer;
                         if (interrupted()) break;
                         if (!await delivery.mayDeleteMarkedImage(image.src)) continue;
                         if (interrupted()) break;
+                        const keys = [];
+                        for (const plan of plans) {
+                            const sent = plan.candidates.find(candidate => candidate.src === image.src);
+                            if (!sent || !plan.uploaded.has(image.src) || !clearsReceiptAfterDelete(plan.queue, sent)) continue;
+                            const confirmed = plan.receiptKeys.get(image.src);
+                            if (!confirmed?.length) throw new Error('无法核对要清理的上传记录，已保留原图。');
+                            keys.push(...confirmed);
+                        }
+                        if (keys.length) {
+                            queue.receiptCleanup ??= {};
+                            queue.receiptCleanup[ledger] = [...new Set([...(queue.receiptCleanup[ledger] ?? []), ...keys])];
+                            await save(queues);
+                            if (interrupted() || !await delivery.mayDeleteMarkedImage(image.src)) break;
+                        }
                         const path = galleryImagePath(image.folder, image.fileName, false);
                         if (!await deleteMediaFromServer(path, true)) throw new Error('已发送到 Discord，删除原图失败。请核对图库后恢复队列。');
                         removed.add(image.src);
@@ -2067,6 +2190,18 @@ export async function mount() {
                 queue.issue = niceError(error);
                 issue = queue.issue;
                 await save(queues);
+            }
+        }
+        const ids = [...new Set(queues.flatMap(queue => queue.receiptCleanup?.[ledger] ?? []))];
+        if (ids.length && !interrupted()) {
+            try {
+                for (let offset = 0; offset < ids.length; offset += 5_000) await delivery.pruneMissingReceipts(ids.slice(offset, offset + 5_000));
+                for (const queue of queues) {
+                    if (queue.receiptCleanup) delete queue.receiptCleanup[ledger];
+                }
+                await save(queues);
+            } catch (error) {
+                issue ||= niceError(error);
             }
         }
         if (removed.size) {
@@ -2093,7 +2228,8 @@ export async function mount() {
             }
             if (occupied() || interrupted()) return;
             const snapshot = readMarkedQueues();
-            if (!manualTarget && !snapshot.some(queue => queue.rules.length || (queue.enabled && (queue.images.length >= maxAttachments || queue.cleanup?.length)))) return;
+            const ledger = delivery.getNetworkMode() === 'managed' ? 'managed' : 'personal';
+            if (!manualTarget && !snapshot.some(queue => queue.receiptCleanup?.[ledger]?.length || queue.rules.length || (queue.enabled && (queue.images.length >= maxAttachments || queue.cleanup?.length)))) return;
             const settings = rescan ? await getSettings() : null;
             if (occupied() || interrupted()) return;
             if (settings?.syncWarning) {
@@ -2123,10 +2259,11 @@ export async function mount() {
                 const currentScope = markedScanScope(active);
                 const scanCoversQueue = scope === null || (currentScope !== null && [...currentScope].every(role => scope.has(role)));
                 const available = rescan && !gallery.failed && scanCoversQueue ? new Set(gallery.images.map(image => image.src)) : null;
+                const currentStarMap = new Set(gallery.images.filter(image => image.source === 'starmap').map(image => image.src));
                 for (const queue of active) {
                     if (available) {
                         const count = queue.images.length;
-                        queue.images = queue.images.filter(image => available.has(image.src));
+                        queue.images = queue.images.filter(image => image.source === 'starmap' || available.has(image.src));
                         if (queue.images.length !== count) await save(queues);
                     }
                     if (!manualTarget && collectTrackedMarks(queue, gallery.images, excluded)) await save(queues);
@@ -2138,7 +2275,9 @@ export async function mount() {
                     if (!manualTarget && !queue.enabled) continue;
                     try {
                         do {
-                            const { items, blocked } = await planMarkedBatch(queue, target, delivery, maxAttachments, Boolean(manualTarget), routePaths);
+                            const allowed = new Set(queue.images.filter(image => (!routePaths || routePaths.has(image.src))
+                                && (image.source !== 'starmap' || currentStarMap.has(image.src))).map(image => image.src));
+                            const { items, blocked } = await planMarkedBatch(queue, target, delivery, maxAttachments, Boolean(manualTarget), allowed);
                             if (interrupted()) break;
                             if (!items.length) {
                                 if (blocked) {
@@ -2175,7 +2314,7 @@ export async function mount() {
                 }
                 if (!manualTarget && !interrupted() && !(rescan ? gallery.failed : state.galleryIssue)) {
                     const cleanup = markedDispatches(active, targets).filter(({ target }) => hasTargetWebhook(target));
-                    await completeMarkedCleanup(cleanup, queues, save, interrupted);
+                    await completeMarkedCleanup(cleanup, queues, save, interrupted, currentStarMap);
                 }
             }, { automatic: true });
         } catch (error) {
@@ -2213,16 +2352,8 @@ export async function mount() {
         void processMarkedQueues(false, target);
     });
     setInterval(() => void processMarkedQueues(true), 30_000);
-    actions['import-chat-images'].addEventListener('click', () => void importChatImages());
-    actions['import-image-files'].addEventListener('click', () => refs.importFiles.click());
-    refs.importFiles.addEventListener('change', () => {
-        const files = [...refs.importFiles.files];
-        refs.importFiles.value = '';
-        if (files.length) void importChatImages(files);
-    });
     refs.source.addEventListener('change', () => {
         showMessage(refs.galleryNotice);
-        state.starmapFileImport = false;
         state.limit = pageSize;
         state.anchor = '';
         updateRoleOptions();
@@ -2309,6 +2440,14 @@ export async function mount() {
     actions['select-all'].addEventListener('click', () => selectAll('all'));
     actions['select-uploaded'].addEventListener('click', () => selectAll('uploaded'));
     actions['select-new'].addEventListener('click', () => selectAll('new'));
+    actions['review-pending-gallery'].addEventListener('click', () => void openPendingGallery());
+    actions['select-pending-all'].addEventListener('click', () => {
+        const allSelected = pendingRows.every(row => row.checkbox.checked);
+        for (const { checkbox } of pendingRows) checkbox.checked = !allSelected;
+        syncPendingControls();
+    });
+    actions['pending-uploaded'].addEventListener('click', () => void updatePendingGallery('uploaded'));
+    actions['pending-not-uploaded'].addEventListener('click', () => void updatePendingGallery('new'));
     actions['delete-selected'].addEventListener('click', () => reviewDeletion('selected'));
     actions['delete-uploaded'].addEventListener('click', () => reviewDeletion('uploaded'));
     actions['prune-receipts'].addEventListener('click', () => {
@@ -2328,6 +2467,7 @@ export async function mount() {
     actions['preview-prev'].addEventListener('click', () => movePreview(-1));
     actions['preview-next'].addEventListener('click', () => movePreview(1));
     actions['preview-auto-send'].addEventListener('click', () => void togglePreviewAutoSend());
+    refs.previewDeleteProtection.addEventListener('change', () => void togglePreviewProtection());
     refs.previewSelected.addEventListener('change', () => {
         const image = previewImages[previewIndex];
         if (image) toggleImage(image);

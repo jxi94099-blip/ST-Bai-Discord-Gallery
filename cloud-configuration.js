@@ -91,11 +91,13 @@ function mergeLocal(remote, local) {
     }
     const receipts = { ...remote.receipts };
     for (const [key, receipt] of Object.entries(local.receipts)) {
+        if (receipts[key]?.reviewToken && receipts[key].reviewToken !== receipt.reviewToken) continue;
         if (!receipts[key] || (receipt.messageId && !receipts[key].messageId)) receipts[key] = receipt;
     }
     const merged = { ...remote, targets, webhooks, receipts, pendingPosts: { ...local.pendingPosts, ...remote.pendingPosts } };
     if (local.preferences || remote.preferences) merged.preferences = { ...local.preferences, ...remote.preferences };
     if (local.marked && !remote.marked) merged.marked = linkMarkedTargets(local.marked, targets);
+    if (local.deleteProtection && !remote.deleteProtection) merged.deleteProtection = local.deleteProtection;
     return merged;
 }
 

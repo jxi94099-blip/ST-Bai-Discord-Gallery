@@ -106,19 +106,23 @@ test('VPS mode reuses browser settings, sends validated files and shares dedupli
     const pending = `${ids.thread}:${'b'.repeat(64)}`;
     const snapshot = JSON.parse(values.get(settingsKey));
     snapshot.receipts[pending] = { messageId: ids.message, pending: true };
+    const otherConfirmed = `${ids.other}:${'c'.repeat(64)}`;
+    snapshot.receipts[otherConfirmed] = { messageId: ids.message };
     values.set(settingsKey, JSON.stringify(snapshot));
     const nested = join(directories.userImages, '星航仪', '另一角色');
     await mkdir(nested, { recursive: true });
     const remaining = join(nested, 'illust_20261205_101402_8.png');
     await writeFile(remaining, png);
     await rm(join(directories.userImages, folder, fileName));
-    assert.equal(await delivery.pruneMissingReceipts(), 0, 'an equivalent image elsewhere should keep the receipt');
+    assert.equal(await delivery.pruneMissingReceipts([confirmed]), 0, 'an equivalent image elsewhere should keep the receipt');
     await writeFile(remaining, 'broken image');
     await assert.rejects(delivery.pruneMissingReceipts(), { status: 409 });
     assert.ok(JSON.parse(values.get(settingsKey)).receipts[confirmed]);
     await rm(remaining);
-    assert.equal(await delivery.pruneMissingReceipts(), 1);
-    assert.deepEqual(JSON.parse(values.get(settingsKey)).receipts, { [pending]: snapshot.receipts[pending] });
+    assert.equal(await delivery.pruneMissingReceipts([confirmed]), 1);
+    assert.deepEqual(JSON.parse(values.get(settingsKey)).receipts, {
+        [pending]: snapshot.receipts[pending], [otherConfirmed]: snapshot.receipts[otherConfirmed],
+    });
 });
 
 test('HTTP personal forwarding encrypts the request, supports saved and new posts, and refuses envelope replay', async t => {
@@ -273,6 +277,7 @@ test('managed relay exposes only assigned targets and reuses receipts across dev
     const router = Object.fromEntries(['get', 'post', 'delete'].map(method => [method, (path, fn) => routes.set(method + ' ' + path, fn)]));
     const requests = [];
     const posts = [];
+    let uncertain = false;
     await init(router, {
         storageDirectory,
         async fetchDiscord(url, options) {
@@ -283,6 +288,7 @@ test('managed relay exposes only assigned targets and reuses receipts across dev
             assert.equal(options.method, 'POST');
             assert.deepEqual(JSON.parse(options.body.get('payload_json')).allowed_mentions, { parse: [] });
             posts.push([...options.body.keys()].filter(key => key.startsWith('files')));
+            if (uncertain) return Response.json({}, { status: 502 });
             return Response.json({ id: ids.message, channel_id: ids.thread });
         },
     });
@@ -333,9 +339,22 @@ test('managed relay exposes only assigned targets and reuses receipts across dev
     const resent = await second.sendBatch({ ...body, resendUploaded: true, images: [{ folder, fileName }, { folder, fileName: '另一张.png' }] });
     assert.deepEqual(resent.results.map(result => result.status), ['sent', 'sent']);
     assert.deepEqual(posts.at(-1), ['files[0]', 'files[1]']);
+    const fixture = { image: { folder, fileName, src: 'photo' }, target: settings.targets[0] };
+    uncertain = true;
+    await assert.rejects(second.send({ ...body, resendUploaded: true }), { code: 'pending' });
+    assert.deepEqual([...(await second.findUploaded([fixture])).pending], ['photo']);
+    assert.deepEqual([...(await first.resolvePending([fixture], 'new'))], ['photo']);
+    uncertain = false;
+    assert.equal((await second.send(body)).status, 'sent');
+    const confirmed = await second.findUploaded([fixture], true);
+    const keys = confirmed.receiptKeys.get('photo');
+    assert.equal(keys.length, 1);
+    assert.equal(await first.pruneMissingReceipts(keys), 0);
+    await rm(join(directories.userImages, folder, fileName));
+    assert.equal(await first.pruneMissingReceipts(keys), 1);
     await writeFile(managedFile, '[]');
     await assert.rejects(second.send(body), { status: 409 });
-    assert.equal(posts.length, 3);
+    assert.equal(posts.length, 5);
     assert.ok(requests.every(({ data }) => data?.webhook === undefined));
     await first.setNetworkMode('browser');
     assert.equal((await first.getSettings()).targets[0].label, '原目标');

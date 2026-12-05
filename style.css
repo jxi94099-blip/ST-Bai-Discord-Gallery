@@ -332,6 +332,10 @@
 .bd-marked-list .bd-text { min-height: 44px; text-align: start; }
 .bd-marked-rule-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 2px 8px; }
 .bd-marked-rule-controls label { position: relative; display: inline-flex; align-items: center; gap: 6px; min-height: 44px; cursor: pointer; }
+.bd .bd-pending-list { max-height: min(42vh, 24rem); overflow: auto; }
+.bd .bd-pending-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.bd-pending-list .bd-privacy { min-width: 0; overflow-wrap: anywhere; }
+.bd-pending-thumb { width: 44px; height: 48px; object-fit: cover; border-radius: 4px; }
 .bd-strip { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-block: 6px 9px; }
 .bd-strip:empty { display: none; }
 .bd-strip img { width: 38px; height: 44px; border-radius: 6px; object-fit: cover; }

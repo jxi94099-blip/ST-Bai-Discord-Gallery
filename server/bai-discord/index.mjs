@@ -9,12 +9,18 @@ import nacl from './tweetnacl.cjs';
 
 export const info = {
     id: 'bai-discord',
-    version: '2.9.6',
+    version: '2.9.7',
     name: '图库投递',
     description: '将图库中选中的图片发到指定的 Discord 帖子。',
 };
 
 const idPattern = /^\d{17,20}$/;
+const receiptIdPattern = /^\d{17,20}:[a-f0-9]{64}$/;
+const receiptId = (threadId, bytes) => `${threadId}:${createHash('sha256').update(bytes).digest('hex')}`;
+const isRecordedUpload = receipt => Boolean(receipt && !receipt.pending && (receipt.messageId || receipt.reviewed === 'uploaded'));
+const imageReceiptIds = (threadId, { rawBytes, cleanBytes }) => [...new Set(
+    rawBytes === cleanBytes ? [receiptId(threadId, rawBytes)] : [receiptId(threadId, cleanBytes), receiptId(threadId, rawBytes)],
+)];
 const imageTypes = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
 const maxImageBytes = 20 * 1024 * 1024;
 const maxAttachments = 10;
@@ -505,34 +511,69 @@ export async function init(router, {
     }, true);
 
     route('post', '/managed/check', async ({ request }) => {
-        const images = request.body?.images;
+        const { images, includeKeys } = request.body ?? {};
         if (!Array.isArray(images) || images.length > 40) throw new RequestError(400, '每次最多核对 40 张图片。');
         const { state } = await managedContext(request);
         const threads = new Map(state.targets.map(target => [target.id, target.threadId]));
         const recordedThreads = new Set(Object.keys(state.receipts).map(key => key.split(':', 1)[0]));
         const results = [];
+        const receiptKeys = [];
         for (const reference of images) {
             const threadId = threads.get(reference?.targetId);
             if (!threadId) {
                 results.push('unavailable');
+                receiptKeys.push([]);
                 continue;
             }
             let result = 'new';
+            let keys = [];
             if (recordedThreads.has(threadId)) {
                 try {
-                    const { rawBytes, cleanBytes } = await prepareImage(request.user.directories.userImages, reference, false);
-                    const receipt = buffer => state.receipts[`${threadId}:${createHash('sha256').update(buffer).digest('hex')}`];
-                    const raw = receipt(rawBytes);
-                    const clean = rawBytes === cleanBytes ? raw : receipt(cleanBytes);
-                    if (raw?.messageId || clean?.messageId) result = 'sent';
-                    else if (raw?.pending || clean?.pending) result = 'pending';
+                    const image = await prepareImage(request.user.directories.userImages, reference, false);
+                    const ids = imageReceiptIds(threadId, image);
+                    if (ids.some(id => state.receipts[id]?.pending)) result = 'pending';
+                    else {
+                        keys = ids.filter(id => isRecordedUpload(state.receipts[id]));
+                        if (keys.length) result = 'sent';
+                    }
                 } catch {
                     result = 'unreadable';
                 }
             }
             results.push(result);
+            receiptKeys.push(keys);
         }
-        return { results };
+        return { results, ...(includeKeys === true && { receiptKeys }) };
+    }, true);
+
+    route('post', '/managed/resolve-pending', async ({ request }) => {
+        const { images, disposition } = request.body ?? {};
+        if (!Array.isArray(images) || !images.length || images.length > 40 || !['uploaded', 'new'].includes(disposition)) {
+            throw new RequestError(400, '请选择 1–40 张待核对的图片及核对结果。');
+        }
+        const { state, save } = await managedContext(request);
+        const threads = new Map(state.targets.map(target => [target.id, target.threadId]));
+        const updated = [];
+        for (const [index, reference] of images.entries()) {
+            const thread = threads.get(reference?.targetId);
+            if (!thread || thread !== reference.threadId) continue;
+            let image;
+            try {
+                image = await prepareImage(request.user.directories.userImages, reference, false);
+            } catch (error) {
+                if (error instanceof RequestError) continue;
+                throw error;
+            }
+            const ids = imageReceiptIds(thread, image).filter(id => state.receipts[id]);
+            if (!ids.some(id => state.receipts[id]?.pending)) continue;
+            for (const id of ids) {
+                const { messageId } = state.receipts[id];
+                state.receipts[id] = { reviewed: disposition, ...(disposition === 'uploaded' && messageId && { messageId }) };
+            }
+            if (ids.length) updated.push(index);
+        }
+        if (updated.length) await save();
+        return { updated };
     }, true);
 
     route('get', '/settings', ({ state }) => publicSettings(state));
@@ -581,8 +622,8 @@ export async function init(router, {
         if (!target) throw new RequestError(409, '目标帖子配置已变更，请刷新后重新选择。');
         const webhook = state.webhooks[target.webhookId];
         if (!webhook) throw new RequestError(400, '请先为目标帖子配置 Webhook。');
-        const messageLink = messageId => `https://discord.com/channels/${target.guildId}/${target.threadId}/${messageId}`;
-        const receiptKey = buffer => `${target.threadId}:${createHash('sha256').update(buffer).digest('hex')}`;
+        const messageLink = messageId => `https://discord.com/channels/${target.guildId}/${target.threadId}${messageId ? '/' + messageId : ''}`;
+        const receiptKey = buffer => receiptId(target.threadId, buffer);
         // Older callers keyed their receipts by the specific attachment bytes.
         const useUploadScope = typeof resendUploaded === 'boolean';
         const results = [];
@@ -600,12 +641,13 @@ export async function init(router, {
             }
             const key = receiptKey(useUploadScope ? image.cleanBytes : image.bytes);
             const receipt = state.receipts[key];
-            const rawReceipt = useUploadScope && image.rawBytes !== image.cleanBytes ? state.receipts[receiptKey(image.rawBytes)] : receipt;
-            const previousMessage = receipt?.messageId ?? rawReceipt?.messageId;
-            const hasPending = (receipt ?? rawReceipt)?.pending === true;
+            const rawKey = useUploadScope ? receiptKey(image.rawBytes) : key;
+            const rawReceipt = state.receipts[rawKey];
+            const previous = [receipt, rawReceipt].find(value => value?.messageId || value?.reviewed === 'uploaded');
+            const hasPending = receipt?.pending || rawReceipt?.pending;
             const resend = resendUploaded === true && (retryPending !== true || hasPending);
-            if (previousMessage && !resend) {
-                results[index] = { status: 'duplicate', link: messageLink(previousMessage) };
+            if (previous && !resend && !(hasPending && retryPending === true)) {
+                results[index] = { status: 'duplicate', link: messageLink(previous.messageId) };
             } else if (hasPending && retryPending !== true) {
                 results[index] = failedImage(pendingError());
             } else {
@@ -614,12 +656,14 @@ export async function init(router, {
                     if (bytes > maxBatchBytes) throw splitBatchError();
                     attachments.push(image);
                 }
-                if (!pending.has(key)) pending.set(key, { receipt, previousMessage, indices: [] });
-                pending.get(key).indices.push(index);
+                if (!pending.has(key)) pending.set(key, { receipt, previous, rawKeys: new Set(), indices: [] });
+                const entry = pending.get(key);
+                if (rawKey !== key && rawReceipt?.pending) entry.rawKeys.add(rawKey);
+                entry.indices.push(index);
             }
         }
         if (!pending.size) return results;
-        for (const [key, { previousMessage }] of pending) state.receipts[key] = { messageId: previousMessage, pending: true };
+        for (const [key, { previous }] of pending) state.receipts[key] = { ...previous, pending: true };
         await save();
         let messageId;
         try {
@@ -640,8 +684,9 @@ export async function init(router, {
             }
             return results;
         }
-        for (const [key, { indices }] of pending) {
+        for (const [key, { indices, rawKeys }] of pending) {
             state.receipts[key] = { messageId };
+            for (const rawKey of rawKeys) state.receipts[rawKey] = { messageId };
             for (const [position, index] of indices.entries()) {
                 results[index] = { status: position === 0 || resendUploaded === true ? 'sent' : 'duplicate', link: messageLink(messageId) };
             }
@@ -667,18 +712,30 @@ export async function init(router, {
     route('post', '/send-batch', sendBatch);
     route('post', '/managed/send', async ({ request }) => sendOne(await managedContext(request)), true);
     route('post', '/managed/send-batch', async ({ request }) => sendBatch(await managedContext(request)), true);
-    route('post', '/managed/prune-receipts', async ({ request }) => {
+    async function pruneManagedReceipts(request, ids) {
         const { state, save } = await managedContext(request);
         const { hashes } = await galleryHashes({ request });
         const present = new Set(hashes);
         let removed = 0;
-        for (const [id, receipt] of Object.entries(state.receipts)) {
-            if (/^(\d{17,20}):[a-f0-9]{64}$/.test(id) && receipt?.messageId && !receipt.pending && !present.has(id.split(':')[1])) {
+        const allowed = new Set(state.targets.map(target => target.threadId));
+        for (const id of new Set(ids ?? Object.keys(state.receipts))) {
+            const receipt = state.receipts[id];
+            const [threadId, hash] = id.split(':');
+            const eligible = isRecordedUpload(receipt) || (!ids && receipt?.reviewed === 'new' && !receipt.pending);
+            if (receiptIdPattern.test(id) && (!ids || allowed.has(threadId)) && eligible && !present.has(hash)) {
                 delete state.receipts[id];
                 removed++;
             }
         }
         if (removed) await save();
         return { removed };
+    }
+    route('post', '/managed/prune-receipts', ({ request }) => pruneManagedReceipts(request), true);
+    route('post', '/managed/prune-selected-receipts', ({ request }) => {
+        const { ids } = request.body ?? {};
+        if (!Array.isArray(ids) || !ids.length || ids.length > 5_000 || ids.some(id => typeof id !== 'string' || !receiptIdPattern.test(id))) {
+            throw new RequestError(400, '上传记录范围无效。');
+        }
+        return pruneManagedReceipts(request, ids);
     }, true);
 }

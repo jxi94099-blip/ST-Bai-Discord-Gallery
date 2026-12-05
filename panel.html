@@ -22,13 +22,13 @@
       <div class="bd-section-top">
         <div><h2 id="bd-gallery-title">图库</h2><p class="bd-muted" data-ref="galleryInfo" role="status"></p></div>
         <div class="bd-bulk-actions">
-          <button type="button" class="bd-button bd-subtle" data-action="import-chat-images" hidden>补收当前聊天</button>
           <details class="bd-select-menu" data-ref="selectMenu">
             <summary class="bd-button bd-subtle">选择 <i class="fa-solid fa-chevron-down" aria-hidden="true"></i></summary>
             <div class="bd-select-options">
               <button type="button" class="bd-button bd-subtle" data-action="select-all" disabled>全选</button>
               <button type="button" class="bd-button bd-subtle" data-action="select-uploaded" disabled>已上传</button>
               <button type="button" class="bd-button bd-subtle" data-action="select-new" disabled>未上传</button>
+              <button type="button" class="bd-button bd-subtle" data-action="review-pending-gallery" disabled>待核对图片</button>
               <p>适用于当前筛选结果</p>
             </div>
           </details>
@@ -61,8 +61,6 @@
       </div>
       <p class="bd-notice" data-ref="activity" role="status" hidden></p>
       <p class="bd-notice" data-ref="galleryNotice" role="status" hidden></p>
-      <button type="button" class="bd-button bd-subtle" data-action="import-image-files" hidden>从图片文件补收</button>
-      <input type="file" data-ref="importFiles" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
       <div class="bd-empty" data-ref="empty" hidden></div>
       <div class="bd-grid" data-ref="grid" aria-label="图片列表"></div>
       <button type="button" class="bd-button bd-more" data-action="more" hidden>显示更多图片</button>
@@ -368,6 +366,18 @@
   </form>
 </dialog>
 
+<dialog class="bd bd-modal" data-dialog="gallery-pending" aria-labelledby="bd-gallery-pending-title">
+  <header class="bd-modal-header"><h2 id="bd-gallery-pending-title">待核对图片</h2><form method="dialog"><button class="bd-icon" aria-label="关闭待核对图片"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></form></header>
+  <p class="bd-muted">打开对应的 Discord 帖子核对后，选中图片并更新状态。「确认未上传」后可重新发送。</p>
+  <div class="bd-marked-actions"><button type="button" class="bd-text" data-action="select-pending-all">全选</button><span class="bd-muted" data-ref="pendingCount" aria-live="polite"></span></div>
+  <ul class="bd-destination-list bd-pending-list" data-ref="pendingList"></ul>
+  <p class="bd-notice" data-ref="pendingNotice" role="status" hidden></p>
+  <div class="bd-form-actions">
+    <button type="button" class="bd-button bd-subtle" data-action="pending-not-uploaded" disabled>确认未上传</button>
+    <button type="button" class="bd-button bd-primary" data-action="pending-uploaded" disabled>确认已上传</button>
+  </div>
+</dialog>
+
 <dialog class="bd bd-preview" data-dialog="preview" aria-labelledby="bd-preview-title">
   <header class="bd-modal-header"><h2 id="bd-preview-title">图片预览</h2><form method="dialog"><button class="bd-icon" aria-label="关闭图片预览"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></form></header>
   <div class="bd-preview-stage" aria-label="图片浏览">
@@ -380,6 +390,7 @@
     <span class="bd-preview-count" data-ref="previewCount" aria-live="polite"></span>
     <label class="bd-preview-check"><input type="checkbox" data-ref="previewSelected"> 选中图片</label>
     <button class="bd-button bd-subtle" type="button" data-action="preview-auto-send">跳过自动发送</button>
+    <label class="bd-preview-check"><input type="checkbox" data-ref="previewDeleteProtection"> 删除保护</label>
   </div>
   <p class="bd-notice" data-ref="previewAutoSendStatus" role="status" hidden></p>
 </dialog>
