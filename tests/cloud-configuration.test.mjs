@@ -155,6 +155,45 @@ test('a stale marked queue edit cannot replace a concurrent edit on another addr
     assert.deepEqual([...a.readMarkedExclusions()], ['skip']);
 });
 
+test('marked queue settings recover through an uncached read and confirm a dropped save response without writing twice', async () => {
+    const cloud = sharedAccount();
+    const storage = localStore();
+    let intermittent = false;
+    let dropSaveResponse = false;
+    let saves = 0;
+    const desktop = createBrowserDelivery({
+        account: 'test', storage, locks: null,
+        async syncRequest(url, options) {
+            saves++;
+            const result = await cloud.request(url, options);
+            if (dropSaveResponse) throw new TypeError('fixture response lost after save');
+            return result;
+        },
+        async syncFetch(url, options) {
+            if (intermittent && !url.includes('?')) throw new DOMException('fixture timed out', 'TimeoutError');
+            return cloud.fetchFile(url, options);
+        },
+    });
+    await desktop.connectSync({ password, setup: true });
+    const mobile = createBrowserDelivery({ account: 'test', storage: localStore(), syncRequest: cloud.request, syncFetch: cloud.fetchFile });
+    await mobile.connectSync({ password, setup: false });
+    intermittent = true;
+    dropSaveResponse = true;
+    assert.equal((await desktop.syncStatus()).connected, true);
+    await desktop.withMarkedQueues(async (queues, save) => {
+        queues.push({ targetId: '@by-role', threadId: '@by-role', enabled: true, images: [], rules: [] });
+        await save(queues);
+    });
+    assert.equal(saves, 2);
+    await mobile.getSettings();
+    assert.equal(mobile.readMarkedQueues()[0].enabled, true);
+    const paired = desktop.isSyncPaired();
+    cloud.goOffline();
+    await assert.rejects(desktop.withMarkedQueues(() => assert.fail('offline edits must leave the existing queue alone')), { code: 'sync-offline' });
+    assert.equal(desktop.isSyncPaired(), paired);
+    assert.equal(desktop.readMarkedQueues()[0].enabled, true);
+});
+
 test('local reset clears corrupt browser data and disconnects only this device from the cloud', async () => {
     const cloud = sharedAccount();
     const storage = localStore();

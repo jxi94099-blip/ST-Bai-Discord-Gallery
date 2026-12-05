@@ -1095,10 +1095,11 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             } catch (error) {
                 if (!error.code?.startsWith('sync-')) throw error;
                 const current = mode === 'managed' ? await managedSettings() : publicSettings(read());
-                return { ...current, syncWarning: error.message };
+                return { ...current, syncWarning: error.message, syncWarningCode: error.code };
             }
         },
         syncStatus: () => cloud.status(),
+        isSyncPaired: () => cloud.paired(),
         connectSync: ({ password, setup }) => exclusive(async () => {
             const { preferences, marked, ...local } = read();
             const state = await cloud.connect(password, readPreferencesForSync(local), setup);

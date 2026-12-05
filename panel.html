@@ -154,13 +154,14 @@
     <p class="bd-muted" data-ref="markedTracking"></p>
     <ul class="bd-marked-list" data-ref="markedRules" aria-label="当前帖子的追踪规则" hidden></ul>
     <p class="bd-muted" data-ref="markedDeleteHelp" hidden>自动删除只处理 Discord 已确认收到的酒馆原图。删除后，聊天里引用的原图可能无法显示。</p>
-    <label class="bd-privacy"><input type="checkbox" name="enabled"><span>满 10 张自动发送<span class="bd-muted">酒馆页面在前台时检查。每条评论最多 10 张，追踪角色只加入规则建立后的新图。</span></span></label>
+    <label class="bd-privacy"><input type="checkbox" name="enabled"><span><span data-ref="markedEnableLabel">满 10 张自动发送</span><span class="bd-muted">酒馆页面在前台时检查。每条评论最多 10 张，追踪角色只加入规则建立后的新图。</span></span></label>
     <div class="bd-marked-actions">
       <button type="button" class="bd-button bd-primary" data-action="send-marked">现在发送（最多 10 张）</button>
       <button type="button" class="bd-button bd-subtle" data-action="clear-marked">清空待发标记</button>
       <button type="button" class="bd-button bd-subtle" data-action="remove-marked-queue">清空标记并停止追踪</button>
     </div>
     <p class="bd-notice" data-ref="markedNotice" role="status" hidden></p>
+    <button type="button" class="bd-button bd-subtle" data-action="reconnect-marked" hidden>重新连接同步</button>
   </form>
 </dialog>
 
@@ -255,6 +256,7 @@
     <div class="bd-form-actions"><button type="submit" class="bd-button bd-primary" data-ref="syncSubmit">开启同步</button></div>
   </form>
   <p class="bd-notice" data-ref="syncStatus" role="status" hidden></p>
+  <button type="button" class="bd-button bd-subtle bd-sync-pause" data-action="retry-sync" hidden>重新连接同步</button>
   <button type="button" class="bd-button bd-subtle" data-ref="syncTakeOver" hidden>在此设备自动发送</button>
   <button type="button" class="bd-text bd-sync-pause" data-ref="syncPause" hidden>暂停此设备的同步</button>
 </dialog>

@@ -436,7 +436,7 @@ export async function mount() {
     const state = {
         groups: new Map(), images: [], targets: [], webhooks: [], selected: new Map(), limit: pageSize, loading: false,
         sending: false, automaticSend: false, checking: '', pruning: false, anchor: '', editing: '', results: [], galleryIssue: '', settingsIssue: '', draft: null, deleteDraft: null,
-        marked: [], queueBusy: false,
+        marked: [], markedSyncIssue: '', queueBusy: false,
         starmapFileImport: false,
     };
     const fields = refs.targetForm.elements;
@@ -956,6 +956,7 @@ export async function mount() {
             state.webhooks = settings.value.webhooks;
             state.settingsIssue = '';
             state.marked = readMarkedQueues();
+            state.markedSyncIssue = settings.value.syncWarning ?? '';
         } else {
             state.settingsIssue = niceError(settings.reason);
             if (delivery?.getNetworkMode() === 'managed' || settingsOnly) {
@@ -1193,39 +1194,45 @@ export async function mount() {
     }
 
     async function openSync() {
-        if (state.loading || state.sending || state.checking || !delivery) return;
+        const retry = actions['retry-sync'];
+        if (state.loading || state.sending || state.checking || state.queueBusy || retry.disabled || !delivery) return;
+        retry.disabled = true;
         refs.syncForm.reset();
         refs.syncForm.hidden = true;
         refs.syncPause.hidden = true;
         refs.syncTakeOver.hidden = true;
         refs.syncIntro.textContent = '';
         showMessage(refs.syncStatus, '正在检查酒馆账号的同步配置…');
-        dialogs.sync.showModal();
+        if (!dialogs.sync.open) dialogs.sync.showModal();
         try {
             const status = await delivery.syncStatus();
             if (!dialogs.sync.open) return;
+            refs.syncPause.hidden = !status.paired;
             if (status.issue) {
-                refs.syncPause.hidden = !status.paired;
+                retry.hidden = false;
                 showMessage(refs.syncStatus, status.issue, 'warning');
                 return;
             }
-            refs.syncPause.hidden = !status.paired;
+            let needsUnlock = false;
             if (status.connected) {
                 const result = await delivery.getSettings();
                 if (!dialogs.sync.open) return;
-                applyTheme(delivery.getGalleryTheme());
                 if (result.syncWarning) {
+                    needsUnlock = ['sync-password', 'sync-locked'].includes(result.syncWarningCode);
+                    retry.hidden = needsUnlock;
                     showMessage(refs.syncStatus, result.syncWarning, 'warning');
-                    return;
+                    if (!needsUnlock) return;
+                } else {
+                    applySyncedSettings(result);
+                    retry.hidden = true;
+                    refs.syncTakeOver.hidden = delivery.canRunMarkedQueues();
+                    refs.syncIntro.textContent = refs.syncTakeOver.hidden
+                        ? '此设备已连接同步。图库设置、待发标记和上传记录会随账号更新。'
+                        : '此设备已连接同步。自动发送目前由另一台设备执行。';
                 }
-                applySettings(result);
-                state.marked = readMarkedQueues();
-                renderSelection();
-                refs.syncTakeOver.hidden = delivery.canRunMarkedQueues();
-                refs.syncIntro.textContent = refs.syncTakeOver.hidden
-                    ? '此设备已开启同步。图库设置、待发标记和上传记录会随账号更新。'
-                    : '此设备已开启同步。自动发送目前由另一台设备执行。';
-            } else {
+            }
+            if (!status.connected || needsUnlock) {
+                retry.hidden = true;
                 const setup = !status.exists;
                 refs.syncIntro.textContent = setup
                     ? '在保有原配置的设备上开启同步。图库设置会加密保存到当前酒馆账号。'
@@ -1238,9 +1245,26 @@ export async function mount() {
                 refs.syncSubmit.textContent = setup ? '开启同步' : '解锁并同步';
                 syncFields.password.focus();
             }
-            showMessage(refs.syncStatus);
+            if (!needsUnlock) showMessage(refs.syncStatus);
         } catch (error) {
-            if (dialogs.sync.open) showMessage(refs.syncStatus, niceError(error), 'warning');
+            if (dialogs.sync.open) {
+                retry.hidden = false;
+                showMessage(refs.syncStatus, niceError(error), 'warning');
+            }
+        } finally {
+            retry.disabled = false;
+        }
+    }
+
+    function applySyncedSettings(result) {
+        applyTheme(delivery.getGalleryTheme());
+        applySettings({ ...result, selectedId: refs.targets.value });
+        state.marked = readMarkedQueues();
+        state.markedSyncIssue = '';
+        renderSelection();
+        if (dialogs.marked.open) {
+            setMarkedTargets(markedFields.targetId.value);
+            renderMarkedForm('同步已恢复。');
         }
     }
 
@@ -1456,10 +1480,7 @@ export async function mount() {
         }
         return handleConfig(refs.syncForm, actions['close-sync'], refs.syncStatus, '正在加密并同步配置…', async () => {
             const result = await delivery.connectSync({ password, setup });
-            applyTheme(delivery.getGalleryTheme());
-            applySettings(result);
-            state.marked = readMarkedQueues();
-            renderSelection();
+            applySyncedSettings(result);
             dialogs.sync.close();
             showMessage(refs.notice, '此设备已开启跨设备同步。', 'success');
         });
@@ -1483,6 +1504,10 @@ export async function mount() {
         refs.syncPause.disabled = true;
         try {
             applySettings(await delivery.disconnectSync());
+            state.marked = readMarkedQueues();
+            state.markedSyncIssue = '';
+            renderSelection();
+            if (dialogs.marked.open) renderMarkedForm('已暂停此设备的同步。');
             dialogs.sync.close();
             showMessage(refs.notice, '此设备已暂停同步，仍可使用本机配置。', 'success');
         } catch (error) {
@@ -1819,7 +1844,7 @@ export async function mount() {
                 receiptWarning && 'Discord 已确认收到，但发送记录保存失败。可在发送记录中打开对应回复。'].filter(Boolean).join(' · ');
             showMessage(refs.notice, summary, failed || syncDeferred || receiptWarning ? 'warning' : 'success');
         }
-        return { results: completedResults, summary, failed: completedResults.length !== items.length || completedResults.some(result => !result.status || result.receiptWarning) };
+        return { results: completedResults, summary, syncIssue, failed: completedResults.length !== items.length || completedResults.some(result => !result.status || result.receiptWarning) };
     }
 
     function availableMarkedTargets(targets = state.targets) {
@@ -1886,7 +1911,7 @@ export async function mount() {
                 renderMarkedForm();
                 markedFields.targetId.parentElement.querySelector('summary').focus();
             });
-            row.append(open, make('span', 'bd-muted', `${listed.images.length} 张 · ${listed.enabled ? '自动发送' : '已暂停'}`));
+            row.append(open, make('span', 'bd-muted', `${listed.images.length} 张 · ${listed.enabled ? '自动发送已开启' : '自动发送已暂停'}`));
             return [row];
         });
         refs.markedOverview.replaceChildren(...rows);
@@ -1900,6 +1925,7 @@ export async function mount() {
             + (otherDevice ? ' · 由另一台设备自动发送，可在「跨设备同步」中切换' : '');
         refs.markedRoutingHelp.hidden = !byRole;
         markedFields.enabled.checked = queue?.enabled === true;
+        refs.markedEnableLabel.textContent = queue && !queue.enabled ? '恢复满 10 张自动发送' : '满 10 张自动发送';
         for (const field of [markedFields.targetId, markedFields.source, markedFields.enabled]) field.disabled = state.queueBusy;
         dropdownPickers.get(markedFields.targetId)?.sync();
         dropdownPickers.get(markedFields.source)?.sync();
@@ -1911,7 +1937,13 @@ export async function mount() {
         actions['send-marked'].disabled = state.queueBusy || otherDevice || !count || !canSend;
         actions['clear-marked'].disabled = state.queueBusy || !count;
         actions['remove-marked-queue'].disabled = state.queueBusy || !queue;
-        showMessage(refs.markedNotice, message ?? queue?.issue, message ? '' : 'warning');
+        actions['reconnect-marked'].hidden = !state.markedSyncIssue && !delivery.isSyncPaired();
+        actions['reconnect-marked'].disabled = state.queueBusy;
+        showMessage(refs.markedNotice, message ?? (state.markedSyncIssue || queue?.issue), message ? '' : 'warning');
+    }
+
+    function setMarkedTargets(preferred) {
+        setOptions(markedFields.targetId, [roleDistributionTarget, ...availableMarkedTargets()].map(target => [target.id, target.label]), preferred);
     }
 
     function openMarkedQueues() {
@@ -1919,7 +1951,7 @@ export async function mount() {
         const targets = availableMarkedTargets();
         if (!targets.length) return;
         const preferred = targets.some(target => target.id === refs.targets.value) ? refs.targets.value : autoTarget;
-        setOptions(markedFields.targetId, [roleDistributionTarget, ...targets].map(target => [target.id, target.label]), preferred);
+        setMarkedTargets(preferred);
         markedFields.source.value = refs.source.value;
         const roles = [...galleryRoles(state.images, 'all').keys()].map(name => [`role:${name}`, name]);
         const current = refs.folders.value ? `role:${refs.folders.value}` : '';
@@ -1986,9 +2018,11 @@ export async function mount() {
                 }
                 await save(queues);
                 state.marked = queues;
+                state.markedSyncIssue = '';
             });
         } catch (error) {
-            message = niceError(error);
+            if (error.code?.startsWith('sync-')) state.markedSyncIssue = niceError(error);
+            else message = niceError(error);
         } finally {
             state.queueBusy = false;
             renderSelection();
@@ -2025,6 +2059,10 @@ export async function mount() {
                     await save(queues);
                 }
             } catch (error) {
+                if (error.code?.startsWith('sync-')) {
+                    issue = state.markedSyncIssue = niceError(error);
+                    break;
+                }
                 queue.enabled = false;
                 queue.issue = niceError(error);
                 issue = queue.issue;
@@ -2058,6 +2096,11 @@ export async function mount() {
             if (!manualTarget && !snapshot.some(queue => queue.rules.length || (queue.enabled && (queue.images.length >= maxAttachments || queue.cleanup?.length)))) return;
             const settings = rescan ? await getSettings() : null;
             if (occupied() || interrupted()) return;
+            if (settings?.syncWarning) {
+                state.markedSyncIssue = settings.syncWarning;
+                showMessage(refs.notice, state.markedSyncIssue, 'warning');
+                return;
+            }
             const targets = availableMarkedTargets(settings?.targets);
             const activeQueues = queues => [roleDistributionTarget, ...targets].map(target => markedQueue(queues, target)).filter(Boolean);
             const scope = markedScanScope(activeQueues(snapshot));
@@ -2075,12 +2118,13 @@ export async function mount() {
             }
             await delivery.withMarkedQueues(async (queues, save, excluded) => {
                 if (interrupted()) return;
+                state.markedSyncIssue = '';
                 const active = activeQueues(queues);
                 const currentScope = markedScanScope(active);
                 const scanCoversQueue = scope === null || (currentScope !== null && [...currentScope].every(role => scope.has(role)));
                 const available = rescan && !gallery.failed && scanCoversQueue ? new Set(gallery.images.map(image => image.src)) : null;
                 for (const queue of active) {
-                    if (available && !settings?.syncWarning) {
+                    if (available) {
                         const count = queue.images.length;
                         queue.images = queue.images.filter(image => available.has(image.src));
                         if (queue.images.length !== count) await save(queues);
@@ -2108,6 +2152,10 @@ export async function mount() {
                             if (routePaths) pinMarkedRoutes(items);
                             await save(queues);
                             const outcome = await upload({ items, retry: false, stripMetadata: true, together: true, automatic: true, scheduled: true });
+                            if (outcome.syncIssue) {
+                                state.markedSyncIssue = outcome.syncIssue;
+                                return;
+                            }
                             if (!manualTarget) rememberSentForCleanup(queue, outcome.results);
                             const finished = new Set(outcome.results.filter(result => result.status).map(result => result.image.src));
                             queue.images = queue.images.filter(image => !finished.has(image.src));
@@ -2118,6 +2166,7 @@ export async function mount() {
                         } while (!manualTarget && !interrupted() && queue.images.length >= maxAttachments);
                     } catch (error) {
                         if (interrupted()) break;
+                        if (error.code?.startsWith('sync-')) throw error;
                         queue.enabled = false;
                         queue.issue = niceError(error);
                         showMessage(refs.notice, queue.issue, 'warning');
@@ -2130,7 +2179,10 @@ export async function mount() {
                 }
             }, { automatic: true });
         } catch (error) {
-            if (!interrupted()) showMessage(refs.notice, niceError(error), 'warning');
+            if (!interrupted()) {
+                if (error.code?.startsWith('sync-')) state.markedSyncIssue = niceError(error);
+                showMessage(refs.notice, niceError(error), 'warning');
+            }
         } finally {
             if (manualTarget) state.queueBusy = false;
             if (controller) backgroundQueue = null;
@@ -2185,6 +2237,8 @@ export async function mount() {
     actions.import.addEventListener('click', openImport);
     actions['new-post'].addEventListener('click', openNewPost);
     actions.sync.addEventListener('click', openSync);
+    actions['reconnect-marked'].addEventListener('click', openSync);
+    actions['retry-sync'].addEventListener('click', openSync);
     actions.network.addEventListener('click', openNetwork);
     actions['open-feature-unlock'].addEventListener('click', openFeatureUnlock);
     actions['lock-qq-share'].addEventListener('click', lockShare);

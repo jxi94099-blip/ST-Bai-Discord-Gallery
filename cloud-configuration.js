@@ -113,19 +113,25 @@ export function createCloudConfiguration({ request, storage, keyPrefix, fetchFil
         }
     }
 
-    async function fetchRecord(url) {
+    async function fetchRecord(url, timeout) {
         let response;
+        let raw;
         try {
-            response = await fetchFile(url, { cache: 'no-store', credentials: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(8_000) });
-        } catch {
-            throw error('暂时无法连接酒馆的同步存储，请稍后重试。', 'sync-offline');
+            response = await fetchFile(url, { cache: 'no-store', credentials: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(timeout) });
+            if (response.ok && !(Number(response.headers.get('content-length')) > MAX_FILE_LENGTH)) raw = await response.text();
+        } catch (failure) {
+            const detail = failure?.name === 'TimeoutError' ? '读取酒馆同步文件超时。' : '暂时无法连接酒馆的同步存储。';
+            throw Object.assign(error(detail, 'sync-offline'), { retryable: true });
         }
         if (response.status === 404) return null;
-        if (!response.ok) throw error('酒馆未能读取同步配置，请检查登录状态。', 'sync-offline');
+        if (!response.ok) {
+            const detail = [401, 403].includes(response.status) ? '请重新登录酒馆。' : '请稍后重新连接同步。';
+            throw Object.assign(error(`酒馆未能读取同步文件（HTTP ${response.status}）。${detail}`, 'sync-offline'), {
+                retryable: [408, 500, 502, 503, 504].includes(response.status),
+            });
+        }
         try {
-            if (Number(response.headers.get('content-length')) > MAX_FILE_LENGTH) throw new Error();
-            const raw = await response.text();
-            if (raw.length > MAX_FILE_LENGTH) throw new Error();
+            if (raw === undefined || raw.length > MAX_FILE_LENGTH) throw new Error();
             const data = JSON.parse(raw);
             if (!validRecord(data)) throw new Error();
             return data;
@@ -134,15 +140,16 @@ export function createCloudConfiguration({ request, storage, keyPrefix, fetchFil
         }
     }
 
-    async function fetchVault() {
+    async function fetchVault(fresh = false) {
+        const uncachedPath = () => `${remotePath}?bai=${encodeURIComponent(pack(random(8)))}`;
         try {
-            return await fetchRecord(remotePath);
+            return await fetchRecord(fresh ? uncachedPath() : remotePath, 8_000);
         } catch (failure) {
-            if (failure.code !== 'sync-invalid') throw failure;
-            // Some proxies return an HTML or stale response for the cached file URL.
-            const fresh = await fetchRecord(`${remotePath}?bai=${encodeURIComponent(pack(random(8)))}`);
-            if (!fresh) throw failure;
-            return fresh;
+            if (failure.code !== 'sync-invalid' && !failure.retryable) throw failure;
+            // Some proxies hold on to the response for the original file URL.
+            const record = await fetchRecord(uncachedPath(), 12_000);
+            if (!record) throw failure;
+            return record;
         }
     }
 
@@ -172,10 +179,11 @@ export function createCloudConfiguration({ request, storage, keyPrefix, fetchFil
             });
             if (result?.path?.replace(/^\//, '') !== remotePath.slice(1)) throw new Error();
         } catch {
-            const confirmed = await fetchVault().catch(() => null);
+            const confirmed = await fetchVault(true).catch(() => null);
             if (confirmed?.revision !== record.revision) throw error('酒馆未确认本次同步保存，请刷新后核对。', 'sync-offline');
+            return record;
         }
-        const confirmed = await fetchVault();
+        const confirmed = await fetchVault(true);
         if (confirmed?.revision !== record.revision) throw error('另一台设备同时写入了配置，请刷新图库后核对。', 'sync-conflict');
         return record;
     }
