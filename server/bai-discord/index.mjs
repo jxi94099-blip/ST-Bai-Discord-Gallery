@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { mkdir, open, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +9,7 @@ import nacl from './tweetnacl.cjs';
 
 export const info = {
     id: 'bai-discord',
-    version: '2.9.5',
+    version: '2.9.6',
     name: '图库投递',
     description: '将图库中选中的图片发到指定的 Discord 帖子。',
 };
@@ -222,6 +222,79 @@ async function prepareImage(userImages, reference, stripMetadata) {
     return { ...image, bytes: attachment, rawBytes: image.bytes, cleanBytes, fileName };
 }
 
+async function inspectRelayImages({ request }) {
+    const { images, stripMetadata } = request.body ?? {};
+    const limit = stripMetadata === false ? 30 : maxAttachments;
+    if (!Array.isArray(images) || !images.length || images.length > limit) {
+        throw new RequestError(400, `请选择 1–${limit} 张待检查的图库图片。`, 'relay-not-sent');
+    }
+    async function inspect(reference) {
+        try {
+            const { bytes, rawBytes, cleanBytes } = await prepareImage(request.user.directories.userImages, reference, stripMetadata !== false);
+            const hash = createHash('sha256').update(cleanBytes).digest('hex');
+            const rawHash = cleanBytes === rawBytes ? hash : createHash('sha256').update(rawBytes).digest('hex');
+            return { hash, rawHash, size: bytes.length };
+        } catch (error) {
+            return failedImage(error instanceof RequestError ? error : new RequestError(500, 'VPS 无法读取选中的图库文件。'));
+        }
+    }
+    const results = [];
+    for (let offset = 0; offset < images.length; offset += 3) {
+        results.push(...await Promise.all(images.slice(offset, offset + 3).map(inspect)));
+    }
+    return { results };
+}
+
+async function galleryHashes({ request }) {
+    const root = await realpath(request.user.directories.userImages);
+    const deadline = AbortSignal.timeout(40_000);
+    const snapshot = new Map();
+    const hashes = new Set();
+    const changed = () => new RequestError(409, '图库尚未完整核对，上传记录已保留。');
+    const checkTime = () => {
+        if (deadline.aborted) throw changed();
+    };
+    async function scan(folders, verify) {
+        checkTime();
+        const path = join(root, ...folders);
+        const entries = await readdir(path, { withFileTypes: true });
+        for (const entry of entries) {
+            checkTime();
+            const name = entry.name;
+            if (!safeName(name) || name === previewFolder) continue;
+            if (entry.isDirectory()) {
+                if (folders.length < 8) await scan([...folders, name], verify);
+                continue;
+            }
+            if (!imageTypes[extname(name).toLowerCase()]) continue;
+            const included = starmapFilename.test(name) || (folders.length === 1
+                && (folders[0].startsWith(folderPrefix) || starmapImportFilename.test(name)));
+            if (!included) continue;
+            if (!entry.isFile()) throw changed();
+            const source = join(path, name);
+            const info = await stat(source);
+            const fingerprint = `${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
+            if (verify) {
+                if (snapshot.get(source) !== fingerprint) throw changed();
+                snapshot.delete(source);
+                continue;
+            }
+            const { rawBytes, cleanBytes } = await prepareImage(root, { folder: folders.join('/'), fileName: name }, false);
+            hashes.add(createHash('sha256').update(rawBytes).digest('hex'));
+            if (cleanBytes !== rawBytes) hashes.add(createHash('sha256').update(cleanBytes).digest('hex'));
+            snapshot.set(source, fingerprint);
+        }
+    }
+    try {
+        await scan([], false);
+        await scan([], true);
+        if (snapshot.size) throw changed();
+    } catch {
+        throw changed();
+    }
+    return { hashes: [...hashes] };
+}
+
 async function relayWebhook({ request }, fetchDiscord) {
     const { operation, webhook, threadId, messageId, payload, images } = request.body ?? {};
     const reject = (message, status = 400) => new RequestError(status, message, 'relay-not-sent');
@@ -347,10 +420,12 @@ export async function init(router, {
         }
     }, true);
     route('post', '/relay', context => relayWebhook(context, fetchDiscord), true);
+    route('post', '/relay/inspect', inspectRelayImages, true);
+    route('get', '/relay/gallery-hashes', galleryHashes, true);
 
     route('get', '/relay/key', ({ request }) => {
         const expires = Date.now() + envelopeLifetime;
-        return { version: 1, serviceVersion: info.version, starmap: true, starmapImport: true, starmapStorage: true, stealthPng: true, publicKey: relayPublicKey, expires,
+        return { version: 1, serviceVersion: info.version, galleryInspect: true, starmap: true, starmapImport: true, starmapStorage: true, stealthPng: true, publicKey: relayPublicKey, expires,
             binding: clientBinding(request, expires).toString('base64url') };
     }, true);
 
@@ -386,7 +461,8 @@ export async function init(router, {
         if (usedEnvelopes.has(replayId)) throw new RequestError(409, '这次发送已提交，先到 Discord 核对结果。', 'relay-pending');
         if (usedEnvelopes.size >= 8192) throw new RequestError(503, 'VPS 正忙，请稍后再发送。', 'relay-not-sent');
         usedEnvelopes.set(replayId, expires);
-        return relayWebhook({ request: { user: request.user, body: data } }, fetchDiscord);
+        const context = { request: { user: request.user, body: data } };
+        return data?.operation === 'inspect' ? inspectRelayImages(context) : relayWebhook(context, fetchDiscord);
     }, true);
 
     async function managedSettings(request) {
@@ -591,4 +667,18 @@ export async function init(router, {
     route('post', '/send-batch', sendBatch);
     route('post', '/managed/send', async ({ request }) => sendOne(await managedContext(request)), true);
     route('post', '/managed/send-batch', async ({ request }) => sendBatch(await managedContext(request)), true);
+    route('post', '/managed/prune-receipts', async ({ request }) => {
+        const { state, save } = await managedContext(request);
+        const { hashes } = await galleryHashes({ request });
+        const present = new Set(hashes);
+        let removed = 0;
+        for (const [id, receipt] of Object.entries(state.receipts)) {
+            if (/^(\d{17,20}):[a-f0-9]{64}$/.test(id) && receipt?.messageId && !receipt.pending && !present.has(id.split(':')[1])) {
+                delete state.receipts[id];
+                removed++;
+            }
+        }
+        if (removed) await save();
+        return { removed };
+    }, true);
 }

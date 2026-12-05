@@ -297,7 +297,7 @@ function niceError(error) {
 async function fetchGallery(onlyRoles, signal) {
     // TavernHelper exposes chat data but has no user-image listing interface.
     const timeout = ms => signal && typeof AbortSignal.any === 'function'
-        ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms);
+        ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : signal ?? AbortSignal.timeout(ms);
     const context = globalThis.SillyTavern.getContext();
     const chatRole = context.groupId ? String(context.groupId) : currentChatRole();
     const chatGallery = starmapChatGallery({ context, helper: globalThis.TavernHelper });
@@ -435,7 +435,7 @@ export async function mount() {
     }
     const state = {
         groups: new Map(), images: [], targets: [], webhooks: [], selected: new Map(), limit: pageSize, loading: false,
-        sending: false, checking: false, anchor: '', editing: '', results: [], galleryIssue: '', settingsIssue: '', draft: null, deleteDraft: null,
+        sending: false, automaticSend: false, checking: '', pruning: false, anchor: '', editing: '', results: [], galleryIssue: '', settingsIssue: '', draft: null, deleteDraft: null,
         marked: [], queueBusy: false,
         starmapFileImport: false,
     };
@@ -563,20 +563,30 @@ export async function mount() {
                 : delivery?.getNetworkMode() === 'managed' ? '从管理员开放的帖子中选择。'
                     : browserHooks().length ? '新建帖子，或添加一个已有的 Discord 帖子。' : '先保存论坛频道的 Webhook，再新建或添加帖子。';
         actions.review.disabled = actions['review-all'].disabled = unbound || !state.selected.size || !refs.targets.value
-            || state.sending || state.loading || state.checking || state.queueBusy;
+            || state.sending || state.loading || state.checking || state.queueBusy || state.pruning;
+    }
+
+    function selectionLocked() {
+        return (state.sending && !state.automaticSend) || Boolean(state.checking) || (state.loading && !state.images.length);
     }
 
     function renderSelection() {
-        const inactive = state.sending || state.loading || state.checking || state.queueBusy;
+        const inactive = state.sending || state.loading || state.checking || state.queueBusy || state.pruning;
+        const selectionDisabled = selectionLocked();
+        showMessage(refs.activity, state.checking || (state.automaticSend ? '上一批自动发送正在收尾，可以继续选图。'
+            : state.sending ? '正在发送图片，可以预览图库。'
+                : state.pruning ? '正在核对已删图的上传记录，可以继续选图。'
+                    : state.queueBusy ? '正在更新待发标记，可以继续选图。' : ''));
         actions['open-qq-share'].hidden = !delivery?.isQQShareUnlocked();
-        actions['open-qq-share'].disabled = inactive || !state.selected.size;
+        actions['open-qq-share'].disabled = selectionDisabled || !state.selected.size;
         actions['manage-posts'].disabled = inactive || !delivery || Boolean(state.settingsIssue);
+        actions['prune-receipts'].disabled = inactive || !delivery;
         actions['marked-queues'].disabled = inactive || !availableMarkedTargets().length;
         actions['role-default'].disabled = inactive || !roleDefaultTargets().length
             || !(state.images.length || currentChatRole() || state.targets.some(target => target.roleNames?.length));
         const waiting = state.marked.reduce((sum, queue) => sum + queue.images.length, 0);
         refs.markedSummary.textContent = waiting ? `${waiting} 张待发` : '';
-        refs.source.disabled = inactive;
+        refs.source.disabled = Boolean(state.checking);
         const showStarmapImport = [...refs.source.options].some(option => option.value === 'starmap')
             && ['all', 'starmap'].includes(refs.source.value);
         actions['import-chat-images'].hidden = !showStarmapImport;
@@ -584,11 +594,11 @@ export async function mount() {
         actions['import-chat-images'].disabled = inactive;
         actions['import-image-files'].disabled = inactive;
         for (const button of refs.grid.querySelectorAll('.bd-choose')) {
-            button.disabled = inactive;
+            button.disabled = selectionDisabled;
             button.setAttribute('aria-pressed', String(state.selected.has(button.dataset.src)));
         }
         refs.count.textContent = `已选 ${state.selected.size} 张`;
-        actions.clear.disabled = !state.selected.size || inactive;
+        actions.clear.disabled = !state.selected.size || selectionDisabled;
         refs.strip.replaceChildren();
         let count = 0;
         for (const image of state.selected.values()) {
@@ -600,8 +610,9 @@ export async function mount() {
         }
         if (state.selected.size > 5) refs.strip.append(make('span', '', `+${state.selected.size - 5}`));
         refs.selectionHint.hidden = !!state.selected.size;
-        const canSelect = Boolean(visibleImages().length) && !inactive;
-        actions['select-all'].disabled = !canSelect;
+        const hasImages = Boolean(visibleImages().length);
+        const canSelect = hasImages && !inactive;
+        actions['select-all'].disabled = !hasImages || selectionDisabled;
         actions['select-new'].disabled = !canSelect;
         actions['select-uploaded'].disabled = !canSelect;
         actions['delete-selected'].disabled = inactive || !state.selected.size;
@@ -612,7 +623,7 @@ export async function mount() {
     }
 
     function toggleImage(image, useRange = false) {
-        if (state.sending || state.checking || state.loading || state.queueBusy) return;
+        if (selectionLocked()) return;
         if (useRange && state.anchor) {
             const images = visibleImages();
             const from = images.findIndex(item => item.src === state.anchor);
@@ -633,16 +644,16 @@ export async function mount() {
     async function selectAll(scope) {
         refs.selectMenu.open = false;
         const images = visibleImages();
-        if (state.sending || state.loading || state.checking || state.queueBusy || !images.length) return;
+        if (selectionLocked() || !images.length) return;
         if (scope === 'all') {
             for (const image of images) state.selected.set(image.src, image);
             showMessage(refs.notice);
             renderSelection();
             return;
         }
+        if (state.sending || state.loading || state.queueBusy || state.pruning) return;
         if (!delivery || !refs.targets.value) return showMessage(refs.notice, '先选目标帖子，再核对哪些图片已上传。', 'warning');
-        setGalleryChecking(true);
-        showMessage(refs.notice, `正在核对 ${images.length} 张图的发送记录…`);
+        setGalleryChecking(`正在核对 ${images.length} 张图的发送记录…`);
         try {
             const { uploaded, unverified } = await delivery.findUploaded(planned(images));
             let selected = 0;
@@ -658,13 +669,14 @@ export async function mount() {
         } catch (error) {
             showMessage(refs.notice, niceError(error), 'warning');
         } finally {
-            setGalleryChecking(false);
+            setGalleryChecking();
         }
     }
 
-    function setGalleryChecking(checking) {
-        state.checking = checking;
-        actions.refresh.disabled = checking;
+    function setGalleryChecking(message = '') {
+        state.checking = message;
+        const checking = Boolean(message);
+        actions.refresh.disabled = checking || state.loading || state.sending;
         refs.targets.disabled = checking || !state.targets.length;
         refs.folders.disabled = checking;
         galleryRolePicker.setDisabled(checking);
@@ -672,12 +684,27 @@ export async function mount() {
         renderSelection();
     }
 
+    async function pruneReceipts() {
+        if (!delivery || state.loading || state.checking || state.sending || state.queueBusy || state.pruning) return;
+        state.pruning = true;
+        renderSelection();
+        try {
+            const removed = await delivery.pruneMissingReceipts();
+            showMessage(refs.galleryNotice, removed ? `已清理 ${removed} 条已删图的上传记录。` : '没有需要清理的上传记录。', 'success');
+        } catch (error) {
+            showMessage(refs.galleryNotice, niceError(error), 'warning');
+        } finally {
+            state.pruning = false;
+            renderSelection();
+        }
+    }
+
     async function importChatImages(files) {
         if (state.sending || state.loading || state.checking) return;
         const context = globalThis.SillyTavern.getContext();
         const folder = context.groupId ? String(context.groupId) : currentChatRole();
         if (!folder) return showMessage(refs.galleryNotice, '先打开有星航仪插图的聊天，再补收图片。', 'warning');
-        setGalleryChecking(true);
+        setGalleryChecking(files ? '正在存入选中的图片…' : '正在补收当前聊天里的图片…');
         showMessage(refs.galleryNotice, files ? '正在存入选中的图片…' : '正在查找当前聊天里未存入图库的星航仪图片…');
         let result;
         try {
@@ -691,7 +718,7 @@ export async function mount() {
         } catch (error) {
             return showMessage(refs.galleryNotice, niceError(error), 'warning');
         } finally {
-            setGalleryChecking(false);
+            setGalleryChecking();
         }
         const { added, skipped, failed } = result;
         if (added) {
@@ -722,9 +749,8 @@ export async function mount() {
         let unchecked = 0;
         if (onlyUploaded) {
             if (!delivery || !refs.targets.value) return showMessage(refs.notice, '先选目标帖子，再核对哪些图片已上传。', 'warning');
-            setGalleryChecking(true);
+            setGalleryChecking(`正在核对 ${images.length} 张图的发送记录…`);
             items = planned(images);
-            showMessage(refs.notice, `正在核对 ${images.length} 张图的发送记录…`);
             try {
                 const { uploaded, unverified } = await delivery.findUploaded(items);
                 unchecked = unverified.size;
@@ -734,7 +760,7 @@ export async function mount() {
                 showMessage(refs.notice, niceError(error), 'warning');
                 return;
             } finally {
-                setGalleryChecking(false);
+                setGalleryChecking();
             }
             const target = refs.targets.selectedOptions[0]?.textContent ?? '';
             scope = `当前筛选结果里已有「${target}」成功发送记录的图片`;
@@ -754,7 +780,7 @@ export async function mount() {
 
     async function deleteImages(draft) {
         if (state.sending || state.checking || state.loading) return;
-        setGalleryChecking(true);
+        setGalleryChecking('正在处理删除请求…');
         let removed = 0;
         let failed = 0;
         let skipped = 0;
@@ -781,7 +807,7 @@ export async function mount() {
             showMessage(refs.notice, niceError(error), 'warning');
             return;
         } finally {
-            setGalleryChecking(false);
+            setGalleryChecking();
         }
         if (deletedPaths.size && delivery) {
             try {
@@ -827,7 +853,7 @@ export async function mount() {
     function syncPreviewSelection() {
         const image = previewImages[previewIndex];
         refs.previewSelected.checked = Boolean(image && state.selected.has(image.src));
-        refs.previewSelected.disabled = !image || state.sending || state.loading || state.checking;
+        refs.previewSelected.disabled = !image || selectionLocked();
         const button = actions['preview-auto-send'];
         button.textContent = previewExclusions.has(image?.src) ? '恢复自动发送' : '跳过自动发送';
         button.disabled = refs.previewSelected.disabled || !delivery || state.queueBusy;
@@ -875,19 +901,26 @@ export async function mount() {
 
     async function refresh({ followChat = false, settingsOnly = false } = {}) {
         if (state.loading || state.sending || state.checking || state.queueBusy) return;
+        const initialRole = refs.folders.value;
         state.loading = true;
         for (const action of ['refresh', 'add', 'edit', 'webhooks', 'import', 'new-post', 'sync', 'network']) actions[action].disabled = true;
         renderGallery();
         renderSelection();
         // Tavern Helper has no installed-extension list. Use the host's extension discovery.
-        const [gallery, settings, extensions] = await Promise.allSettled([
-            settingsOnly ? null : fetchGallery(),
-            getSettings(),
-            settingsOnly ? null : request('/api/extensions/discover', { signal: AbortSignal.timeout(5_000) }),
-        ]);
+        let results;
+        try {
+            results = await Promise.allSettled([
+                settingsOnly ? null : fetchGallery(undefined, AbortSignal.timeout(18_000)),
+                getSettings(),
+                settingsOnly ? null : request('/api/extensions/discover', { signal: AbortSignal.timeout(5_000) }),
+            ]);
+        } finally {
+            state.loading = false;
+            actions.refresh.disabled = false;
+            renderSelection();
+        }
+        const [gallery, settings, extensions] = results;
         let preferred = settingsOnly ? (refs.folders.value ? null : undefined) : refs.targets.value || (refs.folders.value ? '' : undefined);
-        state.loading = false;
-        actions.refresh.disabled = false;
         for (const action of ['add', 'edit', 'webhooks', 'sync']) actions[action].disabled = settings.status === 'rejected';
         actions.network.disabled = !delivery;
         if (extensions.status === 'fulfilled' && Array.isArray(extensions.value)) {
@@ -901,7 +934,7 @@ export async function mount() {
             const { images, failed } = gallery.value;
             state.images = images;
             state.galleryIssue = failed ? `${failed} 个目录读取失败` : '';
-            const chatRole = followChat ? currentChatRole() : '';
+            const chatRole = followChat && refs.folders.value === initialRole ? currentChatRole() : '';
             const previousRole = refs.folders.value;
             const currentRole = updateRoleOptions(chatRole || previousRole);
             if (currentRole !== previousRole) {
@@ -1618,7 +1651,7 @@ export async function mount() {
     }
 
     function review(items, retry = false, resendUploaded = false) {
-        if (state.sending || !items.length) return;
+        if (state.sending || state.checking || state.pruning || !items.length) return;
         const missing = items.filter(item => !item.target);
         if (missing.length) {
             const names = [...new Set(missing.map(item => item.image.role))];
@@ -1688,8 +1721,9 @@ export async function mount() {
         else refs.results.prepend(...rows);
     }
 
-    function setSending(sending) {
+    function setSending(sending, automatic = false) {
         state.sending = sending;
+        state.automaticSend = sending && automatic;
         for (const action of ['add', 'edit', 'refresh', 'webhooks', 'sync', 'network']) actions[action].disabled = sending;
         syncPostActions();
         refs.targets.disabled = sending || !state.targets.length;
@@ -1698,9 +1732,9 @@ export async function mount() {
     }
 
     async function upload({ items, retry, stripMetadata, together, automatic = false, scheduled = false }) {
-        if (state.sending) return;
+        if (state.sending || state.checking || state.pruning) return;
         if (!retry && !automatic) state.results = [];
-        setSending(true);
+        setSending(true, automatic);
         let successful = 0;
         let duplicates = 0;
         let completed = 0;
@@ -1744,7 +1778,7 @@ export async function mount() {
                         break;
                     }
                     results = batch.map(() => ({ error: niceError(error), code: error.code, httpStatus: error.status }));
-                    stopped = error.name === 'TimeoutError' || error instanceof TypeError;
+                    stopped = error.name === 'TimeoutError' || error instanceof TypeError || error.code === 'relay-inspection-failed';
                 }
                 const recent = results.map((result, position) => {
                     const item = batch[position];
@@ -2012,7 +2046,7 @@ export async function mount() {
         const controller = manualTarget ? null : new AbortController();
         const interrupted = () => controller?.signal.aborted || Object.values(dialogs).some(dialog => dialog.open)
             || (!manualTarget && (main.open || document.hidden || (!navigator.locks && !document.hasFocus())));
-        const occupied = () => state.queueBusy || state.loading || state.sending || state.checking;
+        const occupied = () => state.queueBusy || state.loading || state.sending || state.checking || state.pruning;
         if (occupied() || interrupted()) return;
         if (controller) backgroundQueue = controller;
         try {
@@ -2223,6 +2257,14 @@ export async function mount() {
     actions['select-new'].addEventListener('click', () => selectAll('new'));
     actions['delete-selected'].addEventListener('click', () => reviewDeletion('selected'));
     actions['delete-uploaded'].addEventListener('click', () => reviewDeletion('uploaded'));
+    actions['prune-receipts'].addEventListener('click', () => {
+        refs.deleteMenu.open = false;
+        dialogs['prune-receipts'].returnValue = '';
+        dialogs['prune-receipts'].showModal();
+    });
+    dialogs['prune-receipts'].addEventListener('close', () => {
+        if (dialogs['prune-receipts'].returnValue === 'prune') void pruneReceipts();
+    });
     actions['delete-all'].addEventListener('click', () => reviewDeletion('all'));
     dialogs['delete-images'].addEventListener('close', () => {
         const draft = state.deleteDraft;

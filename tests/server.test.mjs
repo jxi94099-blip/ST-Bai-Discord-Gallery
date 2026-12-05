@@ -26,6 +26,7 @@ test('VPS mode reuses browser settings, sends validated files and shares dedupli
     const webhook = { id: ids.hook, token, guildId: ids.guild, channelId: ids.parent, name: '已保存' };
     const hookUrl = `https://discord.com/api/v10/webhooks/${ids.hook}/${token}`;
     const replies = [];
+    let browserReads = 0;
     let reachable = true;
     await init(router, {
         storageDirectory: join(directory, 'private'),
@@ -72,7 +73,7 @@ test('VPS mode reuses browser settings, sends validated files and shares dedupli
     })]]);
     const makeDelivery = () => createBrowserDelivery({
         account:'test', storage: { getItem:key => values.get(key), setItem:(key,value) => values.set(key,value) }, relayRequest,
-        fetchGallery:async () => new Response(png),
+        fetchGallery:async () => { browserReads++; return new Response(png); },
         fetchDiscord:async () => assert.fail('a relay upload must not reach Discord from the browser'),
     });
     const delivery = makeDelivery();
@@ -84,6 +85,14 @@ test('VPS mode reuses browser settings, sends validated files and shares dedupli
     assert.equal(makeDelivery().getNetworkMode(), 'vps');
     const body = { folder, fileName, targetId:'target', threadId:ids.thread };
     assert.equal((await makeDelivery().send(body)).status, 'sent');
+    const target = (await delivery.getSettings()).targets[0];
+    const checkedUploads = await delivery.findUploaded([{ image: { folder, fileName, src: 'photo' }, target }]);
+    assert.deepEqual([...checkedUploads.uploaded], ['photo']);
+    assert.equal(browserReads, 0);
+    const inspectPath = path + '/inspect';
+    const inspected = await relayRequest(inspectPath, options({ images: [{ folder, fileName: '../测试图.png' }] }));
+    assert.equal(inspected.results[0].httpStatus, 400);
+    await assert.rejects(relayRequest(inspectPath, options({ images: [reference] }), {}), { status: 401 });
     const created = await delivery.createPost({ title:'新帖子', content:'首楼', webhookId:ids.hook });
     assert.equal(created.targets.at(-1).threadId, ids.other);
     assert.equal(replies[1].metadata.content, '首楼');
@@ -93,6 +102,23 @@ test('VPS mode reuses browser settings, sends validated files and shares dedupli
     assert.deepEqual(await readdir(directory), ['images']);
     const checked = await relayRequest(path, options({operation:'verify', webhook}));
     assert.ok(!JSON.stringify(checked).includes(token));
+    const confirmed = `${ids.thread}:${reference.sha256}`;
+    const pending = `${ids.thread}:${'b'.repeat(64)}`;
+    const snapshot = JSON.parse(values.get(settingsKey));
+    snapshot.receipts[pending] = { messageId: ids.message, pending: true };
+    values.set(settingsKey, JSON.stringify(snapshot));
+    const nested = join(directories.userImages, '星航仪', '另一角色');
+    await mkdir(nested, { recursive: true });
+    const remaining = join(nested, 'illust_20261205_101402_8.png');
+    await writeFile(remaining, png);
+    await rm(join(directories.userImages, folder, fileName));
+    assert.equal(await delivery.pruneMissingReceipts(), 0, 'an equivalent image elsewhere should keep the receipt');
+    await writeFile(remaining, 'broken image');
+    await assert.rejects(delivery.pruneMissingReceipts(), { status: 409 });
+    assert.ok(JSON.parse(values.get(settingsKey)).receipts[confirmed]);
+    await rm(remaining);
+    assert.equal(await delivery.pruneMissingReceipts(), 1);
+    assert.deepEqual(JSON.parse(values.get(settingsKey)).receipts, { [pending]: snapshot.receipts[pending] });
 });
 
 test('HTTP personal forwarding encrypts the request, supports saved and new posts, and refuses envelope replay', async t => {
@@ -161,16 +187,18 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
         let result;
         await route({ user: actor, body: data }, { set() {}, status(value) { status = value; return this; }, json(value) { result = value; return this; } });
         if (status >= 400) throw Object.assign(new Error(result.error), { status, code: result.code });
-        if (oldRelay && path.endsWith('/relay/key')) return { ...result, serviceVersion: '2.7.2', starmap: undefined, starmapStorage: undefined, stealthPng: undefined };
+        if (oldRelay && path.endsWith('/relay/key')) return { ...result, serviceVersion: '2.7.2', galleryInspect: undefined, starmap: undefined, starmapStorage: undefined, stealthPng: undefined };
         return result;
     }
     const values = new Map();
-    const delivery = createBrowserDelivery({
+    let browserReads = 0;
+    const makeDelivery = () => createBrowserDelivery({
         account: 'test', storage: { getItem:key => values.get(key), setItem:(key,value) => values.set(key,value) },
-        fetchGallery: async path => new Response(path.endsWith(movedFileName) ? hidden : png),
+        fetchGallery: async path => { browserReads++; return new Response(path.endsWith(movedFileName) ? hidden : png); },
         fetchDiscord: async () => assert.fail('the HTTP browser must not contact Discord directly'),
         relayRequest: request,
     });
+    let delivery = makeDelivery();
     await delivery.getSettings();
     assert.equal(delivery.getNetworkMode(), 'vps');
     const { webhookId } = await delivery.saveWebhook({ webhookUrl: hook });
@@ -184,6 +212,9 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
     assert.equal(posts.length, 0);
     oldRelay = false;
     await install();
+    delivery = makeDelivery();
+    await delivery.getSettings();
+    browserReads = 0;
     const result = await delivery.send({ folder, fileName, targetId: saved.selectedId, threadId: ids.thread });
     assert.equal(result.status, 'sent');
     const used = requests.at(-1);
@@ -200,6 +231,7 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
     assert.ok(requests.every(({ path }) => path.endsWith('/relay/key') || path.endsWith('/relay/sealed')));
     assert.equal((await delivery.send({ folder, fileName: importedFile, targetId: saved.selectedId, threadId: ids.thread, resendUploaded: true })).status, 'sent');
     assert.equal((await delivery.send(movedImage)).status, 'sent');
+    assert.equal(browserReads, 0);
 
     let status = 401;
     let legacy = false;

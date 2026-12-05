@@ -38,6 +38,7 @@
               <button type="button" class="bd-button bd-subtle bd-danger-text" data-action="delete-selected" disabled>删除已选图片</button>
               <button type="button" class="bd-button bd-subtle bd-danger-text" data-action="delete-uploaded" disabled>删除已上传的</button>
               <button type="button" class="bd-button bd-subtle bd-danger-text" data-action="delete-all" disabled>删除全部</button>
+              <button type="button" class="bd-button bd-subtle" data-action="prune-receipts" disabled>清理已删图的上传记录</button>
               <p>删除已上传的和删除全部仅针对当前筛选结果。</p>
             </div>
           </details>
@@ -58,6 +59,7 @@
         </div>
         <label class="bd-search"><i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i><input type="search" data-ref="search" aria-label="搜索图片" placeholder="搜索角色或文件名"></label>
       </div>
+      <p class="bd-notice" data-ref="activity" role="status" hidden></p>
       <p class="bd-notice" data-ref="galleryNotice" role="status" hidden></p>
       <button type="button" class="bd-button bd-subtle" data-action="import-image-files" hidden>从图片文件补收</button>
       <input type="file" data-ref="importFiles" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
@@ -352,6 +354,15 @@
   <form method="dialog" class="bd-form-actions">
     <button value="cancel" class="bd-button bd-subtle" autofocus>取消</button>
     <button value="delete" class="bd-button bd-danger" data-ref="deleteButton">删除原图</button>
+  </form>
+</dialog>
+
+<dialog class="bd bd-modal" data-dialog="prune-receipts" aria-labelledby="bd-prune-title" aria-describedby="bd-prune-help">
+  <header class="bd-modal-header"><h2 id="bd-prune-title">清理已删图的上传记录</h2></header>
+  <p id="bd-prune-help" class="bd-muted">会核对整座图库，清理原图已不在图库里的已确认记录。待确认记录和 Discord 评论会保留。日后重新导入同一张图时，可能会被视为未上传。</p>
+  <form method="dialog" class="bd-form-actions">
+    <button value="cancel" class="bd-button bd-subtle" autofocus>取消</button>
+    <button value="prune" class="bd-button bd-danger">确认清理记录</button>
   </form>
 </dialog>
 

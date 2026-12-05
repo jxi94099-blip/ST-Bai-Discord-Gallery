@@ -14,6 +14,7 @@ const galleryThemes = new Set(['dark', 'light', 'white']);
 const networkModes = new Set(['browser', 'vps', 'managed']);
 
 const idPattern = /^\d{17,20}$/;
+const hashPattern = /^[a-f0-9]{64}$/;
 const imageTypes = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
 export const maxImageBytes = 20 * 1024 * 1024;
 const maxAttachments = 10;
@@ -122,12 +123,12 @@ export async function readImageBytes(response) {
     return new Uint8Array(await blob.arrayBuffer());
 }
 
-async function readGalleryImage(fetchGallery, folder, fileName) {
+async function readGalleryImage(fetchGallery, folder, fileName, signal = AbortSignal.timeout(30_000)) {
     const imagePath = galleryImagePath(folder, fileName);
     const mime = imageTypes[fileName.slice(fileName.lastIndexOf('.')).toLowerCase()];
     let response;
     try {
-        response = await fetchGallery(imagePath, { credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(30_000) });
+        response = await fetchGallery(imagePath, { credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal });
     } catch {
         throw new RequestError(502, '浏览器没能读取这张图，请检查云酒馆的连接后重试。');
     }
@@ -191,11 +192,14 @@ async function executeWebhook(webhook, { threadId, payload, images }, fetchDisco
     const endpoint = `${webhookEndpoint(webhook)}?wait=true${threadId ? `&thread_id=${threadId}` : ''}`;
     const creating = !threadId;
     for (let attempt = 0; attempt < 2; attempt++) {
-        const form = new FormData();
-        form.set('payload_json', JSON.stringify({ ...payload, allowed_mentions: { parse: [] } }));
-        images.forEach(({ bytes, mime, fileName }, index) => {
-            form.set(`files[${index}]`, new Blob([bytes], { type: mime }), fileName);
-        });
+        let form;
+        if (!images.length || images[0].bytes) {
+            form = new FormData();
+            form.set('payload_json', JSON.stringify({ ...payload, allowed_mentions: { parse: [] } }));
+            images.forEach(({ bytes, mime, fileName }, index) => {
+                form.set(`files[${index}]`, new Blob([bytes], { type: mime }), fileName);
+            });
+        }
         const signal = AbortSignal.timeout(images.length ? 150_000 : 45_000);
         let response;
         try {
@@ -282,14 +286,19 @@ async function prepareGalleryAttachment(fetchGallery, { folder, fileName } = {},
     return { raw: bytes, clean, attachment, mime };
 }
 
-async function prepareImage(fetchGallery, reference, stripMetadata) {
+async function prepareImage(fetchGallery, reference, stripMetadata, inspected) {
     const { folder, fileName } = reference ?? {};
+    if (inspected) {
+        if (inspected.error) throw new RequestError(inspected.httpStatus, inspected.error, inspected.code);
+        const { hash, rawHash, size } = inspected;
+        return { size, hash, rawHash, source: { folder, fileName, stripMetadata, sha256: stripMetadata ? hash : rawHash } };
+    }
     const { raw, clean, attachment, mime } = await prepareGalleryAttachment(fetchGallery, { folder, fileName }, stripMetadata);
     const hash = await imageHash(clean);
     const rawHash = clean === raw ? hash : await imageHash(raw);
     const source = { folder, fileName, stripMetadata, sha256: stripMetadata ? hash : rawHash };
     if (stripMetadata && attachment !== clean) source.stealthPng = true;
-    return { bytes: attachment, mime, fileName, hash, rawHash, source };
+    return { bytes: attachment, size: attachment.length, mime, fileName, hash, rawHash, source };
 }
 
 function failedImage(error) {
@@ -388,7 +397,7 @@ async function importTargets({ state, save }, { webhookId, entries }) {
     return { ...publicSettings(state), selectedId: targets[0]?.id, added: targets.length, duplicates, errors };
 }
 
-async function createPost({ state, save }, body, fetchGallery, fetchDiscord) {
+async function createPost({ state, save }, body, fetchGallery, fetchDiscord, inspectImages) {
     const { webhookId, stripMetadata, retryPending, title: postTitle = '', content: postContent = '', tags: tagIds = '', images: references = [] } = body;
     const webhook = idPattern.test(webhookId) && state.webhooks[webhookId];
     if (!webhook) throw new RequestError(400, '请先保存帖子所在频道的 Webhook。');
@@ -409,9 +418,10 @@ async function createPost({ state, save }, body, fetchGallery, fetchDiscord) {
 
     const images = [];
     let bytes = 0;
-    for (const reference of references) {
-        const image = await prepareImage(fetchGallery, reference, stripMetadata !== false);
-        bytes += image.bytes.length;
+    const inspected = await inspectImages(references, stripMetadata !== false);
+    for (const [index, reference] of references.entries()) {
+        const image = await prepareImage(fetchGallery, reference, stripMetadata !== false, inspected?.[index]);
+        bytes += image.size;
         if (bytes > maxBatchBytes) throw new RequestError(413, '首楼附件总大小超过限制。请减少首楼图片数量，其余图片可在建帖后回复。');
         images.push(image);
     }
@@ -452,7 +462,7 @@ async function deleteTarget({ state, save }, id) {
     return publicSettings(state);
 }
 
-async function sendImages({ state, save }, body, references, fetchGallery, fetchDiscord) {
+async function sendImages({ state, save }, body, references, fetchGallery, fetchDiscord, inspectImages) {
     const { targetId, threadId, retryPending, stripMetadata, resendUploaded } = body;
     const target = state.targets.find(item => item.id === targetId && item.threadId === threadId);
     if (!target) throw new RequestError(409, '目标帖子配置已变更，请刷新后重新选择。');
@@ -463,10 +473,11 @@ async function sendImages({ state, save }, body, references, fetchGallery, fetch
     const pending = new Map();
     const attachments = [];
     let bytes = 0;
+    const inspected = await inspectImages(references, stripMetadata !== false);
     for (const [index, reference] of references.entries()) {
         let image;
         try {
-            image = await prepareImage(fetchGallery, reference, stripMetadata !== false);
+            image = await prepareImage(fetchGallery, reference, stripMetadata !== false, inspected?.[index]);
         } catch (error) {
             if (!(error instanceof RequestError)) throw error;
             results[index] = failedImage(error);
@@ -484,7 +495,7 @@ async function sendImages({ state, save }, body, references, fetchGallery, fetch
             results[index] = failedImage(new RequestError(409, '上次发送未确认，本次已跳过。', 'pending-existing'));
         } else {
             if (!pending.has(key) || resendUploaded === true) {
-                bytes += image.bytes.length;
+                bytes += image.size;
                 if (bytes > maxBatchBytes) throw splitBatchError();
                 attachments.push(image);
             }
@@ -552,6 +563,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
     let mode = networkModes.has(initialMode) ? initialMode : 'browser';
     let sealKey;
     let sealFetchedAt;
+    let relayInspection;
     const probeRelay = (path, timeout = 8000) => relayRequest?.(`${relayApi}/${path}`, {
         redirect: 'error', signal: AbortSignal.timeout(timeout),
     });
@@ -587,7 +599,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         sealFetchedAt = Date.now();
         return sealKey;
     }
-    async function sealedRequest(data, timeout) {
+    async function sealedRequest(data, timeout, signal) {
         for (let attempt = 0; attempt < 2; attempt++) {
             const { publicKey, expires, binding } = await getSealKey();
             const { default: nacl } = await import('./tweetnacl.js');
@@ -596,9 +608,10 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             const nonce = random(nacl.box.nonceLength);
             const plaintext = new TextEncoder().encode(JSON.stringify({ expires, binding, data }));
             const ciphertext = nacl.box(plaintext, nonce, decodeBase64Url(publicKey), sender.secretKey);
+            if (signal?.aborted) throw signal.reason;
             try {
                 return await relayRequest(`${relayApi}/sealed`, {
-                    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeout),
+                    method: 'POST', redirect: 'error', signal: signal ?? AbortSignal.timeout(timeout),
                     data: { receiver: publicKey, sender: encodeBase64Url(sender.publicKey),
                         nonce: encodeBase64Url(nonce), ciphertext: encodeBase64Url(ciphertext) },
                 });
@@ -609,9 +622,70 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             }
         }
     }
-    const managedRequest = (path, data) => relayRequest(managedApi + path, {
+    async function inspectImages(references, stripMetadata, signal) {
+        if (!['vps', 'managed'].includes(mode) || !references.length) return null;
+        const sealed = requiresSealedRelay();
+        const images = references.map(reference => ({ folder: reference?.folder, fileName: reference?.fileName }));
+        let result;
+        try {
+            if (sealed ? (await getSealKey()).galleryInspect !== true : relayInspection === false) return null;
+            result = sealed ? await sealedRequest({ operation: 'inspect', images, stripMetadata }, 45_000, signal)
+                : await relayRequest(`${relayApi}/inspect`, { method: 'POST', data: { images, stripMetadata }, redirect: 'error', signal: signal ?? AbortSignal.timeout(45_000) });
+        } catch (error) {
+            if (signal?.aborted) throw signal.reason;
+            if (!sealed && error.status === 404 && !relayInspection) {
+                relayInspection = false;
+                return null;
+            }
+            if (error.code === 'relay-not-sent' || [401, 403, 404].includes(error.status)) {
+                throw new RequestError(error.status, error.code === 'relay-not-sent' ? error.message : probeFailure(error).message, 'relay-inspection-failed');
+            }
+            throw new RequestError(502, error.name === 'TimeoutError' ? 'VPS 读图检查超时，本批图片尚未发送。'
+                : '无法连接 VPS 读图接口，本批图片尚未发送。', 'relay-inspection-failed');
+        }
+        if (!Array.isArray(result?.results) || result.results.length !== images.length || !result.results.every(item =>
+            (typeof item?.error === 'string' && Number.isInteger(item.httpStatus))
+            || (hashPattern.test(item?.hash) && hashPattern.test(item?.rawHash) && Number.isInteger(item?.size) && item.size > 0 && item.size <= maxImageBytes))) {
+            throw new RequestError(502, 'VPS 返回的读图结果不完整，本批图片尚未发送。', 'relay-inspection-failed');
+        }
+        relayInspection = true;
+        return result.results;
+    }
+    async function* scanGalleryHashes(references, signal) {
+        const encoder = new TextEncoder();
+        for (let offset = 0; offset < references.length;) {
+            if (signal.aborted) throw signal.reason;
+            const group = [];
+            let size = 0;
+            for (const { folder, fileName } of references.slice(offset, offset + 30)) {
+                const reference = { folder, fileName };
+                size += encoder.encode(JSON.stringify(reference)).length + 1;
+                if (size > 32_000 && group.length) break;
+                group.push(reference);
+            }
+            const inspected = await inspectImages(group, false, signal);
+            if (inspected) {
+                yield inspected;
+                offset += group.length;
+                continue;
+            }
+            const batch = group.slice(0, 4);
+            yield await Promise.all(batch.map(async image => {
+                let rawHash;
+                try {
+                    const { bytes, mime } = await readGalleryImage(fetchGallery, image.folder, image.fileName, signal);
+                    rawHash = await imageHash(bytes);
+                    const cleaned = stripGenerationMetadata(bytes, mime);
+                    return { rawHash, hash: cleaned === bytes ? rawHash : await imageHash(cleaned) };
+                } catch { return { rawHash, error: '无法核对图库图片。' }; }
+            }));
+            offset += batch.length;
+        }
+        if (signal.aborted) throw signal.reason;
+    }
+    const managedRequest = (path, data, signal) => relayRequest(managedApi + path, {
         method: data === undefined ? 'GET' : 'POST', data, redirect: 'error',
-        signal: AbortSignal.timeout(path.startsWith('/send') ? 170_000 : path === '/check' ? 65_000 : 8_000),
+        signal: signal ?? AbortSignal.timeout(path.startsWith('/send') ? 170_000 : path === '/prune-receipts' ? 45_000 : 8_000),
     });
     async function managedSettings({ requireTargets = true } = {}) {
         const settings = await managedRequest('/settings').catch(error => {
@@ -640,9 +714,10 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         let response;
         try {
             const { id, token } = data.webhook;
+            const preparedOnVps = data.operation === 'execute' && !options.body;
             const required = [];
-            if (data.images?.some(({ folder }) => folder === '' || folder.includes('/'))) required.push('starmapStorage');
-            if (data.images?.some(image => image.stealthPng)) required.push('stealthPng');
+            if (!preparedOnVps && data.images?.some(({ folder }) => folder === '' || folder.includes('/'))) required.push('starmapStorage');
+            if (!preparedOnVps && data.images?.some(image => image.stealthPng)) required.push('stealthPng');
             if (required.length) {
                 const capability = required.find(field => sealKey?.[field] !== true) ?? required[0];
                 const key = await getSealKey({ capability });
@@ -650,7 +725,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
                     throw new RequestError(503, '请将图库投递 VPS 服务端更新到 2.9.5 或更高版本，再重启酒馆。', 'relay-not-sent');
                 }
             }
-            if (data.images?.some(({ folder, fileName }) => gallerySource(folder, fileName) === 'starmap')) {
+            if (!preparedOnVps && data.images?.some(({ folder, fileName }) => gallerySource(folder, fileName) === 'starmap')) {
                 const usesImportedImages = data.images.some(({ fileName }) => isImportedStarmapImage(fileName));
                 const capability = usesImportedImages ? 'starmapImport' : 'starmap';
                 const key = await getSealKey({ capability });
@@ -1043,18 +1118,44 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         saveWebhook: body => write(context => saveWebhook(context, body, fetchDiscord)),
         deleteWebhook: id => write(context => deleteWebhook(context, id)),
         importTargets: body => write(context => importTargets(context, body)),
-        createPost: body => write(context => createPost(context, body, fetchGallery, fetchDiscord)),
+        createPost: body => write(context => createPost(context, body, fetchGallery, fetchDiscord, inspectImages)),
+        async pruneMissingReceipts() {
+            try {
+                if (mode === 'managed') return (await managedRequest('/prune-receipts', {})).removed;
+                return await write(async ({ state, save }) => {
+                    const known = Object.keys(state.receipts).filter(id => /^(\d{17,20}):[a-f0-9]{64}$/.test(id)
+                        && state.receipts[id]?.messageId && !state.receipts[id].pending);
+                    if (!known.length) return 0;
+                    if (!relayRequest) throw new RequestError(404, '找不到图库核对接口。');
+                    const result = await probeRelay('gallery-hashes', 45_000);
+                    if (!Array.isArray(result?.hashes) || result.hashes.some(hash => typeof hash !== 'string' || !hashPattern.test(hash))) {
+                        throw new RequestError(502, '图库校验结果不完整，上传记录已保留。');
+                    }
+                    const present = new Set(result.hashes);
+                    const removed = known.filter(id => !present.has(id.split(':')[1]));
+                    if (!removed.length) return 0;
+                    for (const id of removed) delete state.receipts[id];
+                    await save();
+                    return removed.length;
+                });
+            } catch (error) {
+                if (error.status === 404) throw new RequestError(404, '清理旧上传记录需要 2.9.6 或更新的图库投递服务端。');
+                throw error;
+            }
+        },
         async findUploaded(items) {
             const uploaded = new Set();
             const unverified = new Set(items.filter(item => !item.target).map(item => item.image.src));
             let unreadable = 0;
             let unavailable = unverified.size;
+            const signal = AbortSignal.timeout(30_000);
             if (mode === 'managed') {
                 const candidates = items.filter(item => item.target);
                 for (let offset = 0; offset < candidates.length; offset += 40) {
+                    if (signal.aborted) throw signal.reason;
                     const page = candidates.slice(offset, offset + 40);
                     const images = page.map(({ image, target }) => ({ folder: image.folder, fileName: image.fileName, targetId: target.id }));
-                    const { results } = await managedRequest('/check', { images });
+                    const { results } = await managedRequest('/check', { images }, signal);
                     if (!Array.isArray(results) || results.length !== page.length) throw new RequestError(502, '酒馆返回的上传记录不完整。');
                     for (const [index, result] of results.entries()) {
                         if (result === 'sent') uploaded.add(page[index].image.src);
@@ -1071,22 +1172,19 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             const { receipts } = state;
             const recordedThreads = new Set(Object.keys(receipts).map(key => key.split(':', 1)[0]));
             const candidates = items.filter(({ target }) => target && recordedThreads.has(target.threadId));
-            for (let offset = 0; offset < candidates.length; offset += 4) {
-                await Promise.all(candidates.slice(offset, offset + 4).map(async ({ image, target }) => {
-                    const findReceipt = async bytes => receipts[`${target.threadId}:${await imageHash(bytes)}`];
-                    try {
-                        const { bytes, mime } = await readGalleryImage(fetchGallery, image.folder, image.fileName);
-                        const raw = await findReceipt(bytes);
-                        if (raw?.messageId) return uploaded.add(image.src);
-                        const cleaned = stripGenerationMetadata(bytes, mime);
-                        const clean = cleaned === bytes ? raw : await findReceipt(cleaned);
-                        if (clean?.messageId) uploaded.add(image.src);
-                        else if (raw?.pending || clean?.pending) unverified.add(image.src);
-                    } catch {
+            let offset = 0;
+            for await (const inspected of scanGalleryHashes(candidates.map(({ image }) => image), signal)) {
+                for (const result of inspected) {
+                    const { image, target } = candidates[offset++];
+                    const raw = receipts[`${target.threadId}:${result.rawHash}`];
+                    const clean = receipts[`${target.threadId}:${result.hash}`];
+                    if (raw?.pending || clean?.pending) unverified.add(image.src);
+                    else if (raw?.messageId || clean?.messageId) uploaded.add(image.src);
+                    else if (result.error) {
                         unreadable++;
                         unverified.add(image.src);
                     }
-                }));
+                }
             }
             return { uploaded, unverified, unreadable, unavailable };
         },
@@ -1112,7 +1210,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
                 if (body.scheduled) await checkScheduledOwner();
                 return managedRequest('/send', { targetId, threadId, retryPending, stripMetadata, resendUploaded, folder, fileName });
             }
-            const [result] = await write(context => sendImages(context, body, [body], fetchGallery, fetchDiscord), body);
+            const [result] = await write(context => sendImages(context, body, [body], fetchGallery, fetchDiscord, inspectImages), body);
             if (result.error) throw new RequestError(result.httpStatus, result.error, result.code);
             return result;
         },
@@ -1129,7 +1227,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
                     images: images.map(({ folder, fileName }) => ({ folder, fileName })),
                 });
             }
-            return { results: await write(context => sendImages(context, body, images, fetchGallery, fetchDiscord), body) };
+            return { results: await write(context => sendImages(context, body, images, fetchGallery, fetchDiscord, inspectImages), body) };
         },
     };
 }
