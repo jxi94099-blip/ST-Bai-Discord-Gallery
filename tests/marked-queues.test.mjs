@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createBrowserDelivery } from '../browser-delivery.js';
-import { addMarks, cancelDisabledCleanup, clearMarks, collectTrackedMarks, forgetCleanup, groupMarkedDestinations, markedDestination, markedDispatches, markedScanScope, pinMarkedRoutes, planMarkedBatch, readyForCleanup, rememberSentForCleanup, roleDistributionTarget, trackRole } from '../marked-queues.js';
+import { addMarks, cancelDisabledCleanup, clearMarks, collectTrackedMarks, excludeMarkedImage, forgetCleanup, groupMarkedDestinations, markedDestination, markedDispatches, markedScanScope, pinMarkedRoutes, planMarkedBatch, readyForCleanup, rememberSentForCleanup, roleDistributionTarget, trackRole } from '../marked-queues.js';
 
 const image = (src, source = 'starmap', role = 'Eddie') => ({ src, source, role });
 const makeQueue = () => ({ images: [], rules: [] });
@@ -185,4 +185,56 @@ test('marked queues persist locally under the current Tavern account', async () 
     await browser('alice').withMarkedQueues((queues, save) => { queues.push(queue); save(queues); });
     assert.deepEqual(browser('alice').readMarkedQueues(), [queue]);
     assert.deepEqual(browser('bob').readMarkedQueues(), []);
+});
+
+test('an image can leave all queues and cleanup, then resume only eligible tracking', async () => {
+    const values = new Map();
+    const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
+    const browser = account => createBrowserDelivery({ account, storage });
+    const skip = image('skip');
+    const old = image('old');
+    const other = image('other');
+    const first = makeQueue();
+    const second = makeQueue();
+    trackRole(first, 'Eddie', 'all', [old]);
+    trackRole(second, 'Eddie', 'all', [old, skip]);
+    collectTrackedMarks(first, [skip, other]);
+    addMarks(second, [skip]);
+    second.cleanup = [skip, old];
+    await browser('alice').withMarkedQueues((queues, save) => { queues.push(first, second); save(queues); });
+
+    await browser('alice').withMarkedQueues((queues, save, exclusions) => {
+        exclusions.add(skip.src);
+        excludeMarkedImage(queues, skip.src);
+        save(queues);
+    });
+    const reloaded = browser('alice');
+    const exclusions = reloaded.readMarkedExclusions();
+    const queues = reloaded.readMarkedQueues();
+    assert.deepEqual([...exclusions], ['skip']);
+    assert.deepEqual([...browser('bob').readMarkedExclusions()], []);
+    assert.deepEqual(queues.map(queue => queue.images.map(item => item.src)), [['other'], []]);
+    assert.deepEqual(queues[1].cleanup, [old]);
+    assert.equal(collectTrackedMarks(queues[0], [old, skip, other], exclusions), false);
+
+    await reloaded.withMarkedQueues((queues, save, excluded) => {
+        excluded.delete(skip.src);
+        for (const queue of queues) collectTrackedMarks(queue, [old, skip, other], excluded);
+        save(queues);
+    });
+    assert.deepEqual(browser('alice').readMarkedQueues().map(queue => queue.images.map(item => item.src)), [['other', 'skip'], ['other']]);
+});
+
+test('a concurrent queue save cannot overwrite an exclusion on browsers without Web Locks', async () => {
+    const values = new Map();
+    const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
+    const browser = () => createBrowserDelivery({ account: 'alice', storage, locks: null });
+    await browser().withMarkedQueues(async (queues, save) => {
+        await browser().withMarkedQueues((otherQueues, otherSave, exclusions) => {
+            exclusions.add('skip');
+            otherSave(otherQueues);
+        });
+        assert.throws(() => save(queues), { status: 409 });
+    });
+    assert.deepEqual([...browser().readMarkedExclusions()], ['skip']);
 });

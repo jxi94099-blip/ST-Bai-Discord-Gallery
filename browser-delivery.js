@@ -537,11 +537,13 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         try { return Boolean(qqShareKeyHash && storage.getItem(qqShareKey) === qqShareKeyHash); }
         catch { return false; }
     }
-    function rawMarkedQueues() {
-        const raw = storage.getItem(markedKey);
-        const queues = raw ? JSON.parse(raw) : [];
-        if (!Array.isArray(queues)) throw new RequestError(500, '无法读取本设备的待发队列。');
-        return queues;
+    function readMarkedState(raw = storage.getItem(markedKey)) {
+        const saved = raw ? JSON.parse(raw) : [];
+        if (Array.isArray(saved)) return { queues: saved, excluded: new Set() };
+        if (!Array.isArray(saved?.queues) || !Array.isArray(saved?.excluded)) {
+            throw new RequestError(500, '无法读取本设备的待发队列。');
+        }
+        return { queues: saved.queues, excluded: new Set(saved.excluded) };
     }
     const initialMode = storage.getItem(routeKey);
     let mode = ['vps', 'managed'].includes(initialMode) ? initialMode : 'browser';
@@ -857,9 +859,20 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             }
             return files;
         },
-        readMarkedQueues: rawMarkedQueues,
+        readMarkedQueues: () => readMarkedState().queues,
+        readMarkedExclusions: () => readMarkedState().excluded,
         withMarkedQueues(action) {
-            return withMarkedQueueLock(() => action(rawMarkedQueues(), queues => storage.setItem(markedKey, JSON.stringify(queues))));
+            return withMarkedQueueLock(() => {
+                let raw = storage.getItem(markedKey);
+                const { queues, excluded } = readMarkedState(raw);
+                const save = next => {
+                    const value = JSON.stringify(excluded.size ? { queues: next, excluded: [...excluded] } : next);
+                    if (storage.getItem(markedKey) !== raw) throw new RequestError(409, '另一个标签页已更新待发队列，请重试。');
+                    storage.setItem(markedKey, value);
+                    raw = value;
+                };
+                return action(queues, save, excluded);
+            });
         },
         resetLocalData() {
             return withMarkedQueueLock(() => exclusive(() => {

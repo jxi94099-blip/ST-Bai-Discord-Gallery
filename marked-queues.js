@@ -31,11 +31,11 @@ export function markedScanScope(queues) {
 const ruleKey = rule => JSON.stringify([rule.role, rule.source]);
 const deletesAfterSend = (queue, image) => queue.rules.some(rule => rule.deleteAfterSend === true && image.trackedBy?.includes(ruleKey(rule)));
 
-export function collectTrackedMarks(queue, images) {
+export function collectTrackedMarks(queue, images, excluded) {
     let changed = false;
     for (const rule of queue.rules) {
         const seen = new Set(rule.seen);
-        const fresh = marksFor(images, rule.source, rule.role).filter(image => !seen.has(image.src));
+        const fresh = marksFor(images, rule.source, rule.role).filter(image => !seen.has(image.src) && !excluded?.has(image.src));
         if (!fresh.length) continue;
         const paths = new Set(fresh.map(image => image.src));
         rule.seen.push(...paths);
@@ -80,6 +80,18 @@ export function forgetCleanup(queues, paths) {
     for (const queue of queues) {
         if (queue.cleanup) queue.cleanup = queue.cleanup.filter(image => !paths.has(image.src));
     }
+}
+
+export function excludeMarkedImage(queues, src) {
+    for (const queue of queues) {
+        const image = queue.images.find(item => item.src === src);
+        if (!image) continue;
+        for (const rule of queue.rules) {
+            if (image.trackedBy?.includes(ruleKey(rule))) rule.seen = rule.seen.filter(path => path !== src);
+        }
+        queue.images = queue.images.filter(item => item.src !== src);
+    }
+    forgetCleanup(queues, new Set([src]));
 }
 
 export function clearMarks(queue) {
@@ -137,3 +149,4 @@ export function markedDispatches(queues, targets) {
         return [...groups].map(([target, images]) => ({ queue, target, routePaths: new Set(images.map(image => image.src)) }));
     });
 }
+

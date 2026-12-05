@@ -115,7 +115,9 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 
 也可以把「目标帖子」选为「按角色分发」，再添加追踪角色或标记一批已选图片。「追踪角色」选「全部角色」时，一条规则就能收录各角色后来新增的图，也包括之后新建的角色。仍可按来源只追踪柏宝绘或星航仪。插件使用图库里的角色默认帖子、原有角色绑定或同名备注，把图片分到各实际帖子的待发列表，各自满 10 张再发送。没有匹配帖子的图片会显示为待分配。已尝试发送的图片继续沿用当时的目标，方便核对和重试。
 
-待发队列和追踪规则保存在当前设备的浏览器里，按酒馆账号区分。个人 VPS 或浏览器直连用户更新扩展即可使用。管理员转发用户更新服务端到 2.9.0 后，也可以在批量选择和队列里识别待确认的记录。
+在图片预览点「跳过自动发送」，可将这张图从所有待发队列移除。角色追踪、重新标记和队列自动删除都会跳过这张图，图库里的手动上传仍可使用。点「恢复自动发送」后，符合追踪规则的图片可以重新入队，也可以手动重新标记。
+
+待发队列、追踪规则和单张图的跳过设置保存在当前设备的浏览器里，按酒馆账号区分。个人 VPS 或浏览器直连用户更新扩展即可使用。管理员转发用户更新服务端到 2.9.0 后，也可以在批量选择和队列里识别待确认的记录。
 
 ## 评论方式
 
@@ -147,4 +149,4 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 
 旧的待确认图片会跳过，队列继续发送其余图片。若已在 Discord 核对这些图片尚未发出，可以在「发送记录」单张重试，或点「核对后重试 N 张」，选择「逐张发送」或「合并发送」。合并重试会按目标和原来的生图参数清理设置分组，每条回复最多 10 张。
 
-[2.10.2 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.10.2.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)
+[2.10.3 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.10.3.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)

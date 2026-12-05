@@ -444,6 +444,7 @@
     .bd-filters { margin-block: 11px; }
     .bd-modal { padding: 16px; }
     .bd-preview { padding: 12px 8px; }
+    .bd-preview img { max-height: calc(100dvh - 216px); }
 }
 
 @media (max-width: 375px) {

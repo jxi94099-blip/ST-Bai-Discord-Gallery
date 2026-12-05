@@ -3,7 +3,7 @@ import { attachedRole, explicitRoleTarget, galleryRoles, gallerySource, matching
 import { importStarmapChatImages, importStarmapFiles, starmapChatGallery } from './starmap-gallery.js';
 import { openQQSharePage } from './qq-share-bridge.js';
 import { imageSourceLabel, installedImageSourceOptions } from './image-sources.js';
-import { addMarks, cancelDisabledCleanup, clearMarks, collectTrackedMarks, forgetCleanup, groupMarkedDestinations, markedDestination, markedDispatches, markedScanScope, marksFor, pinMarkedRoutes, planMarkedBatch, readyForCleanup, rememberSentForCleanup, removeTrackedRule, roleDistributionTarget, trackRole } from './marked-queues.js';
+import { addMarks, cancelDisabledCleanup, clearMarks, collectTrackedMarks, excludeMarkedImage, forgetCleanup, groupMarkedDestinations, markedDestination, markedDispatches, markedScanScope, marksFor, pinMarkedRoutes, planMarkedBatch, readyForCleanup, rememberSentForCleanup, removeTrackedRule, roleDistributionTarget, trackRole } from './marked-queues.js';
 
 const legacyApi = '/api/plugins/bai-discord';
 const pageSize = 36;
@@ -451,6 +451,7 @@ export async function mount() {
     let backgroundQueue;
     let previewImages = [];
     let previewIndex = -1;
+    let previewExclusions = new Set();
     let swipeStart;
     let manualPostTitle = '';
     let refreshAfterQueue = false;
@@ -777,11 +778,12 @@ export async function mount() {
         } finally {
             setGalleryChecking(false);
         }
-        if (deletedPaths.size && state.marked.length) {
+        if (deletedPaths.size && delivery) {
             try {
-                await delivery.withMarkedQueues((queues, save) => {
+                await delivery.withMarkedQueues((queues, save, excluded) => {
                     for (const queue of queues) queue.images = queue.images.filter(image => !deletedPaths.has(image.src));
                     forgetCleanup(queues, deletedPaths);
+                    for (const path of deletedPaths) excluded.delete(path);
                     save(queues);
                     state.marked = queues;
                 });
@@ -796,6 +798,8 @@ export async function mount() {
         previewImages = visibleImages();
         previewIndex = previewImages.findIndex(item => item.src === image.src);
         if (previewIndex < 0) return;
+        try { previewExclusions = delivery?.readMarkedExclusions() ?? new Set(); }
+        catch { previewExclusions = new Set(); }
         showPreviewImage();
         dialogs.preview.showModal();
     }
@@ -806,6 +810,7 @@ export async function mount() {
         refs.previewImage.alt = image.fileName;
         refs.previewLabel.textContent = `${image.role} · ${image.fileName}`;
         refs.previewCount.textContent = `${previewIndex + 1} / ${previewImages.length}`;
+        showMessage(refs.previewAutoSendStatus);
         const focused = document.activeElement;
         actions['preview-prev'].disabled = previewIndex === 0;
         actions['preview-next'].disabled = previewIndex === previewImages.length - 1;
@@ -818,6 +823,42 @@ export async function mount() {
         const image = previewImages[previewIndex];
         refs.previewSelected.checked = Boolean(image && state.selected.has(image.src));
         refs.previewSelected.disabled = !image || state.sending || state.loading || state.checking;
+        const button = actions['preview-auto-send'];
+        button.textContent = previewExclusions.has(image?.src) ? '恢复自动发送' : '跳过自动发送';
+        button.disabled = refs.previewSelected.disabled || !delivery || state.queueBusy;
+    }
+
+    async function togglePreviewAutoSend() {
+        const image = previewImages[previewIndex];
+        if (!image || actions['preview-auto-send'].disabled) return;
+        const skip = !previewExclusions.has(image.src);
+        state.queueBusy = true;
+        syncPreviewSelection();
+        let message;
+        let level = 'success';
+        try {
+            await delivery.withMarkedQueues((queues, save, excluded) => {
+                if (skip) {
+                    excluded.add(image.src);
+                    excludeMarkedImage(queues, image.src);
+                } else {
+                    excluded.delete(image.src);
+                }
+                save(queues);
+                previewExclusions = excluded;
+                state.marked = queues;
+            });
+            message = skip ? '这张图已退出待发队列，仍可手动上传。' : '这张图已恢复参与自动发送。';
+        } catch (error) {
+            message = niceError(error);
+            level = 'warning';
+        } finally {
+            state.queueBusy = false;
+            renderSelection();
+            if (dialogs.preview.open && previewImages[previewIndex]?.src === image.src) {
+                showMessage(refs.previewAutoSendStatus, message, level);
+            }
+        }
     }
 
     function movePreview(direction) {
@@ -1827,7 +1868,7 @@ export async function mount() {
         renderMarkedForm();
         let message;
         try {
-            await delivery.withMarkedQueues(async (queues, save) => {
+            await delivery.withMarkedQueues(async (queues, save, excluded) => {
                 let queue = markedQueue(queues, target);
                 if (action === 'remove-queue') {
                     if (queue) queues.splice(queues.indexOf(queue), 1);
@@ -1842,12 +1883,14 @@ export async function mount() {
                     }
                     if (action === 'selected') {
                         const selected = marksFor([...state.selected.values()], source);
+                        const permitted = selected.filter(image => !excluded.has(image.src));
                         const targets = availableMarkedTargets();
-                        const items = selected.map(image => ({ image, target: target.id === autoTarget ? markedDestination(targets, image) : target }));
+                        const items = permitted.map(image => ({ image, target: target.id === autoTarget ? markedDestination(targets, image) : target }));
                         const { uploaded, unverified } = await delivery.findUploaded(items.filter(item => item.target));
-                        const added = addMarks(queue, selected.filter(image => !uploaded.has(image.src) && !unverified.has(image.src)));
-                        const skipped = selected.length - added;
-                        message = `已标记 ${added} 张${skipped ? `，跳过 ${skipped} 张重复或待核对的图片` : ''}。`;
+                        const added = addMarks(queue, permitted.filter(image => !uploaded.has(image.src) && !unverified.has(image.src)));
+                        const skipped = permitted.length - added;
+                        const exempt = selected.length - permitted.length;
+                        message = `已标记 ${added} 张${skipped ? `，跳过 ${skipped} 张重复或待核对的图片` : ''}${exempt ? `，另有 ${exempt} 张已设置跳过自动发送` : ''}。`;
                     } else if (action === 'role') {
                         if (!roleOption) throw new Error('请选择追踪角色。');
                         const { images, failed } = await fetchGallery(role ? new Set([role]) : undefined);
@@ -1896,6 +1939,7 @@ export async function mount() {
                     if (uploaded.has(image.src)) {
                         deleteMediaFromServer ??= (await import('/scripts/chats.js')).deleteMediaFromServer;
                         if (interrupted()) break;
+                        if (delivery.readMarkedExclusions().has(image.src)) continue;
                         const path = galleryImagePath(image.folder, image.fileName, false);
                         if (!await deleteMediaFromServer(path, true)) throw new Error('已发送到 Discord，删除原图失败。请核对图库后恢复队列。');
                         removed.add(image.src);
@@ -1955,7 +1999,7 @@ export async function mount() {
                 state.queueBusy = true;
                 renderSelection();
             }
-            await delivery.withMarkedQueues(async (queues, save) => {
+            await delivery.withMarkedQueues(async (queues, save, excluded) => {
                 if (interrupted()) return;
                 const active = activeQueues(queues);
                 const currentScope = markedScanScope(active);
@@ -1967,7 +2011,7 @@ export async function mount() {
                         queue.images = queue.images.filter(image => available.has(image.src));
                         if (queue.images.length !== count) save(queues);
                     }
-                    if (!manualTarget && collectTrackedMarks(queue, gallery.images)) save(queues);
+                    if (!manualTarget && collectTrackedMarks(queue, gallery.images, excluded)) save(queues);
                 }
                 const dispatches = markedDispatches(active, targets).filter(({ target }) => hasTargetWebhook(target));
                 for (const { target, queue, routePaths } of dispatches) {
@@ -2146,6 +2190,7 @@ export async function mount() {
     });
     actions['preview-prev'].addEventListener('click', () => movePreview(-1));
     actions['preview-next'].addEventListener('click', () => movePreview(1));
+    actions['preview-auto-send'].addEventListener('click', () => void togglePreviewAutoSend());
     refs.previewSelected.addEventListener('change', () => {
         const image = previewImages[previewIndex];
         if (image) toggleImage(image);
