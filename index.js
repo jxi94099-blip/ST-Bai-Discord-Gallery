@@ -1,4 +1,4 @@
-import { connectBrowserDelivery, galleryImagePath, unboundWebhook } from './browser-delivery.js';
+import { connectBrowserDelivery, galleryImagePath, galleryThemeKey, unboundWebhook } from './browser-delivery.js';
 import { attachedRole, explicitRoleTarget, galleryRoles, gallerySource, matchingRole, matchingRoleTarget, matchingTarget, previewFolder, roleName } from './role-routing.js';
 import { importStarmapChatImages, importStarmapFiles, starmapChatGallery } from './starmap-gallery.js';
 import { imageSourceLabel, installedImageSourceOptions } from './image-sources.js';
@@ -7,7 +7,6 @@ import { addMarks, cancelDisabledCleanup, clearMarks, collectTrackedMarks, forge
 const legacyApi = '/api/plugins/bai-discord';
 const pageSize = 36;
 const maxAttachments = 10;
-const themeKey = 'bai-discord/gallery-theme';
 const autoTarget = roleDistributionTarget.id;
 const allTrackedRoles = '@all-roles';
 const threadLink = target => `https://discord.com/channels/${target.guildId}/${target.threadId}`;
@@ -83,6 +82,7 @@ async function openDelivery() {
         async createPost(data) { return combined(await browser.createPost(data)); },
         async connectSync(data) { return combined(await browser.connectSync(data)); },
         async disconnectSync() { return combined(await browser.disconnectSync()); },
+        async resetLocalData() { return combined(await browser.resetLocalData()); },
         async findUploaded(items) {
             const eligible = items.filter(item => !isLegacy(item.target?.id));
             const result = await browser.findUploaded(eligible);
@@ -401,7 +401,7 @@ export async function mount() {
         for (const choice of themeChoices) choice.setAttribute('aria-pressed', String(choice.dataset.themeChoice === theme));
     };
     let storedTheme;
-    try { storedTheme = globalThis.localStorage.getItem(themeKey); } catch { /* Keep the current theme usable in this session. */ }
+    try { storedTheme = globalThis.localStorage.getItem(galleryThemeKey); } catch { /* Keep the current theme usable in this session. */ }
     applyTheme(themeChoices.some(choice => choice.dataset.themeChoice === storedTheme) ? storedTheme : 'dark');
     for (const choice of themeChoices) {
         choice.addEventListener('click', () => {
@@ -409,7 +409,7 @@ export async function mount() {
             applyTheme(theme);
             themeMenu.open = false;
             themeMenu.querySelector('summary').focus();
-            try { globalThis.localStorage.setItem(themeKey, theme); } catch { /* Keep the selected theme for this session. */ }
+            try { globalThis.localStorage.setItem(galleryThemeKey, theme); } catch { /* Keep the selected theme for this session. */ }
         });
     }
     const dropdowns = [...container.querySelectorAll('.bd-select-menu, .bd-role-picker details')];
@@ -1174,6 +1174,41 @@ export async function mount() {
         });
     }
 
+    function openLocalReset() {
+        if (!delivery || state.sending || state.loading || state.checking || state.queueBusy) return;
+        showMessage(refs.resetLocalStatus);
+        dialogs['reset-local'].showModal();
+    }
+
+    function resetLocalData(event) {
+        event.preventDefault();
+        return handleConfig(refs.resetLocalForm, actions['close-reset-local'], refs.resetLocalStatus, '正在清除本机数据…', async () => {
+            const result = await delivery.resetLocalData();
+            state.selected.clear();
+            state.results = [];
+            state.marked = [];
+            state.draft = null;
+            state.deleteDraft = null;
+            state.anchor = '';
+            state.limit = pageSize;
+            state.starmapFileImport = false;
+            refs.search.value = '';
+            refs.source.value = 'all';
+            dropdownPickers.get(refs.source)?.sync();
+            refs.syncForm.reset();
+            applyTheme('dark');
+            updateRoleOptions(currentChatRole());
+            applySettings(result);
+            renderGallery();
+            renderSelection();
+            renderResults();
+            showMessage(refs.galleryNotice);
+            dialogs['reset-local'].close();
+            dialogs.network.close();
+            showMessage(refs.notice, '本机数据已清除，发送方式已设为浏览器直连。', 'success');
+        });
+    }
+
     function submitSync(event) {
         event.preventDefault();
         const password = syncFields.password.value;
@@ -1891,6 +1926,9 @@ export async function mount() {
     actions['new-post'].addEventListener('click', openNewPost);
     actions.sync.addEventListener('click', openSync);
     actions.network.addEventListener('click', openNetwork);
+    actions['reset-local'].addEventListener('click', openLocalReset);
+    actions['cancel-reset-local'].addEventListener('click', () => dialogs['reset-local'].close());
+    refs.resetLocalForm.addEventListener('submit', resetLocalData);
     actions['role-default'].addEventListener('click', openRoleDefault);
     actions['close-role-default'].addEventListener('click', () => dialogs['role-default'].close());
     dialogs['role-default'].addEventListener('cancel', event => { if (actions['close-role-default'].disabled) event.preventDefault(); });
@@ -1904,7 +1942,7 @@ export async function mount() {
     dialogs.target.addEventListener('close', () => { fields.webhookUrl.value = ''; });
     refs.targetForm.addEventListener('submit', updateTarget);
     fields.webhookId.addEventListener('change', syncWebhook);
-    for (const name of ['webhook', 'import', 'new-post', 'sync', 'network']) {
+    for (const name of ['webhook', 'import', 'new-post', 'sync', 'network', 'reset-local']) {
         const close = actions[`close-${name}`];
         close.addEventListener('click', () => dialogs[name].close());
         dialogs[name].addEventListener('cancel', event => { if (close.disabled) event.preventDefault(); });

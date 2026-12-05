@@ -8,6 +8,7 @@ const decoder = new TextDecoder('latin1');
 const toHex = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
 const newId = () => toHex(crypto.getRandomValues(new Uint8Array(16)));
 const namespace = 'bai-discord/browser-v2/';
+export const galleryThemeKey = 'bai-discord/gallery-theme';
 
 const idPattern = /^\d{17,20}$/;
 const imageTypes = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
@@ -518,7 +519,7 @@ async function sendImages({ state, save }, body, references, fetchGallery, fetch
     return results;
 }
 
-export function createBrowserDelivery({ account, storage = globalThis.localStorage, fetchGallery = globalThis.fetch, fetchDiscord = globalThis.fetch, locks = globalThis.navigator?.locks, syncRequest, syncFetch, relayRequest }) {
+export function createBrowserDelivery({ account, legacyAccount, storage = globalThis.localStorage, fetchGallery = globalThis.fetch, fetchDiscord = globalThis.fetch, locks = globalThis.navigator?.locks, syncRequest, syncFetch, relayRequest }) {
     const key = namespace + String(account);
     const receiptKey = `${key}/unsynced-receipts`;
     const routeKey = `${key}/network`;
@@ -749,6 +750,12 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
             return run();
         }) : run();
     }
+    function withMarkedQueueLock(run) {
+        return locks ? locks.request(markedKey, { ifAvailable: true }, lock => {
+            if (!lock) throw new RequestError(409, '另一个标签页正在更新待发队列，请稍后重试。');
+            return run();
+        }) : run();
+    }
     async function sendWithCache(action, destination) {
         const state = read();
         const target = state.targets.find(item => item.id === destination.targetId && item.threadId === destination.threadId);
@@ -813,11 +820,28 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         getNetworkMode: () => mode,
         readMarkedQueues: rawMarkedQueues,
         withMarkedQueues(action) {
-            const run = () => action(rawMarkedQueues(), queues => storage.setItem(markedKey, JSON.stringify(queues)));
-            return locks ? locks.request(markedKey, { ifAvailable: true }, lock => {
-                if (!lock) throw new RequestError(409, '另一个标签页正在更新待发队列，请稍后重试。');
-                return run();
-            }) : run();
+            return withMarkedQueueLock(() => action(rawMarkedQueues(), queues => storage.setItem(markedKey, JSON.stringify(queues))));
+        },
+        resetLocalData() {
+            return withMarkedQueueLock(() => exclusive(() => {
+                const keys = [`${key}/sync`, receiptKey, markedKey, key, galleryThemeKey];
+                if (legacyAccount !== account && typeof legacyAccount === 'string' && /^[a-f0-9]{32}$/.test(legacyAccount)) {
+                    const legacyKey = namespace + legacyAccount;
+                    for (const suffix of ['/sync', '/unsynced-receipts', '/marked-queues', '/network', '']) keys.push(legacyKey + suffix);
+                }
+                try {
+                    for (const name of keys) storage.removeItem(name);
+                    // A reset explicitly chooses direct mode, including on HTTP sites that auto-detect a relay.
+                    storage.setItem(routeKey, 'browser');
+                } catch {
+                    throw new RequestError(500, '浏览器拒绝清除本机数据。请检查站点的存储权限后再试。');
+                }
+                mode = 'browser';
+                sealKey = undefined;
+                sealFetchedAt = undefined;
+                unavailableUntil = 0;
+                return { targets: [], webhooks: [] };
+            }));
         },
         async setNetworkMode(value) {
             if (!['browser', 'vps', 'managed'].includes(value)) throw new RequestError(400, '请选择发送网络。');
@@ -962,7 +986,7 @@ export async function connectBrowserDelivery(request) {
         const currentKey = namespace + profile.handle;
         const old = fallback && localStorage.getItem(namespace + fallback);
         if (old && !localStorage.getItem(currentKey)) localStorage.setItem(currentKey, old);
-        return createBrowserDelivery({ account: profile.handle, syncRequest: request, relayRequest: request });
+        return createBrowserDelivery({ account: profile.handle, legacyAccount: fallback, syncRequest: request, relayRequest: request });
     }
 
     // Older hosts can still isolate credentials per account through a random settings key.

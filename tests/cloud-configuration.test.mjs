@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createCloudConfiguration } from '../cloud-configuration.js';
-import { createBrowserDelivery } from '../browser-delivery.js';
+import { createBrowserDelivery, galleryThemeKey } from '../browser-delivery.js';
 
 const password = 'fixture: a unique gallery passphrase';
 const path = '/user/files/bai-discord-sync-v1.txt';
@@ -77,6 +77,48 @@ test('old local settings migrate to the same account and a new device can edit t
     await assert.rejects(desktop.deleteTarget('old-id'), { code: 'sync-offline' });
     assert.equal((await desktop.disconnectSync()).targets.length, 2);
     assert.equal((await desktop.getSettings()).targets.length, 2);
+});
+
+test('local reset clears corrupt browser data and disconnects only this device from the cloud', async () => {
+    const cloud = sharedAccount();
+    const storage = localStore();
+    const other = localStore();
+    const legacyAccount = 'ab'.repeat(16);
+    const key = 'bai-discord/browser-v2/test';
+    const legacyKey = 'bai-discord/browser-v2/' + legacyAccount;
+    const unrelated = 'bai-discord/browser-v2/other-account';
+    const target = { id: 'existing', label: '已存帖子', guildId: guild, threadId: first, webhookId: hookId, folder: '' };
+    storage.setItem(key, JSON.stringify({ ...empty(), targets: [target], webhooks: {
+        [hookId]: { id: hookId, token, alias: '已存 Webhook', guildId: guild, channelId: channel },
+    } }));
+    storage.setItem(key + '/network', 'vps');
+    const connect = store => createBrowserDelivery({ account: 'test', legacyAccount, storage: store, syncRequest: cloud.request, syncFetch: cloud.fetchFile });
+    const delivery = connect(storage);
+    const secondDevice = connect(other);
+    await delivery.connectSync({ password, setup: true });
+    await secondDevice.connectSync({ password, setup: false });
+    const remote = cloud.file;
+    storage.setItem(galleryThemeKey, 'white');
+    storage.setItem(unrelated, 'untouched');
+    storage.setItem('SillyTavern-unrelated-preference', 'untouched');
+    for (const suffix of ['', '/marked-queues', '/unsynced-receipts']) storage.setItem(key + suffix, 'malformed');
+    for (const suffix of ['', '/marked-queues', '/unsynced-receipts', '/network', '/sync']) storage.setItem(legacyKey + suffix, 'old');
+
+    assert.deepEqual(await delivery.resetLocalData(), { targets: [], webhooks: [] });
+    assert.equal(delivery.getNetworkMode(), 'browser');
+    assert.deepEqual(delivery.readMarkedQueues(), []);
+    for (const suffix of ['', '/sync', '/marked-queues', '/unsynced-receipts']) assert.equal(storage.getItem(key + suffix), null);
+    for (const suffix of ['', '/sync', '/marked-queues', '/unsynced-receipts', '/network']) assert.equal(storage.getItem(legacyKey + suffix), null);
+    assert.equal(storage.getItem(galleryThemeKey), null);
+    assert.equal(storage.getItem(unrelated), 'untouched');
+    assert.equal(storage.getItem('SillyTavern-unrelated-preference'), 'untouched');
+    assert.equal(cloud.file, remote);
+    assert.deepEqual((await secondDevice.getSettings()).targets, [target]);
+    assert.deepEqual(await connect(storage).getSettings(), { targets: [], webhooks: [] });
+    const status = await delivery.syncStatus();
+    assert.equal(status.exists, true);
+    assert.equal(status.connected, false);
+    assert.deepEqual((await delivery.connectSync({ password, setup: false })).targets, [target]);
 });
 
 test('an HTTP client decrypts a native WebCrypto vault and stale saves fail visibly', async () => {

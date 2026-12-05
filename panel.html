@@ -266,7 +266,20 @@
     <p class="bd-muted">两种方式都使用你自己保存的帖子和 Webhook，可以添加已有帖子或新建帖子。经 VPS 发送沿用当前酒馆地址和端口。</p>
     <a href="https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery#vps" target="_blank" rel="noopener noreferrer">VPS 部署说明</a>
     <p class="bd-notice" data-ref="networkStatus" role="status" hidden></p>
-    <div class="bd-form-actions"><button type="submit" class="bd-button bd-primary">保存发送方式</button></div>
+    <div class="bd-form-actions bd-network-actions"><button type="button" class="bd-text bd-danger-text" data-action="reset-local">清除本机数据</button><button type="submit" class="bd-button bd-primary">保存发送方式</button></div>
+  </form>
+</dialog>
+
+<dialog class="bd bd-modal" data-dialog="reset-local" aria-labelledby="bd-reset-local-title" aria-describedby="bd-reset-local-description">
+  <header class="bd-modal-header"><h2 id="bd-reset-local-title">清除本机数据</h2><button type="button" class="bd-icon" data-action="close-reset-local" aria-label="关闭清除本机数据"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></header>
+  <form class="bd-form" data-ref="resetLocalForm">
+    <p id="bd-reset-local-description">清除当前浏览器中此酒馆账号的帖子、Webhook、上传记录和待发标记，退出本机同步，并将发送方式和主题恢复默认。</p>
+    <p class="bd-muted">酒馆原图、服务端设置和云端同步备份会保留。重新发图前，请先到 Discord 帖子核对已发过的图片。</p>
+    <p class="bd-notice" data-ref="resetLocalStatus" role="status" hidden></p>
+    <div class="bd-form-actions">
+      <button type="button" class="bd-button bd-subtle" data-action="cancel-reset-local" autofocus>取消</button>
+      <button type="submit" class="bd-button bd-danger">确认清除</button>
+    </div>
   </form>
 </dialog>
 
