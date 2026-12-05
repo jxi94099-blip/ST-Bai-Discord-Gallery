@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { init } from '../server/bai-discord/index.mjs';
 import { createBrowserDelivery } from '../browser-delivery.js';
+import { inspectPng, samplePng } from './fixtures/stealth-png.mjs';
 
 const ids = { hook: '111111111111111111', guild: '222222222222222222', parent: '333333333333333333', thread: '444444444444444444', other: '555555555555555555', message: '666666666666666666', batch: '777777777777777777' };
 const token = 'fixture-only-token-not-a-real-discord-credential';
@@ -105,6 +106,9 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
     t.after(() => rm(directory, { recursive: true, force: true }));
     const folder = '角色';
     const fileName = 'illust_20261204_101402_7.png';
+    const movedFolder = '星航仪/角色';
+    const movedFileName = 'illust_20261205_101402_8.png';
+    const hidden = samplePng();
     const importedFile = `illust_import_${createHash('sha256').update(png).digest('hex')}.png`;
     const directories = { root: directory, userImages: join(directory, 'images') };
     const user = { directories };
@@ -112,6 +116,8 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
     await writeFile(join(directories.userImages, folder, fileName), png);
     await writeFile(join(directories.userImages, folder, importedFile), png);
     await writeFile(join(directories.userImages, folder, 'ordinary.png'), png);
+    await mkdir(join(directories.userImages, movedFolder), { recursive: true });
+    await writeFile(join(directories.userImages, movedFolder, movedFileName), hidden);
     const routes = new Map();
     const router = Object.fromEntries(['get', 'post', 'delete'].map(method => [method, (path, fn) => routes.set(method + ' ' + path, fn)]));
     const hook = `https://discord.com/api/v10/webhooks/${ids.hook}/${token}`;
@@ -129,7 +135,14 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
             const payload = JSON.parse(options.body.get('payload_json'));
             posts.push({ threadId: parsed.searchParams.get('thread_id'), title: payload.thread_name });
             if (!payload.thread_name) {
-                assert.deepEqual(Buffer.from(await options.body.get('files[0]').arrayBuffer()), png);
+                const file = options.body.get('files[0]');
+                const bytes = Buffer.from(await file.arrayBuffer());
+                if (file.name === movedFileName) {
+                    const actual = inspectPng(bytes);
+                    assert.equal(actual.types.includes('tEXt'), false);
+                    assert.notEqual(actual.magic, 'stealth_pngcomp');
+                    assert.deepEqual(actual.pixels, inspectPng(samplePng({ hidden: false })).pixels);
+                } else assert.deepEqual(bytes, png);
             }
             return Response.json({ id: ids.message, channel_id: payload.thread_name ? ids.other : ids.thread });
         },
@@ -148,13 +161,13 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
         let result;
         await route({ user: actor, body: data }, { set() {}, status(value) { status = value; return this; }, json(value) { result = value; return this; } });
         if (status >= 400) throw Object.assign(new Error(result.error), { status, code: result.code });
-        if (oldRelay && path.endsWith('/relay/key')) return { ...result, serviceVersion: '2.7.2', starmap: undefined };
+        if (oldRelay && path.endsWith('/relay/key')) return { ...result, serviceVersion: '2.7.2', starmap: undefined, starmapStorage: undefined, stealthPng: undefined };
         return result;
     }
     const values = new Map();
     const delivery = createBrowserDelivery({
         account: 'test', storage: { getItem:key => values.get(key), setItem:(key,value) => values.set(key,value) },
-        fetchGallery: async () => new Response(png),
+        fetchGallery: async path => new Response(path.endsWith(movedFileName) ? hidden : png),
         fetchDiscord: async () => assert.fail('the HTTP browser must not contact Discord directly'),
         relayRequest: request,
     });
@@ -166,6 +179,8 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
     await assert.rejects(delivery.send({ folder, fileName: 'ordinary.png', targetId: saved.selectedId, threadId: ids.thread }), { status: 400 });
     assert.equal(posts.length, 0);
     await assert.rejects(delivery.send({ folder, fileName, targetId: saved.selectedId, threadId: ids.thread }), { message: /当前加载 2\.7\.2/ });
+    const movedImage = { folder: movedFolder, fileName: movedFileName, targetId: saved.selectedId, threadId: ids.thread };
+    await assert.rejects(delivery.send(movedImage), { message: /2\.9\.5/ });
     assert.equal(posts.length, 0);
     oldRelay = false;
     await install();
@@ -184,6 +199,7 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
     assert.deepEqual(posts, [{ threadId:ids.thread, title:undefined }, { threadId:null, title:'用户新建' }]);
     assert.ok(requests.every(({ path }) => path.endsWith('/relay/key') || path.endsWith('/relay/sealed')));
     assert.equal((await delivery.send({ folder, fileName: importedFile, targetId: saved.selectedId, threadId: ids.thread, resendUploaded: true })).status, 'sent');
+    assert.equal((await delivery.send(movedImage)).status, 'sent');
 
     let status = 401;
     let legacy = false;

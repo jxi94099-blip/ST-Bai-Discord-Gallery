@@ -104,7 +104,7 @@ export function markedDestination(targets, image) {
     if (image.markedRoute) {
         return targets.find(target => target.id === image.markedRoute.id && target.threadId === image.markedRoute.threadId) ?? null;
     }
-    return matchingTarget(targets, image.folder, image.source);
+    return matchingTarget(targets, image.folder, image.source, image.role);
 }
 
 export function groupMarkedDestinations(targets, images) {
@@ -137,4 +137,3 @@ export function markedDispatches(queues, targets) {
         return [...groups].map(([target, images]) => ({ queue, target, routePaths: new Set(images.map(image => image.src)) }));
     });
 }
-

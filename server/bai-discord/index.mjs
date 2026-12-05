@@ -4,11 +4,12 @@ import { dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { stripGenerationMetadata } from './image-metadata.mjs';
+import { stripStealthPng } from './stealth-png.mjs';
 import nacl from './tweetnacl.cjs';
 
 export const info = {
     id: 'bai-discord',
-    version: '2.9.0',
+    version: '2.9.5',
     name: '图库投递',
     description: '将图库中选中的图片发到指定的 Discord 帖子。',
 };
@@ -105,17 +106,20 @@ function isImage(bytes, mime) {
 }
 
 async function readGalleryImage(userImages, folder, fileName) {
-    if (!safeName(folder) || folder === previewFolder || !safeName(fileName)
-        || (!folder.startsWith(folderPrefix) && !starmapFilename.test(fileName) && !starmapImportFilename.test(fileName))) {
+    const folders = typeof folder === 'string' && folder ? folder.split('/') : [];
+    const moved = typeof folder === 'string' && (!folder || folders.length > 1);
+    const validOldFolder = safeName(folder) && (folder.startsWith(folderPrefix) || starmapFilename.test(fileName) || starmapImportFilename.test(fileName));
+    const validNewFolder = moved && folders.length <= 8 && folders.every(safeName) && starmapFilename.test(fileName);
+    if (!safeName(fileName) || folders.includes(previewFolder) || (!validOldFolder && !validNewFolder)) {
         throw new RequestError(400, '只能发送柏宝绘或星航仪图库内的图片。');
     }
     const mime = imageTypes[extname(fileName).toLowerCase()];
     if (!mime) throw new RequestError(415, '仅支持 PNG、JPEG、WebP 和 GIF。');
     try {
         const root = await realpath(userImages);
-        const source = await realpath(join(root, folder, fileName));
+        const source = await realpath(join(root, ...folders, fileName));
         const relativePath = relative(root, source);
-        if (isAbsolute(relativePath) || relativePath !== `${folder}${sep}${fileName}`) {
+        if (isAbsolute(relativePath) || relativePath !== [...folders, fileName].join(sep)) {
             throw new RequestError(400, '图片路径超出当前酒馆账号的图库。');
         }
         const file = await open(source, 'r');
@@ -204,15 +208,18 @@ async function prepareImage(userImages, reference, stripMetadata) {
     const { folder, fileName } = reference ?? {};
     const image = await readGalleryImage(userImages, folder, fileName);
     let cleanBytes = image.bytes;
+    let attachment = image.bytes;
     try {
         cleanBytes = stripGenerationMetadata(image.bytes, image.mime);
+        if (stripMetadata) attachment = await stripStealthPng(cleanBytes, image.mime);
     } catch (error) {
         if (!(error instanceof SyntaxError || error instanceof RangeError)) throw error;
         if (stripMetadata) {
             throw new RequestError(415, '这张图的文件结构无法无损清理参数，附件未发送。若确定可以发送原文件，请取消勾选后重试。');
         }
     }
-    return { ...image, bytes: stripMetadata ? cleanBytes : image.bytes, rawBytes: image.bytes, cleanBytes, fileName };
+    if (attachment.length > maxImageBytes) throw new RequestError(413, '清理参数后，单张图片仍超过 20 MiB。');
+    return { ...image, bytes: attachment, rawBytes: image.bytes, cleanBytes, fileName };
 }
 
 async function relayWebhook({ request }, fetchDiscord) {
@@ -262,7 +269,8 @@ async function relayWebhook({ request }, fetchDiscord) {
                 if (error instanceof RequestError) throw reject(error.message, error.status);
                 throw reject('VPS 无法读取选中的图库文件。', 500);
             }
-            if (createHash('sha256').update(image.bytes).digest('hex') !== reference.sha256) {
+            const checkedBytes = reference.stripMetadata === false ? image.rawBytes : image.cleanBytes;
+            if (createHash('sha256').update(checkedBytes).digest('hex') !== reference.sha256) {
                 throw reject('图库图片已更改，请刷新图库再上传。', 409);
             }
             bytes += image.bytes.length;
@@ -342,7 +350,7 @@ export async function init(router, {
 
     route('get', '/relay/key', ({ request }) => {
         const expires = Date.now() + envelopeLifetime;
-        return { version: 1, serviceVersion: info.version, starmap: true, starmapImport: true, publicKey: relayPublicKey, expires,
+        return { version: 1, serviceVersion: info.version, starmap: true, starmapImport: true, starmapStorage: true, stealthPng: true, publicKey: relayPublicKey, expires,
             binding: clientBinding(request, expires).toString('base64url') };
     }, true);
 
@@ -417,7 +425,7 @@ export async function init(router, {
 
     route('get', '/managed/settings', async ({ request }) => {
         const { targets } = await managedSettings(request);
-        return { version: 1, targets: targets.map(({ webhookId, ...target }) => target), webhooks: [] };
+        return { version: 1, starmapStorage: true, stealthPng: true, targets: targets.map(({ webhookId, ...target }) => target), webhooks: [] };
     }, true);
 
     route('post', '/managed/check', async ({ request }) => {

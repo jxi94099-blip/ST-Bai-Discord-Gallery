@@ -1,6 +1,7 @@
 import { stripGenerationMetadata } from './image-metadata.js';
+import { stripStealthPng } from './stealth-png.js';
 import { createCloudConfiguration } from './cloud-configuration.js';
-import { gallerySource, isImportedStarmapImage, previewFolder } from './role-routing.js';
+import { gallerySource, isGeneratedStarmapImage, isImportedStarmapImage, previewFolder } from './role-routing.js';
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const decoder = new TextDecoder('latin1');
@@ -86,12 +87,16 @@ export function signatureMatches(bytes, mime) {
 }
 
 export function galleryImagePath(folder, fileName, encode = true) {
-    if (!safeName(folder) || !safeName(fileName) || !gallerySource(folder, fileName)) {
+    const folders = typeof folder === 'string' && folder ? folder.split('/') : [];
+    const moved = typeof folder === 'string' && (!folder || folders.length > 1);
+    if ((!safeName(folder) && !(moved && folders.length <= 8 && folders.every(safeName) && isGeneratedStarmapImage(fileName)))
+        || !safeName(fileName) || !gallerySource(folder, fileName)) {
         throw new RequestError(400, '该文件不属于柏宝绘或星航仪图库。');
     }
     const mime = imageTypes[fileName.match(/\.[a-z]+$/i)?.[0].toLowerCase()];
     if (!mime) throw new RequestError(415, '仅支持 PNG、JPEG、WebP 和 GIF。');
-    return encode ? `/user/images/${encodeURIComponent(folder)}/${encodeURIComponent(fileName)}` : `user/images/${folder}/${fileName}`;
+    const parts = [...folders, fileName];
+    return encode ? `/user/images/${parts.map(encodeURIComponent).join('/')}` : `user/images/${parts.join('/')}`;
 }
 
 export async function readImageBytes(response) {
@@ -257,8 +262,10 @@ async function prepareImage(fetchGallery, reference, stripMetadata) {
     const { folder, fileName } = reference ?? {};
     const { bytes, mime } = await readGalleryImage(fetchGallery, folder, fileName);
     let clean = bytes;
+    let attachment = bytes;
     try {
         clean = stripGenerationMetadata(bytes, mime);
+        if (stripMetadata) attachment = await stripStealthPng(clean, mime);
     } catch (error) {
         if (!(error instanceof SyntaxError || error instanceof RangeError)) throw error;
         if (stripMetadata) {
@@ -268,7 +275,9 @@ async function prepareImage(fetchGallery, reference, stripMetadata) {
     const hash = await imageHash(clean);
     const rawHash = clean === bytes ? hash : await imageHash(bytes);
     const source = { folder, fileName, stripMetadata, sha256: stripMetadata ? hash : rawHash };
-    return { bytes: stripMetadata ? clean : bytes, mime, fileName, hash, rawHash, source };
+    if (attachment.length > maxImageBytes) throw new RequestError(413, '清理参数后，单张图片仍超过 20 MiB。');
+    if (stripMetadata && attachment !== clean) source.stealthPng = true;
+    return { bytes: attachment, mime, fileName, hash, rawHash, source };
 }
 
 function failedImage(error) {
@@ -581,7 +590,7 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         method: data === undefined ? 'GET' : 'POST', data, redirect: 'error',
         signal: AbortSignal.timeout(path.startsWith('/send') ? 170_000 : path === '/check' ? 65_000 : 8_000),
     });
-    async function managedSettings() {
+    async function managedSettings({ requireTargets = true } = {}) {
         const settings = await managedRequest('/settings').catch(error => {
             if ([401, 403, 503].includes(error.status)) throw error;
             return null;
@@ -589,8 +598,17 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         if (settings?.version !== 1 || !Array.isArray(settings.targets)) {
             throw new RequestError(503, '当前酒馆未启用管理员转发，请联系管理员。');
         }
-        if (!settings.targets.length) throw new RequestError(403, '管理员还没有为这个酒馆账号开放目标帖子。');
+        if (requireTargets && !settings.targets.length) throw new RequestError(403, '管理员还没有为这个酒馆账号开放目标帖子。');
         return settings;
+    }
+    async function checkManagedImageSupport(images, stripMetadata) {
+        const moved = images.some(({ folder }) => folder === '' || folder?.includes('/'));
+        const png = stripMetadata !== false && images.some(({ fileName }) => /\.png$/i.test(fileName));
+        if (!moved && !png) return;
+        const settings = await managedSettings({ requireTargets: false });
+        if ((moved && settings.starmapStorage !== true) || (png && settings.stealthPng !== true)) {
+            throw new RequestError(503, '请将图库投递 VPS 服务端更新到 2.9.5 或更高版本，再重启酒馆。');
+        }
     }
     const direct = fetchDiscord;
     fetchDiscord = async (url, options, data) => {
@@ -599,6 +617,16 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         let response;
         try {
             const { id, token } = data.webhook;
+            const required = [];
+            if (data.images?.some(({ folder }) => folder === '' || folder.includes('/'))) required.push('starmapStorage');
+            if (data.images?.some(image => image.stealthPng)) required.push('stealthPng');
+            if (required.length) {
+                const capability = required.find(field => sealKey?.[field] !== true) ?? required[0];
+                const key = await getSealKey({ capability });
+                if (required.some(field => key[field] !== true)) {
+                    throw new RequestError(503, '请将图库投递 VPS 服务端更新到 2.9.5 或更高版本，再重启酒馆。', 'relay-not-sent');
+                }
+            }
             if (data.images?.some(({ folder, fileName }) => gallerySource(folder, fileName) === 'starmap')) {
                 const usesImportedImages = data.images.some(({ fileName }) => isImportedStarmapImage(fileName));
                 const capability = usesImportedImages ? 'starmapImport' : 'starmap';
@@ -897,6 +925,7 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
         async send(body) {
             if (mode === 'managed') {
                 const { targetId, threadId, retryPending, stripMetadata, resendUploaded, folder, fileName } = body;
+                await checkManagedImageSupport([body], stripMetadata);
                 return managedRequest('/send', { targetId, threadId, retryPending, stripMetadata, resendUploaded, folder, fileName });
             }
             const [result] = await write(context => sendImages(context, body, [body], fetchGallery, fetchDiscord), body);
@@ -909,6 +938,7 @@ export function createBrowserDelivery({ account, storage = globalThis.localStora
             if (images.length > maxAttachments) throw splitBatchError();
             if (mode === 'managed') {
                 const { targetId, threadId, retryPending, stripMetadata, resendUploaded } = body;
+                await checkManagedImageSupport(images, stripMetadata);
                 return managedRequest('/send-batch', {
                     targetId, threadId, retryPending, stripMetadata, resendUploaded,
                     images: images.map(({ folder, fileName }) => ({ folder, fileName })),

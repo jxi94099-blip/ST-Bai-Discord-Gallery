@@ -1,6 +1,22 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { stripGenerationMetadata as stripInBrowser } from '../image-metadata.js';
+import { stripStealthPng as stripHiddenInBrowser } from '../stealth-png.js';
+import { stripStealthPng as stripHiddenOnServer } from '../server/bai-discord/stealth-png.mjs';
+import { inspectPng, samplePng } from './fixtures/stealth-png.mjs';
+
+test('clears NovelAI hidden artist metadata without altering color samples or transparency outside the payload', async () => {
+    const source = samplePng();
+    assert.equal(inspectPng(source).magic, 'stealth_pngcomp');
+    for (const stripHidden of [stripHiddenInBrowser, stripHiddenOnServer]) {
+        const ordinary = samplePng({ hidden: false, text: false });
+        const cleaned = stripInBrowser(source, 'image/png');
+        const attachment = await stripHidden(cleaned, 'image/png');
+        assert.deepEqual(inspectPng(attachment), { ...inspectPng(ordinary), types: ['IHDR', 'sRGB', 'IDAT', 'IEND'] });
+        assert.equal(await stripHidden(ordinary, 'image/png'), ordinary);
+        assert.equal(inspectPng(cleaned).magic, 'stealth_pngcomp');
+    }
+});
 
 function stripGenerationMetadata(bytes, mime) {
     return Buffer.from(stripInBrowser(new Uint8Array(bytes), mime));

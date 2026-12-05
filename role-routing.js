@@ -1,17 +1,18 @@
 export const folderPrefix = '柏宝绘_';
 export const previewFolder = '柏宝绘_画师串';
 export const isBaiFolder = folder => typeof folder === 'string' && folder.startsWith(folderPrefix) && folder !== previewFolder;
-const starmapFilename = /^illust_\d{8}_\d{6}_(?:0|[1-9]\d{0,2})\.(?:png|jpe?g|webp)$/i;
+export const isGeneratedStarmapImage = fileName => typeof fileName === 'string'
+    && /^illust_\d{8}_\d{6}_(?:0|[1-9]\d{0,2})\.(?:png|jpe?g|webp)$/i.test(fileName);
 export const isImportedStarmapImage = fileName => typeof fileName === 'string' && /^illust_import_[a-f0-9]{64}\.(?:png|jpg|webp|gif)$/i.test(fileName);
 
 export function gallerySource(folder, fileName) {
-    if (folder === previewFolder) return '';
-    if (typeof fileName === 'string' && (starmapFilename.test(fileName) || isImportedStarmapImage(fileName))) return 'starmap';
+    if (typeof folder !== 'string' || folder.split('/').includes(previewFolder)) return '';
+    if (isGeneratedStarmapImage(fileName) || isImportedStarmapImage(fileName)) return 'starmap';
     return isBaiFolder(folder) ? 'bai' : '';
 }
 
 export function roleName(folder, source = isBaiFolder(folder) ? 'bai' : 'starmap') {
-    return (source === 'bai' ? folder.slice(folderPrefix.length) : folder) || '未命名角色';
+    return (source === 'bai' ? folder.slice(folderPrefix.length) : folder.split('/').at(-1)) || '未命名角色';
 }
 
 function nameKey(value) {
@@ -35,10 +36,10 @@ export function matchingRole(roles, characterName) {
     return matches.length === 1 ? matches[0] : '';
 }
 
-export function matchingRoleTarget(targets, folders) {
+export function matchingRoleTarget(targets, folders, role) {
     const matches = new Set();
     for (const [folder, source] of folders ?? []) {
-        const target = matchingTarget(targets, folder, source);
+        const target = matchingTarget(targets, folder, source, role);
         if (target) matches.add(target);
     }
     return matches.size === 1 ? [...matches][0] : null;
@@ -57,24 +58,25 @@ export function matchingFolder(folders, characterName, source = 'bai') {
     return matches.length === 1 ? matches[0] : '';
 }
 
-export function matchingTarget(targets, folder, source = isBaiFolder(folder) ? 'bai' : 'starmap') {
-    if (!folder) return null;
-    const name = roleName(folder, source);
+export function matchingTarget(targets, folder, source = isBaiFolder(folder) ? 'bai' : 'starmap', role) {
+    if (!folder && !role) return null;
+    const name = role || roleName(folder, source);
     const explicit = explicitRoleTarget(targets, name);
     if (explicit) return explicit;
-    const bound = targets.filter(target => target.folder === folder);
+    const bound = targets.filter(target => folder && target.folder === folder);
     if (bound.length) return bound.length === 1 ? bound[0] : null;
-    const alternateFolder = source === 'bai' ? name : folderPrefix + name;
-    const alternate = targets.filter(target => target.folder === alternateFolder);
-    if (alternate.length) return alternate.length === 1 ? alternate[0] : null;
+    const relatedFolders = source === 'bai' ? [name] : [folderPrefix + name, name];
+    const related = targets.filter(target => relatedFolders.includes(target.folder));
+    if (related.length) return related.length === 1 ? related[0] : null;
     const matches = targets.filter(target => !target.folder && nameKey(target.label) === nameKey(name));
     return matches.length === 1 ? matches[0] : null;
 }
 
 export function attachedRole(images) {
     const first = images[0];
-    if (!first?.folder) return '';
-    const name = roleName(first.folder, first.source).trim();
-    if (!images.every(image => image.folder && roleName(image.folder, image.source).trim() === name)) return '';
+    if (!first) return '';
+    const imageRole = image => (image.role ?? roleName(image.folder, image.source)).trim();
+    const name = imageRole(first);
+    if (!images.every(image => imageRole(image) === name)) return '';
     return name.length <= 100 ? name : '';
 }

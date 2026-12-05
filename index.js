@@ -1,6 +1,6 @@
 import { connectBrowserDelivery, galleryImagePath } from './browser-delivery.js';
 import { attachedRole, explicitRoleTarget, galleryRoles, gallerySource, matchingRole, matchingRoleTarget, matchingTarget, previewFolder, roleName } from './role-routing.js';
-import { importStarmapChatImages, importStarmapFiles } from './starmap-gallery.js';
+import { importStarmapChatImages, importStarmapFiles, starmapChatGallery } from './starmap-gallery.js';
 import { addMarks, cancelDisabledCleanup, clearMarks, collectTrackedMarks, forgetCleanup, groupMarkedDestinations, markedDestination, markedDispatches, markedScanScope, marksFor, pinMarkedRoutes, planMarkedBatch, readyForCleanup, rememberSentForCleanup, removeTrackedRule, roleDistributionTarget, trackRole } from './marked-queues.js';
 
 const legacyApi = '/api/plugins/bai-discord';
@@ -294,6 +294,9 @@ function niceError(error) {
 
 async function fetchGallery(onlyRoles) {
     // TavernHelper exposes chat data but has no user-image listing interface.
+    const context = globalThis.SillyTavern.getContext();
+    const chatRole = context.groupId ? String(context.groupId) : currentChatRole();
+    const chatGallery = starmapChatGallery({ context, helper: globalThis.TavernHelper });
     const folders = await request('/api/images/folders', { method: 'POST', data: {} });
     if (!Array.isArray(folders)) throw new Error('酒馆返回了无法读取的图库目录。');
     const roleFolders = folders.filter(folder => typeof folder === 'string' && folder !== previewFolder
@@ -323,6 +326,21 @@ async function fetchGallery(onlyRoles) {
                     continue;
                 }
                 images.push({ folder, fileName, src, source, role: roleName(folder, source) });
+            }
+        });
+    }
+    const knownPaths = new Set(images.map(image => image.src));
+    const chatImages = (await chatGallery).map(image => ({
+        ...image, source: 'starmap', role: chatRole || roleName(image.folder, 'starmap'),
+    })).filter(image => !knownPaths.has(image.src) && (!onlyRoles || onlyRoles.has(image.role) || onlyRoles.has(image.folder)));
+    for (let offset = 0; offset < chatImages.length; offset += 5) {
+        const batch = chatImages.slice(offset, offset + 5);
+        const checks = await Promise.allSettled(batch.map(image => fetch(image.src, {
+            method: 'HEAD', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(8_000),
+        })));
+        checks.forEach((check, index) => {
+            if (check.status === 'fulfilled' && check.value.ok && /^image\//i.test(check.value.headers.get('content-type') ?? '')) {
+                images.push(batch[index]);
             }
         });
     }
@@ -370,20 +388,24 @@ export async function mount() {
     const dialogs = Object.fromEntries([...container.querySelectorAll('[data-dialog]')].map(node => [node.dataset.dialog, node]));
     const refs = Object.fromEntries([...container.querySelectorAll('[data-ref]')].map(node => [node.dataset.ref, node]));
     const actions = Object.fromEntries([...container.querySelectorAll('[data-action]')].map(node => [node.dataset.action, node]));
+    const themeMenu = container.querySelector('.bd-theme-menu');
+    const themeChoices = [...themeMenu.querySelectorAll('[data-theme-choice]')];
     const applyTheme = theme => {
-        const isDay = theme === 'light';
         container.dataset.theme = theme;
-        actions['toggle-theme'].setAttribute('aria-pressed', String(isDay));
-        actions['toggle-theme'].title = isDay ? '切换到夜间模式' : '切换到日间模式';
+        for (const choice of themeChoices) choice.setAttribute('aria-pressed', String(choice.dataset.themeChoice === theme));
     };
     let storedTheme;
     try { storedTheme = globalThis.localStorage.getItem(themeKey); } catch { /* Keep the current theme usable in this session. */ }
-    applyTheme(storedTheme === 'light' ? 'light' : 'dark');
-    actions['toggle-theme'].addEventListener('click', () => {
-        const theme = container.dataset.theme === 'light' ? 'dark' : 'light';
-        applyTheme(theme);
-        try { globalThis.localStorage.setItem(themeKey, theme); } catch { /* The current session still keeps the selection. */ }
-    });
+    applyTheme(themeChoices.some(choice => choice.dataset.themeChoice === storedTheme) ? storedTheme : 'dark');
+    for (const choice of themeChoices) {
+        choice.addEventListener('click', () => {
+            const theme = choice.dataset.themeChoice;
+            applyTheme(theme);
+            themeMenu.open = false;
+            themeMenu.querySelector('summary').focus();
+            try { globalThis.localStorage.setItem(themeKey, theme); } catch { /* Keep the selected theme for this session. */ }
+        });
+    }
     const dropdowns = [...container.querySelectorAll('.bd-select-menu, .bd-role-picker details')];
     container.addEventListener('click', event => {
         for (const dropdown of dropdowns) {
@@ -491,7 +513,7 @@ export async function mount() {
 
     function renderTargets(preferred = refs.targets.value) {
         const targetOptions = state.targets.map(target => [target.id, target.label]);
-        if ([...state.groups.values()].some(folders => [...folders].some(([folder, source]) => matchingTarget(state.targets, folder, source)))) {
+        if ([...state.groups].some(([role, folders]) => matchingRoleTarget(state.targets, folders, role))) {
             targetOptions.unshift([autoTarget, '按角色分发']);
         }
         if (!targetOptions.length) targetOptions.push(['', delivery?.getNetworkMode() === 'managed' ? '没有开放的目标帖子' : '请先添加帖子']);
@@ -628,6 +650,7 @@ export async function mount() {
             const options = {
                 folder, request,
                 knownFiles: new Set(state.images.filter(image => image.folder === folder).map(image => image.fileName)),
+                knownPaths: new Set(state.images.map(image => image.src)),
             };
             result = files ? await importStarmapFiles(files, options)
                 : await importStarmapChatImages({ ...options, context, helper: globalThis.TavernHelper });
@@ -823,7 +846,7 @@ export async function mount() {
         syncPostActions();
         showMessage(refs.notice, state.settingsIssue || settings.value?.syncWarning, 'warning');
         renderGallery();
-        renderTargets(preferred === null ? matchingRoleTarget(state.targets, state.groups.get(refs.folders.value))?.id ?? '' : preferred ?? (state.targets[0]?.id ?? ''));
+        renderTargets(preferred === null ? matchingRoleTarget(state.targets, state.groups.get(refs.folders.value), refs.folders.value)?.id ?? '' : preferred ?? (state.targets[0]?.id ?? ''));
         renderSelection();
         if (!settingsOnly && settings.status === 'fulfilled' && gallery.value && !gallery.value.failed) void processMarkedQueues(false);
     }
@@ -865,7 +888,7 @@ export async function mount() {
         const selectedId = refs.targets.value;
         return handleConfig(refs.roleDefaultForm, actions['close-role-default'], refs.roleDefaultStatus, '正在保存默认帖子…', async () => {
             const result = await delivery.setRoleTarget({ role, targetId });
-            const target = matchingRoleTarget(result.targets, state.groups.get(role));
+            const target = matchingRoleTarget(result.targets, state.groups.get(role), role);
             applySettings({ ...result, selectedId: refs.folders.value === role ? target?.id ?? '' : selectedId });
             renderSelection();
             dialogs['role-default'].close();
@@ -884,6 +907,7 @@ export async function mount() {
         const roleOptions = [];
         for (const [name, folders] of galleryRoles(state.images, 'all')) {
             for (const [folder, source] of folders) {
+                if (!folder || folder.includes('/')) continue;
                 if (state.targets.some(item => item.id !== target?.id && item.folder === folder)) continue;
                 const sourceName = source === 'bai' ? '柏宝绘' : '星航仪';
                 roleOptions.push([folder, folders.size > 1 ? `${name} · ${sourceName}` : name]);
@@ -1287,7 +1311,7 @@ export async function mount() {
         const chosen = refs.targets.value;
         const target = state.targets.find(item => item.id === chosen);
         return images.map(image => {
-            return { image, target: chosen === autoTarget ? matchingTarget(state.targets, image.folder, image.source) : target };
+            return { image, target: chosen === autoTarget ? matchingTarget(state.targets, image.folder, image.source, image.role) : target };
         });
     }
 
@@ -1751,7 +1775,7 @@ export async function mount() {
         state.limit = pageSize;
         state.anchor = '';
         updateRoleOptions();
-        renderTargets(refs.folders.value ? matchingRoleTarget(state.targets, state.groups.get(refs.folders.value))?.id ?? '' : refs.targets.value);
+        renderTargets(refs.folders.value ? matchingRoleTarget(state.targets, state.groups.get(refs.folders.value), refs.folders.value)?.id ?? '' : refs.targets.value);
         renderGallery();
         renderSelection();
     });
@@ -1803,7 +1827,7 @@ export async function mount() {
         element.addEventListener(event, () => { state.anchor = ''; state.limit = pageSize; renderGallery(); renderSelection(); });
     }
     refs.folders.addEventListener('change', () => {
-        if (refs.folders.value) renderTargets(matchingRoleTarget(state.targets, state.groups.get(refs.folders.value))?.id ?? '');
+        if (refs.folders.value) renderTargets(matchingRoleTarget(state.targets, state.groups.get(refs.folders.value), refs.folders.value)?.id ?? '');
     });
     actions.clear.addEventListener('click', () => { state.anchor = ''; state.selected.clear(); renderSelection(); });
     actions.more.addEventListener('click', () => { state.limit += pageSize; renderGallery(); renderSelection(); });
