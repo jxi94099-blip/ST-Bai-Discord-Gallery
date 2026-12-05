@@ -217,6 +217,20 @@
 .bd-select-options p { padding-inline: 7px; font-size: 12px; color: var(--bd-muted); }
 .bd-select-menu summary, .bd-select-options .bd-button { min-height: 44px; }
 .bd-config-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-block: 8px 4px; }
+.bd .bd-managed-posts { list-style: none; padding: 0; margin-block-start: 12px; }
+.bd-managed-posts li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 10px;
+    padding-block: 9px;
+    border-bottom: 1px solid var(--bd-line);
+}
+.bd-managed-post-detail, .bd-managed-post-actions { display: grid; gap: 3px; }
+.bd-managed-post-detail { overflow-wrap: anywhere; }
+.bd-managed-post-actions { justify-items: end; }
+.bd-managed-post-actions button { min-height: 44px; }
+[data-dialog='manage-posts'] .bd-empty { min-height: 88px; margin-top: 12px; }
 .bd-search { position: relative; display: block; grid-column: 1 / -1; }
 .bd-search i { position: absolute; top: 14px; left: 12px; color: var(--bd-muted); pointer-events: none; }
 .bd-search input { padding-inline-start: 34px; }

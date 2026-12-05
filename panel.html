@@ -72,6 +72,7 @@
       </div>
       <div class="bd-config-actions">
         <button type="button" class="bd-text" data-action="new-post" disabled><i class="fa-solid fa-plus" aria-hidden="true"></i> 新建帖子</button>
+        <button type="button" class="bd-text" data-action="manage-posts" disabled>管理帖子</button>
         <button type="button" class="bd-text" data-action="webhooks" disabled>管理 Webhook</button>
         <button type="button" class="bd-text" data-action="import" disabled>批量添加帖子</button>
         <button type="button" class="bd-text" data-action="sync" disabled>跨设备同步</button>
@@ -160,6 +161,14 @@
   </form>
 </dialog>
 
+<dialog class="bd bd-modal" data-dialog="manage-posts" aria-labelledby="bd-manage-posts-title">
+  <header class="bd-modal-header"><h2 id="bd-manage-posts-title">管理帖子</h2><button type="button" class="bd-icon" data-action="close-manage-posts" aria-label="关闭帖子管理"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></header>
+  <label class="bd-search"><i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i><input type="search" data-ref="postSearch" aria-label="搜索帖子或 Webhook" placeholder="搜索帖子或 Webhook" autofocus></label>
+  <p data-ref="postManagerStatus" class="bd-notice" role="status" hidden></p>
+  <p data-ref="postListEmpty" class="bd-empty" role="status" hidden></p>
+  <ul class="bd-managed-posts" data-ref="postList" aria-label="已保存的帖子"></ul>
+</dialog>
+
 <dialog class="bd bd-modal" data-dialog="target" aria-labelledby="bd-target-title">
   <header class="bd-modal-header"><h2 id="bd-target-title" data-ref="formTitle">添加帖子</h2><button type="button" class="bd-icon" data-action="close-target" aria-label="关闭帖子设置"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></header>
   <form class="bd-form" data-ref="targetForm">
@@ -178,6 +187,7 @@
       </div>
     </div>
     <label class="bd-field">发帖 Webhook<select name="webhookId"></select></label>
+    <p class="bd-notice" data-ref="webhookUnboundHint" data-tone="warning" hidden>保存后，这个帖子会暂停发送，直到重新绑定 Webhook。</p>
     <label class="bd-field" data-ref="webhookField">Webhook 地址<input name="webhookUrl" type="password" maxlength="500" autocomplete="off" spellcheck="false" placeholder="粘贴 Discord 复制的 Webhook URL"></label>
     <label class="bd-field" data-ref="webhookAlias">Webhook 备注名 <span class="bd-muted">可选</span><input name="webhookAlias" maxlength="60" placeholder="例如：立绘分享区"></label>
     <details class="bd-help"><summary>在哪里找到 Webhook？</summary><p>请在帖子所在的论坛频道打开「编辑频道 → 整合 → Webhook」，新建后复制 URL。同一论坛频道的其他帖子可以选用已保存的 Webhook。</p></details>

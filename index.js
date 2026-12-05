@@ -1,4 +1,4 @@
-import { connectBrowserDelivery, galleryImagePath } from './browser-delivery.js';
+import { connectBrowserDelivery, galleryImagePath, unboundWebhook } from './browser-delivery.js';
 import { attachedRole, explicitRoleTarget, galleryRoles, gallerySource, matchingRole, matchingRoleTarget, matchingTarget, previewFolder, roleName } from './role-routing.js';
 import { importStarmapChatImages, importStarmapFiles, starmapChatGallery } from './starmap-gallery.js';
 import { imageSourceLabel, installedImageSourceOptions } from './image-sources.js';
@@ -540,20 +540,24 @@ export async function mount() {
 
     function syncTarget() {
         const target = state.targets.find(item => item.id === refs.targets.value);
+        const unbound = target && !hasTargetWebhook(target);
         refs.targetLinks.hidden = !target;
         if (target) refs.targetLink.href = threadLink(target);
         const role = refs.folders.value;
-        refs.targetHint.textContent = target ? (explicitRoleTarget(state.targets, role) === target ? `角色默认帖子 · ${role}`
+        refs.targetHint.textContent = unbound ? '这个帖子未绑定 Webhook，请先编辑绑定。'
+            : target ? (explicitRoleTarget(state.targets, role) === target ? `角色默认帖子 · ${role}`
             : target.folder ? `自动分发角色 · ${roleName(target.folder)}` : '已选图片会发到这个帖子的回复区。')
             : refs.targets.value === autoTarget ? '按角色绑定或同名备注选择对应帖子。'
                 : refs.folders.value && state.targets.length ? '给当前角色手动选一个目标帖子。'
                 : delivery?.getNetworkMode() === 'managed' ? '从管理员开放的帖子中选择。'
                     : browserHooks().length ? '新建帖子，或添加一个已有的 Discord 帖子。' : '先保存论坛频道的 Webhook，再新建或添加帖子。';
-        actions.review.disabled = actions['review-all'].disabled = !state.selected.size || !refs.targets.value || state.sending || state.loading || state.checking || state.queueBusy;
+        actions.review.disabled = actions['review-all'].disabled = unbound || !state.selected.size || !refs.targets.value
+            || state.sending || state.loading || state.checking || state.queueBusy;
     }
 
     function renderSelection() {
         const inactive = state.sending || state.loading || state.checking || state.queueBusy;
+        actions['manage-posts'].disabled = inactive || !delivery || Boolean(state.settingsIssue);
         actions['marked-queues'].disabled = inactive || !availableMarkedTargets().length;
         actions['role-default'].disabled = inactive || !roleDefaultTargets().length
             || !(state.images.length || currentChatRole() || state.targets.some(target => target.roleNames?.length));
@@ -881,6 +885,7 @@ export async function mount() {
 
     function syncWebhook() {
         const adding = fields.webhookId.value === '';
+        refs.webhookUnboundHint.hidden = fields.webhookId.value !== unboundWebhook;
         refs.webhookField.hidden = !adding;
         refs.webhookAlias.hidden = !adding || state.editing.startsWith('legacy:');
         fields.webhookUrl.required = adding;
@@ -924,7 +929,7 @@ export async function mount() {
         });
     }
 
-    function openTarget(target) {
+    function openTarget(target, { focusWebhook = false, detach = false } = {}) {
         if (state.sending || state.loading || state.checking || !delivery) return;
         state.editing = target?.id ?? '';
         refs.targetForm.reset();
@@ -950,12 +955,15 @@ export async function mount() {
             .map(hook => [hook.id, hookLabel(hook)]);
         if (target?.webhookId || webhooks.length === 1) webhooks.push(['', '添加新的 Webhook']);
         else webhooks.unshift(['', '添加新的 Webhook']);
-        setOptions(fields.webhookId, webhooks, target?.webhookId);
+        if (target && !state.editing.startsWith('legacy:')) webhooks.push([unboundWebhook, '未绑定 Webhook']);
+        const selectedHook = detach || (target && !target.webhookId) ? unboundWebhook : target?.webhookId;
+        setOptions(fields.webhookId, webhooks, selectedHook);
         syncWebhook();
         actions.delete.hidden = !target;
         actions.delete.textContent = '移除此配置';
         showMessage(refs.formStatus, state.settingsIssue, 'warning');
         dialogs.target.showModal();
+        if (focusWebhook) fields.webhookId.parentElement.querySelector('summary').focus();
     }
 
     async function updateTarget(event) {
@@ -967,6 +975,8 @@ export async function mount() {
             return;
         }
         const formData = new FormData(refs.targetForm);
+        const fromManager = dialogs['manage-posts'].open;
+        const selectedId = refs.targets.value;
         const disabledFields = [...refs.targetForm.querySelectorAll('button, input, select'), actions['close-target']];
         for (const control of disabledFields) control.disabled = true;
         targetRolePicker.setDisabled(true);
@@ -975,10 +985,18 @@ export async function mount() {
             const result = deleting
                 ? await delivery.deleteTarget(state.editing)
                 : await delivery.saveTarget({ id: state.editing, ...Object.fromEntries(formData) });
-            applySettings(result);
+            applySettings(fromManager && (!deleting || selectedId !== state.editing) ? { ...result, selectedId } : result);
             fields.webhookUrl.value = '';
             dialogs.target.close();
-            showMessage(refs.notice, deleting ? '帖子配置已移除。' : '帖子已保存，可以选择图片上传。', 'success');
+            const message = deleting ? '帖子配置已移除。' : formData.get('webhookId') === unboundWebhook
+                ? '帖子已设为未绑定 Webhook。' : '帖子设置已保存。';
+            if (fromManager) {
+                showMessage(refs.postManagerStatus, message, 'success');
+                renderPostManager();
+                refs.postSearch.focus();
+            } else {
+                showMessage(refs.notice, message, 'success');
+            }
         } catch (error) {
             showMessage(refs.formStatus, niceError(error), 'warning');
         } finally {
@@ -999,10 +1017,54 @@ export async function mount() {
         return state.webhooks.filter(hook => !hook.id.startsWith('legacy:'));
     }
 
+    function hasTargetWebhook(target) {
+        return target && (delivery?.getNetworkMode() === 'managed' || state.webhooks.some(hook => hook.id === target.webhookId));
+    }
+
     function syncPostActions() {
         const managed = delivery?.getNetworkMode() === 'managed';
-        for (const action of ['add', 'edit', 'webhooks', 'import', 'new-post', 'sync']) actions[action].hidden = managed;
+        for (const action of ['add', 'edit', 'manage-posts', 'webhooks', 'import', 'new-post', 'sync']) actions[action].hidden = managed;
         actions.import.disabled = actions['new-post'].disabled = state.sending || Boolean(state.settingsIssue) || !browserHooks().length;
+    }
+
+    function renderPostManager() {
+        const query = refs.postSearch.value.normalize('NFKC').trim().toLowerCase();
+        const hooks = new Map(state.webhooks.map(hook => [hook.id, hook]));
+        const rows = state.targets.flatMap(target => {
+            const hook = hooks.get(target.webhookId);
+            const note = hook ? hookLabel(hook) : '未绑定 Webhook';
+            const searchable = `${target.label} ${note} ${hook?.name ?? ''}`.normalize('NFKC').toLowerCase();
+            if (query && !searchable.includes(query)) return [];
+            const row = make('li');
+            const details = make('div', 'bd-managed-post-detail');
+            details.append(link(target.label, threadLink(target)), make('span', 'bd-muted', note));
+            const controls = make('div', 'bd-managed-post-actions');
+            const editLabel = hook ? '更换 Webhook' : '绑定 Webhook';
+            const edit = make('button', 'bd-button bd-subtle', editLabel);
+            edit.type = 'button';
+            edit.setAttribute('aria-label', `${editLabel} · ${target.label}`);
+            edit.addEventListener('click', () => openTarget(target, { focusWebhook: true }));
+            controls.append(edit);
+            if (target.webhookId && !target.id.startsWith('legacy:')) {
+                const detach = make('button', 'bd-text', '解除绑定');
+                detach.type = 'button';
+                detach.setAttribute('aria-label', `解除 Webhook 绑定 · ${target.label}`);
+                detach.addEventListener('click', () => openTarget(target, { focusWebhook: true, detach: true }));
+                controls.append(detach);
+            }
+            row.append(details, controls);
+            return [row];
+        });
+        refs.postList.replaceChildren(...rows);
+        refs.postListEmpty.hidden = rows.length > 0;
+        refs.postListEmpty.textContent = state.targets.length ? '没有匹配的帖子。' : '还没有保存的帖子。';
+    }
+
+    function openPostManager() {
+        refs.postSearch.value = '';
+        showMessage(refs.postManagerStatus);
+        renderPostManager();
+        dialogs['manage-posts'].showModal();
     }
 
     function syncWebhookManager() {
@@ -1307,6 +1369,8 @@ export async function mount() {
             const names = [...new Set(missing.map(item => item.image.role))];
             return showMessage(refs.notice, `这些角色还没配置唯一的帖子：${names.join('、')}。请添加对应帖子，或为本次上传手动选择一个帖子。`, 'warning');
         }
+        const unbound = items.find(({ target }) => !hasTargetWebhook(state.targets.find(item => item.id === target.id)));
+        if (unbound) return showMessage(refs.notice, `「${unbound.target.label}」未绑定 Webhook，请先在「管理帖子」里绑定。`, 'warning');
         refs.confirmList.replaceChildren(...[...groupItems(items, item => item.target.threadId).values()].map(threadItems => {
             const { target } = threadItems[0];
             const item = make('li');
@@ -1540,8 +1604,8 @@ export async function mount() {
         refs.markedOverview.hidden = !rows.length;
         const awaitingCleanup = queue?.cleanup?.length ?? 0;
         const progress = routes?.size
-            ? [...routes].map(([post, images]) => post ? `${post.label} ${images.length} / ${maxAttachments} 张` : `${images.length} 张待分配帖子`).join(' · ')
-            : byRole ? '0 张待发' : `${count} / ${maxAttachments} 张待发`;
+            ? [...routes].map(([post, images]) => post ? `${post.label} ${images.length} / ${maxAttachments} 张${hasTargetWebhook(post) ? '' : ' · 待绑定 Webhook'}` : `${images.length} 张待分配帖子`).join(' · ')
+            : byRole ? '0 张待发' : `${count} / ${maxAttachments} 张待发${target && !hasTargetWebhook(target) ? ' · 待绑定 Webhook' : ''}`;
         refs.markedTracking.textContent = progress + (awaitingCleanup ? ` · ${awaitingCleanup} 张待清理` : '');
         refs.markedRoutingHelp.hidden = !byRole;
         markedFields.enabled.checked = queue?.enabled === true;
@@ -1552,7 +1616,8 @@ export async function mount() {
         actions['mark-selected'].disabled = state.queueBusy || !target || !marksFor([...state.selected.values()], markedFields.source.value).length;
         actions['mark-role'].disabled = state.queueBusy || !target || !role;
         actions['send-marked'].textContent = byRole ? '现在发送（每帖最多 10 张）' : '现在发送（最多 10 张）';
-        actions['send-marked'].disabled = state.queueBusy || !count || (byRole && (routes.get(null)?.length ?? 0) === count);
+        const canSend = byRole ? [...routes].some(([post, images]) => images.length && hasTargetWebhook(post)) : hasTargetWebhook(target);
+        actions['send-marked'].disabled = state.queueBusy || !count || !canSend;
         actions['clear-marked'].disabled = state.queueBusy || !count;
         actions['remove-marked-queue'].disabled = state.queueBusy || !queue;
         showMessage(refs.markedNotice, message ?? queue?.issue, message ? '' : 'warning');
@@ -1727,7 +1792,7 @@ export async function mount() {
                     }
                     if (!manualTarget && collectTrackedMarks(queue, gallery.images)) save(queues);
                 }
-                const dispatches = markedDispatches(active, targets);
+                const dispatches = markedDispatches(active, targets).filter(({ target }) => hasTargetWebhook(target));
                 for (const { target, queue, routePaths } of dispatches) {
                     if (interrupted()) break;
                     if (manualTarget && queue.targetId !== manualTarget.id) continue;
@@ -1765,7 +1830,8 @@ export async function mount() {
                     }
                 }
                 if (!manualTarget && !interrupted() && !(rescan ? gallery.failed : state.galleryIssue)) {
-                    await completeMarkedCleanup(markedDispatches(active, targets), queues, save, interrupted);
+                    const cleanup = markedDispatches(active, targets).filter(({ target }) => hasTargetWebhook(target));
+                    await completeMarkedCleanup(cleanup, queues, save, interrupted);
                 }
             });
         } catch (error) {
@@ -1818,6 +1884,9 @@ export async function mount() {
         renderSelection();
     });
     actions.webhooks.addEventListener('click', openWebhookManager);
+    actions['manage-posts'].addEventListener('click', openPostManager);
+    actions['close-manage-posts'].addEventListener('click', () => dialogs['manage-posts'].close());
+    refs.postSearch.addEventListener('input', renderPostManager);
     actions.import.addEventListener('click', openImport);
     actions['new-post'].addEventListener('click', openNewPost);
     actions.sync.addEventListener('click', openSync);

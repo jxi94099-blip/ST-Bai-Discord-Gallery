@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createBrowserDelivery, galleryImagePath } from '../browser-delivery.js';
+import { createBrowserDelivery, galleryImagePath, unboundWebhook } from '../browser-delivery.js';
 
 const guild = '111111111111111111';
 const channel = '222222222222222222';
@@ -10,6 +10,48 @@ const webhookId = '555555555555555555';
 const webhookUrl = `https://discord.com/api/v10/webhooks/${webhookId}/${'fixture'.repeat(6)}`;
 const first = `https://discord.com/channels/${guild}/${firstId}`;
 const second = `https://discord.com/channels/${guild}/${secondId}`;
+
+test('switching and detaching a post Webhook preserves the post, shared hooks and receipts', async () => {
+    const values = new Map();
+    const secondHook = '777777777777777777';
+    const token = 'fixture'.repeat(6);
+    const nextUrl = `https://discord.com/api/v10/webhooks/${secondHook}/${token}`;
+    const sendUrls = [];
+    const delivery = createBrowserDelivery({
+        account: 'hooks', storage: { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) },
+        fetchGallery: async () => new Response(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z6D0HwAFRAIhkOgwuQAAAABJRU5ErkJggg==', 'base64')),
+        async fetchDiscord(url, options) {
+            if (!options.method) {
+                return Response.json({ id: url === webhookUrl ? webhookId : secondHook, name: 'Fixture', guild_id: guild, channel_id: channel, type: 1 });
+            }
+            sendUrls.push(url);
+            return Response.json({ id: '666666666666666666', channel_id: firstId });
+        },
+    });
+    await delivery.saveWebhook({ webhookUrl });
+    await delivery.saveWebhook({ webhookUrl: nextUrl });
+    const fields = { label: '帖子 A', link: first, folder: '柏宝绘_测试' };
+    const { selectedId } = await delivery.saveTarget({ ...fields, webhookId });
+    await delivery.saveTarget({ label: '帖子 B', link: second, webhookId });
+    await delivery.setRoleTarget({ role: '测试', targetId: selectedId });
+    const send = { targetId: selectedId, threadId: firstId, folder: fields.folder, fileName: 'image.png' };
+    assert.equal((await delivery.send(send)).status, 'sent');
+
+    const unlinked = await delivery.saveTarget({ ...fields, id: selectedId, webhookId: unboundWebhook });
+    assert.deepEqual(unlinked.targets.map(target => target.webhookId), ['', webhookId]);
+    assert.deepEqual(unlinked.targets[0].roleNames, ['测试']);
+    assert.equal(unlinked.targets[0].id, selectedId);
+    assert.equal(unlinked.targets[0].folder, fields.folder);
+    assert.deepEqual(unlinked.webhooks.map(hook => hook.id), [webhookId, secondHook]);
+    await assert.rejects(delivery.send(send), { status: 400 });
+    await assert.rejects(delivery.saveTarget({ label: '未配置的帖子', link: first, webhookId: unboundWebhook }), { status: 400 });
+    assert.equal(sendUrls.length, 1);
+
+    await delivery.saveTarget({ ...fields, id: selectedId, webhookId: secondHook });
+    assert.equal((await delivery.send(send)).status, 'duplicate');
+    assert.equal((await delivery.send({ ...send, resendUploaded: true })).status, 'sent');
+    assert.deepEqual(sendUrls.map(url => url.split('?')[0]), [webhookUrl, nextUrl]);
+});
 
 test('browser reuses a named Webhook and identifies uploaded images per destination', async () => {
     const values = new Map();

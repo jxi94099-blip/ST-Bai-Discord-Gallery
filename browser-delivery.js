@@ -17,6 +17,7 @@ const maxAttachments = 10;
 const maxBatchBytes = 25 * 1024 * 1024 - 32 * 1024;
 const discordHosts = new Set(['discord.com', 'www.discord.com', 'discordapp.com', 'ptb.discord.com', 'canary.discord.com']);
 const apiBase = 'https://discord.com/api/v10/webhooks';
+export const unboundWebhook = '@unbound';
 const relayApi = '/api/plugins/bai-discord/relay';
 const managedApi = '/api/plugins/bai-discord/managed';
 
@@ -295,12 +296,15 @@ async function saveTarget({ state, save }, body, fetchDiscord) {
     if (folder && state.targets.some(item => item.id !== id && item.folder === folder)) {
         throw new RequestError(409, '这个角色已绑定帖子。请编辑原有设置后再试。');
     }
+    const detach = webhookId === unboundWebhook && previous && !webhookUrl;
     const webhook = webhookUrl ? await namedWebhook(state, { webhookUrl, alias: webhookAlias }, fetchDiscord)
         : state.webhooks[webhookId];
-    if (!webhook) throw new RequestError(400, '请选择已保存的 Webhook，或添加一个新的。');
-    checkDestination(webhook, destination);
-    const target = { ...previous, id: previous?.id ?? newId(), label: label.trim(), folder: folder || '', ...destination, webhookId: webhook.id };
-    state.webhooks[webhook.id] = webhook;
+    if (!webhook && !detach) throw new RequestError(400, '请选择已保存的 Webhook，或添加一个新的。');
+    if (webhook) {
+        checkDestination(webhook, destination);
+        state.webhooks[webhook.id] = webhook;
+    }
+    const target = { ...previous, id: previous?.id ?? newId(), label: label.trim(), folder: folder || '', ...destination, webhookId: webhook?.id ?? '' };
     state.targets = previous ? state.targets.map(item => item.id === target.id ? target : item) : [...state.targets, target];
     await save();
     return { ...publicSettings(state), selectedId: target.id };

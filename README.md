@@ -87,6 +87,7 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 
 ## Webhook 和目标帖子
 
+- 在「发送到 → 管理帖子」按帖子备注或 Webhook 名称查找已保存的帖子，点「更换 Webhook」可选用另一个已保存的地址，也可添加新地址。「解除绑定」保存后会暂停该帖的发送，帖子及其待发标记仍可管理。重新绑定后可继续发送。共享该 Webhook 的其他帖子仍可使用它。
 - 「管理 Webhook」可以单独保存 Webhook、修改本地备注名、替换已更新的地址，或打开它所属的 Discord 频道。同一个频道的帖子可复用已保存的 Webhook。
 - 「新建帖子」使用已保存的论坛频道 Webhook。填写标题，输入首楼正文或附上已选图片，首楼最多 10 张。首楼图片来自同一角色时，可以勾选使用角色名作为标题。创建成功后，新帖自动加入目标列表，备注为完整帖子标题。余下的已选图可以发到新帖的回复区。
 - 若频道要求标签，请在「论坛标签」填写该频道的有效标签 ID。Discord 未确认建帖结果时，先打开频道核对，再决定是否重试。
@@ -144,4 +145,4 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 
 旧的待确认图片会跳过，队列继续发送其余图片。若已在 Discord 核对这些图片尚未发出，可以在「发送记录」单张重试，或点「核对后重试 N 张」，选择「逐张发送」或「合并发送」。合并重试会按目标和原来的生图参数清理设置分组，每条回复最多 10 张。
 
-[2.9.7 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.9.7.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)
+[2.9.8 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.9.8.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)
