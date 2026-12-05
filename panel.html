@@ -275,10 +275,12 @@
   <form class="bd-form" data-ref="resetLocalForm">
     <p id="bd-reset-local-description">清除当前浏览器中此酒馆账号的帖子、Webhook、上传记录和待发标记，退出本机同步，并将发送方式和主题恢复默认。</p>
     <p class="bd-muted">酒馆原图、服务端设置和云端同步备份会保留。重新发图前，请先到 Discord 帖子核对已发过的图片。</p>
+    <label class="bd-privacy"><input type="checkbox" name="acknowledge" required><span>我确认清除这台浏览器里的配置和发送记录</span></label>
+    <label class="bd-field">输入「清除」<input type="text" name="phrase" maxlength="8" required autocomplete="off" spellcheck="false"></label>
     <p class="bd-notice" data-ref="resetLocalStatus" role="status" hidden></p>
     <div class="bd-form-actions">
       <button type="button" class="bd-button bd-subtle" data-action="cancel-reset-local" autofocus>取消</button>
-      <button type="submit" class="bd-button bd-danger">确认清除</button>
+      <button type="submit" class="bd-button bd-danger" data-ref="resetLocalSubmit" disabled>确认清除</button>
     </div>
   </form>
 </dialog>

@@ -1176,12 +1176,22 @@ export async function mount() {
 
     function openLocalReset() {
         if (!delivery || state.sending || state.loading || state.checking || state.queueBusy) return;
+        refs.resetLocalForm.reset();
+        syncLocalResetConfirmation();
         showMessage(refs.resetLocalStatus);
         dialogs['reset-local'].showModal();
     }
 
+    function syncLocalResetConfirmation() {
+        const { acknowledge, phrase } = refs.resetLocalForm.elements;
+        const confirmed = acknowledge.checked && phrase.value.trim() === '清除';
+        refs.resetLocalSubmit.disabled = !confirmed;
+        return confirmed;
+    }
+
     function resetLocalData(event) {
         event.preventDefault();
+        if (refs.resetLocalSubmit.disabled || !syncLocalResetConfirmation()) return;
         return handleConfig(refs.resetLocalForm, actions['close-reset-local'], refs.resetLocalStatus, '正在清除本机数据…', async () => {
             const result = await delivery.resetLocalData();
             state.selected.clear();
@@ -1928,6 +1938,7 @@ export async function mount() {
     actions.network.addEventListener('click', openNetwork);
     actions['reset-local'].addEventListener('click', openLocalReset);
     actions['cancel-reset-local'].addEventListener('click', () => dialogs['reset-local'].close());
+    refs.resetLocalForm.addEventListener('input', syncLocalResetConfirmation);
     refs.resetLocalForm.addEventListener('submit', resetLocalData);
     actions['role-default'].addEventListener('click', openRoleDefault);
     actions['close-role-default'].addEventListener('click', () => dialogs['role-default'].close());

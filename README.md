@@ -143,8 +143,8 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 
 同步文件暂时读不到时，已同步过的设备仍可用最近保存的目标和 Webhook 上传。发送记录先留在本机，恢复后刷新图库即可补同步。
 
-要在当前浏览器重新配置，打开「发送网络 → 清除本机数据」并确认。清除范围包括当前酒馆账号的浏览器配置、上传记录、待发标记和同步登录，发送网络会设为浏览器直连，图库主题会恢复默认。酒馆原图、服务端保存的配置和云端同步备份仍可使用。重新上传前请核对 Discord 帖子里已发过的图片。
+要在当前浏览器重新配置，打开「发送网络 → 清除本机数据」，勾选确认项，输入「清除」，再点「确认清除」。清除范围包括当前酒馆账号的浏览器配置、上传记录、待发标记和同步登录，发送网络会设为浏览器直连，图库主题会恢复默认。酒馆原图、服务端保存的配置和云端同步备份仍可使用。重新上传前请核对 Discord 帖子里已发过的图片。
 
 旧的待确认图片会跳过，队列继续发送其余图片。若已在 Discord 核对这些图片尚未发出，可以在「发送记录」单张重试，或点「核对后重试 N 张」，选择「逐张发送」或「合并发送」。合并重试会按目标和原来的生图参数清理设置分组，每条回复最多 10 张。
 
-[2.9.9 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.9.9.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)
+[2.9.10 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.9.10.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)
