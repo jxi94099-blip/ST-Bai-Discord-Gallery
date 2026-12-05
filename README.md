@@ -108,7 +108,7 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 1. 打开「待发标记」，选一个已保存的目标帖子。「标记来源」可选全部来源、柏宝绘或星航仪。
 2. 可把已勾选的图标记为待发，也可以在「追踪角色」里选角色，再点「添加追踪规则」。角色规则只收建立规则之后新增的图，旧图可以手动勾选加入。
 3. 同一帖子可以加多条规则。要发到两个帖子，就切换目标帖子再加一条。各帖子各自计数、启停和去重。同一张图可以发到两个不同的目标帖子。
-4. 勾选该帖子的「满 10 张自动发送」。酒馆页面在前台时约每 30 秒检查，达到 10 张后按选定的发送网络合并发送。附件过大时会自动拆分。不到 10 张也可点「现在发送」。遇到未确认或发送失败时，可以在发送记录里核对，再恢复该队列。
+4. 勾选该帖子的「满 10 张自动发送」。酒馆页面在前台且图库投递窗口关闭时约每 30 秒检查，达到 10 张后按选定的发送网络合并发送。附件过大时会自动拆分。不到 10 张也可点「现在发送」。遇到未确认或发送失败时，可以在发送记录里核对，再恢复该队列。
 5. 只想丢掉当前排队的图时，点「清空待发标记」。追踪规则和自动发送的设置会保留，之后新增的图仍会入队。想结束这个帖子的整个队列，再用「清空标记并停止追踪」。
 6. 每条追踪规则可以单独勾选「发送后删除原图」，默认关闭。它只处理按该规则追踪、自动发送且收到 Discord 确认的图。同一张图还在当前浏览器的其他帖子队列里待发时，会等其他队列处理完。手动上传的图和 Discord 上的附件会保留。删除酒馆原图后，聊天里引用它的图片可能无法显示。
 
@@ -144,4 +144,4 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 
 旧的待确认图片会跳过，队列继续发送其余图片。若已在 Discord 核对这些图片尚未发出，可以在「发送记录」单张重试，或点「核对后重试 N 张」，选择「逐张发送」或「合并发送」。合并重试会按目标和原来的生图参数清理设置分组，每条回复最多 10 张。
 
-[2.9.6 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.9.6.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)
+[2.9.7 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.9.7.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)

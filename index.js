@@ -293,12 +293,14 @@ function niceError(error) {
     return error.message;
 }
 
-async function fetchGallery(onlyRoles) {
+async function fetchGallery(onlyRoles, signal) {
     // TavernHelper exposes chat data but has no user-image listing interface.
+    const timeout = ms => signal && typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms);
     const context = globalThis.SillyTavern.getContext();
     const chatRole = context.groupId ? String(context.groupId) : currentChatRole();
     const chatGallery = starmapChatGallery({ context, helper: globalThis.TavernHelper });
-    const folders = await request('/api/images/folders', { method: 'POST', data: {} });
+    const folders = await request('/api/images/folders', { method: 'POST', data: {}, signal: timeout(65_000) });
     if (!Array.isArray(folders)) throw new Error('酒馆返回了无法读取的图库目录。');
     const roleFolders = folders.filter(folder => typeof folder === 'string' && folder !== previewFolder
         && (!onlyRoles || onlyRoles.has(folder) || onlyRoles.has(roleName(folder))))
@@ -306,9 +308,10 @@ async function fetchGallery(onlyRoles) {
     const images = [];
     let failed = 0;
     for (let offset = 0; offset < roleFolders.length; offset += 5) {
+        if (signal?.aborted) throw signal.reason;
         const batch = roleFolders.slice(offset, offset + 5);
         const entries = await Promise.allSettled(batch.map(folder => request('/api/images/list', {
-            method: 'POST', data: { folder, sortField: 'date', sortOrder: 'desc' },
+            method: 'POST', data: { folder, sortField: 'date', sortOrder: 'desc' }, signal: timeout(65_000),
         })));
         entries.forEach((entry, index) => {
             if (entry.status !== 'fulfilled' || !Array.isArray(entry.value)) {
@@ -331,13 +334,15 @@ async function fetchGallery(onlyRoles) {
         });
     }
     const knownPaths = new Set(images.map(image => image.src));
+    if (signal?.aborted) throw signal.reason;
     const chatImages = (await chatGallery).map(image => ({
         ...image, source: 'starmap', role: chatRole || roleName(image.folder, 'starmap'),
     })).filter(image => !knownPaths.has(image.src) && (!onlyRoles || onlyRoles.has(image.role) || onlyRoles.has(image.folder)));
     for (let offset = 0; offset < chatImages.length; offset += 5) {
+        if (signal?.aborted) throw signal.reason;
         const batch = chatImages.slice(offset, offset + 5);
         const checks = await Promise.allSettled(batch.map(image => fetch(image.src, {
-            method: 'HEAD', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(8_000),
+            method: 'HEAD', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: timeout(8_000),
         })));
         checks.forEach((check, index) => {
             if (check.status === 'fulfilled' && check.value.ok && /^image\//i.test(check.value.headers.get('content-type') ?? '')) {
@@ -441,6 +446,8 @@ export async function mount() {
     const defaultRolePicker = createDropdown(refs.defaultRolePicker);
     let delivery;
     let deliveryConnection;
+    let settingsRequest;
+    let backgroundQueue;
     let previewImages = [];
     let previewIndex = -1;
     let swipeStart;
@@ -451,6 +458,11 @@ export async function mount() {
         if (delivery) return delivery;
         deliveryConnection ??= openDelivery().then(connection => { delivery = connection; return connection; }).finally(() => { deliveryConnection = undefined; });
         return deliveryConnection;
+    }
+
+    function getSettings() {
+        settingsRequest ??= connectedDelivery().then(connection => connection.getSettings()).finally(() => { settingsRequest = undefined; });
+        return settingsRequest;
     }
 
     function visibleImages() {
@@ -810,7 +822,6 @@ export async function mount() {
         for (const action of ['refresh', 'add', 'edit', 'webhooks', 'import', 'new-post', 'sync', 'network']) actions[action].disabled = true;
         renderGallery();
         renderSelection();
-        const getSettings = async () => (await connectedDelivery()).getSettings();
         // Tavern Helper has no installed-extension list. Use the host's extension discovery.
         const [gallery, settings, extensions] = await Promise.allSettled([
             settingsOnly ? null : fetchGallery(),
@@ -866,7 +877,6 @@ export async function mount() {
         renderGallery();
         renderTargets(preferred === null ? matchingRoleTarget(state.targets, state.groups.get(refs.folders.value), refs.folders.value)?.id ?? '' : preferred ?? (state.targets[0]?.id ?? ''));
         renderSelection();
-        if (!settingsOnly && settings.status === 'fulfilled' && gallery.value && !gallery.value.failed) void processMarkedQueues(false);
     }
 
     function syncWebhook() {
@@ -1459,8 +1469,8 @@ export async function mount() {
         return { results: completedResults, summary, failed: completedResults.length !== items.length || completedResults.some(result => !result.status || result.receiptWarning) };
     }
 
-    function availableMarkedTargets() {
-        return state.targets.filter(target => !target.id.startsWith('legacy:'));
+    function availableMarkedTargets(targets = state.targets) {
+        return targets.filter(target => !target.id.startsWith('legacy:'));
     }
 
     function readMarkedQueues() {
@@ -1628,11 +1638,10 @@ export async function mount() {
         }
     }
 
-    async function completeMarkedCleanup(active, queues, save) {
+    async function completeMarkedCleanup(active, queues, save, interrupted) {
         const removed = new Set();
         let issue = '';
         let deleteMediaFromServer;
-        const interrupted = () => document.hidden || Object.values(dialogs).some(dialog => dialog.open);
         for (const { target, queue } of active) {
             if (interrupted()) break;
             const candidates = readyForCleanup(queue, queues, target);
@@ -1673,30 +1682,43 @@ export async function mount() {
     }
 
     async function processMarkedQueues(rescan, manualTarget) {
-        if (state.queueBusy || state.loading || state.sending || state.checking) return;
-        if (Object.values(dialogs).some(dialog => dialog.open)) return;
-        if (!manualTarget && (document.hidden || (!navigator.locks && !document.hasFocus()))) return;
-        if (!delivery) {
-            try { await connectedDelivery(); } catch { return; }
-            if (state.queueBusy || state.loading || state.sending || state.checking) return;
-        }
-        state.marked = readMarkedQueues();
-        if (!manualTarget && !state.marked.some(queue => queue.rules.length || (queue.enabled && (queue.images.length >= maxAttachments || queue.cleanup?.length)))) return;
-        state.queueBusy = true;
-        renderSelection();
+        if (!manualTarget && backgroundQueue) return;
+        const controller = manualTarget ? null : new AbortController();
+        const interrupted = () => controller?.signal.aborted || Object.values(dialogs).some(dialog => dialog.open)
+            || (!manualTarget && (main.open || document.hidden || (!navigator.locks && !document.hasFocus())));
+        const occupied = () => state.queueBusy || state.loading || state.sending || state.checking;
+        if (occupied() || interrupted()) return;
+        if (controller) backgroundQueue = controller;
         try {
-            if (rescan) {
-                const settings = await delivery.getSettings();
+            if (!delivery) {
+                try { await connectedDelivery(); } catch { return; }
+            }
+            if (occupied() || interrupted()) return;
+            const snapshot = readMarkedQueues();
+            if (!manualTarget && !snapshot.some(queue => queue.rules.length || (queue.enabled && (queue.images.length >= maxAttachments || queue.cleanup?.length)))) return;
+            const settings = rescan ? await getSettings() : null;
+            if (occupied() || interrupted()) return;
+            const targets = availableMarkedTargets(settings?.targets);
+            const activeQueues = queues => [roleDistributionTarget, ...targets].map(target => markedQueue(queues, target)).filter(Boolean);
+            const scope = markedScanScope(activeQueues(snapshot));
+            const gallery = rescan && (scope === null || scope.size)
+                ? await fetchGallery(scope ?? undefined, controller?.signal)
+                : { images: state.images };
+            if (occupied() || interrupted()) return;
+            if (settings) {
                 state.targets = settings.targets;
                 state.webhooks = settings.webhooks;
-                if (main.open) renderTargets();
             }
-            const targets = availableMarkedTargets();
+            if (manualTarget) {
+                state.queueBusy = true;
+                renderSelection();
+            }
             await delivery.withMarkedQueues(async (queues, save) => {
-                const active = [roleDistributionTarget, ...targets].map(target => markedQueue(queues, target)).filter(Boolean);
-                const scope = markedScanScope(active);
-                const gallery = rescan && !manualTarget && (scope === null || scope.size) ? await fetchGallery(scope ?? undefined) : { images: state.images };
-                const available = rescan && !gallery.failed ? new Set(gallery.images.map(image => image.src)) : null;
+                if (interrupted()) return;
+                const active = activeQueues(queues);
+                const currentScope = markedScanScope(active);
+                const scanCoversQueue = scope === null || (currentScope !== null && [...currentScope].every(role => scope.has(role)));
+                const available = rescan && !gallery.failed && scanCoversQueue ? new Set(gallery.images.map(image => image.src)) : null;
                 for (const queue of active) {
                     if (available) {
                         const count = queue.images.length;
@@ -1707,12 +1729,13 @@ export async function mount() {
                 }
                 const dispatches = markedDispatches(active, targets);
                 for (const { target, queue, routePaths } of dispatches) {
-                    if (!manualTarget && document.hidden) break;
+                    if (interrupted()) break;
                     if (manualTarget && queue.targetId !== manualTarget.id) continue;
                     if (!manualTarget && !queue.enabled) continue;
                     try {
                         do {
                             const { items, blocked } = await planMarkedBatch(queue, target, delivery, maxAttachments, Boolean(manualTarget), routePaths);
+                            if (interrupted()) break;
                             if (!items.length) {
                                 if (blocked) {
                                     queue.enabled = false;
@@ -1722,7 +1745,6 @@ export async function mount() {
                                 save(queues);
                                 break;
                             }
-                            if ((!manualTarget && document.hidden) || Object.values(dialogs).some(dialog => dialog.open)) break;
                             if (routePaths) pinMarkedRoutes(items);
                             save(queues);
                             const outcome = await upload({ items, retry: false, stripMetadata: true, together: true, automatic: true });
@@ -1733,25 +1755,27 @@ export async function mount() {
                             if (outcome.failed) queue.enabled = false;
                             save(queues);
                             if (outcome.failed) break;
-                        } while (!manualTarget && !document.hidden && queue.images.length >= maxAttachments);
+                        } while (!manualTarget && !interrupted() && queue.images.length >= maxAttachments);
                     } catch (error) {
+                        if (interrupted()) break;
                         queue.enabled = false;
                         queue.issue = niceError(error);
                         showMessage(refs.notice, queue.issue, 'warning');
                         save(queues);
                     }
                 }
-                if (!manualTarget && !(rescan ? gallery.failed : state.galleryIssue)) {
-                    await completeMarkedCleanup(markedDispatches(active, targets), queues, save);
+                if (!manualTarget && !interrupted() && !(rescan ? gallery.failed : state.galleryIssue)) {
+                    await completeMarkedCleanup(markedDispatches(active, targets), queues, save, interrupted);
                 }
-                state.marked = queues;
             });
         } catch (error) {
-            showMessage(refs.notice, niceError(error), 'warning');
+            if (!interrupted()) showMessage(refs.notice, niceError(error), 'warning');
         } finally {
-            state.queueBusy = false;
+            if (manualTarget) state.queueBusy = false;
+            if (controller) backgroundQueue = null;
+            state.marked = readMarkedQueues();
             renderSelection();
-            if (refreshAfterQueue) {
+            if (refreshAfterQueue && !state.queueBusy && !state.sending) {
                 refreshAfterQueue = false;
                 if (main.open) void refresh({ followChat: true });
             }
@@ -1774,9 +1798,6 @@ export async function mount() {
         if (!target) return;
         dialogs.marked.close('send');
         void processMarkedQueues(false, target);
-    });
-    dialogs.marked.addEventListener('close', () => {
-        if (dialogs.marked.returnValue !== 'send') void processMarkedQueues(false);
     });
     setInterval(() => void processMarkedQueues(true), 30_000);
     actions['import-chat-images'].addEventListener('click', () => void importChatImages());
@@ -1910,8 +1931,9 @@ export async function mount() {
         launch.addEventListener('click', () => {
             if (main.open) return;
             main.showModal();
+            backgroundQueue?.abort();
             main.querySelector('h1').focus();
-            if (state.queueBusy) refreshAfterQueue = true;
+            if (state.queueBusy || (backgroundQueue && state.sending)) refreshAfterQueue = true;
             else if (!state.sending) void refresh({ followChat: true });
         });
         launch.addEventListener('keydown', event => {
