@@ -1,6 +1,7 @@
 import { connectBrowserDelivery, galleryImagePath, galleryThemeKey, maxShareImages, unboundWebhook } from './browser-delivery.js';
 import { attachedRole, explicitRoleTarget, galleryRoles, gallerySource, matchingRole, matchingRoleTarget, matchingTarget, previewFolder, roleName } from './role-routing.js';
 import { importStarmapChatImages, importStarmapFiles, starmapChatGallery } from './starmap-gallery.js';
+import { openQQSharePage } from './qq-share-bridge.js';
 import { imageSourceLabel, installedImageSourceOptions } from './image-sources.js';
 import { addMarks, cancelDisabledCleanup, clearMarks, collectTrackedMarks, forgetCleanup, groupMarkedDestinations, markedDestination, markedDispatches, markedScanScope, marksFor, pinMarkedRoutes, planMarkedBatch, readyForCleanup, rememberSentForCleanup, removeTrackedRule, roleDistributionTarget, trackRole } from './marked-queues.js';
 
@@ -456,6 +457,7 @@ export async function mount() {
     let qqShareImages = [];
     let qqShareFiles = [];
     let qqSharing = false;
+    let qqShareHandoff;
 
     async function connectedDelivery() {
         if (delivery) return delivery;
@@ -1214,11 +1216,13 @@ export async function mount() {
     }
 
     function clearPreparedShare() {
+        qqShareHandoff?.abort();
         qqShareFiles = [];
         for (const item of refs.qqShareDownloadList.querySelectorAll('a')) URL.revokeObjectURL(item.href);
         refs.qqShareDownloadList.replaceChildren();
         refs.qqShareDownloads.hidden = true;
         refs.qqShareDownloads.open = false;
+        actions['share-with-system'].textContent = '打开分享菜单';
         actions['share-with-system'].disabled = true;
         showMessage(refs.qqShareStatus);
     }
@@ -1226,6 +1230,17 @@ export async function mount() {
     function canSharePreparedFiles() {
         return qqShareFiles.length > 0 && typeof navigator.share === 'function'
             && navigator.canShare?.({ files: qqShareFiles }) !== false;
+    }
+
+    function needsQQSharePage() {
+        return location.protocol === 'http:' && !globalThis.isSecureContext;
+    }
+
+    function updateShareButton() {
+        const usePage = needsQQSharePage();
+        const button = actions['share-with-system'];
+        button.textContent = usePage ? '打开 HTTPS 分享页' : '打开分享菜单';
+        button.disabled = qqSharing || !(usePage ? qqShareFiles.length : canSharePreparedFiles());
     }
 
     function closeQQShare() {
@@ -1263,31 +1278,40 @@ export async function mount() {
                 row.append(download);
                 refs.qqShareDownloadList.append(row);
             }
-            const canShare = canSharePreparedFiles();
+            const usePage = needsQQSharePage();
+            const canShare = usePage || canSharePreparedFiles();
             refs.qqShareDownloads.hidden = false;
             refs.qqShareDownloads.open = !canShare;
-            showMessage(refs.qqShareStatus, canShare
+            showMessage(refs.qqShareStatus, usePage ? '图片已准备好。到 HTTPS 分享页后，点分享并选择 QQ。' : canShare
                 ? '图片已准备好。打开分享菜单后选择 QQ。'
                 : '此浏览器无法直接分享这批图片。请下载图片后到 QQ 发送。', canShare ? 'success' : 'warning');
         });
-        actions['share-with-system'].disabled = !canSharePreparedFiles();
+        updateShareButton();
     }
 
     async function shareWithSystem() {
-        if (qqSharing || !delivery.isQQShareUnlocked() || !canSharePreparedFiles()) return;
+        const usePage = needsQQSharePage();
+        if (qqSharing || !delivery.isQQShareUnlocked() || !qqShareFiles.length || (!usePage && !canSharePreparedFiles())) return;
         qqSharing = true;
-        actions['share-with-system'].disabled = true;
+        updateShareButton();
         try {
-            await navigator.share({ files: qqShareFiles });
-            showMessage(refs.qqShareStatus, '已交给系统分享。发送结果请在 QQ 中查看。', 'success');
+            if (usePage) {
+                qqShareHandoff = new AbortController();
+                await openQQSharePage(qqShareFiles, qqShareHandoff.signal);
+                showMessage(refs.qqShareStatus, '图片已交给 HTTPS 分享页。请在新标签页选择 QQ。', 'success');
+            } else {
+                await navigator.share({ files: qqShareFiles });
+                showMessage(refs.qqShareStatus, '已交给系统分享。发送结果请在 QQ 中查看。', 'success');
+            }
         } catch (error) {
             if (error.name !== 'AbortError') {
                 refs.qqShareDownloads.open = true;
-                showMessage(refs.qqShareStatus, '系统分享未完成。可以下载图片后到 QQ 发送。', 'warning');
+                showMessage(refs.qqShareStatus, usePage ? niceError(error) : '系统分享未完成。可以下载图片后到 QQ 发送。', 'warning');
             }
         } finally {
             qqSharing = false;
-            actions['share-with-system'].disabled = !canSharePreparedFiles();
+            qqShareHandoff = undefined;
+            updateShareButton();
         }
     }
 
