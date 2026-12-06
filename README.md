@@ -1,6 +1,6 @@
 # 图库投递
 
-把柏宝绘、星港 · 星绘和其他生图扩展保存的图片发到 Discord 论坛帖子的回复区。可以手动选择帖子，也可以按角色自动分发。
+把柏宝绘、星绘和其他生图扩展保存的图片发到 Discord 论坛帖子的回复区。可以手动选择帖子，也可以按角色自动分发。
 
 
 ## 2.14.0 更新
@@ -24,7 +24,7 @@
 先装扩展。本地酒馆和云酒馆的扩展安装方法相同。浏览器能连 Discord 时，装完扩展就可以[第一次发送](#第一次发送)。希望借用云酒馆的 VPS 网络时，再完成下面的 [VPS 安装](#vps)。
 
 1. 在酒馆打开「扩展 → 安装扩展」，粘贴下面的仓库地址并安装。
-2. 在聊天输入框旁点魔法棒，打开「图库投递」。在「图片来源」选柏宝绘、星港 · 星绘或已经接入的其他来源。
+2. 在聊天输入框旁点魔法棒，打开「图库投递」。在「图片来源」选柏宝绘、星绘或已经接入的其他来源。
 
 ```text
 https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery
@@ -177,7 +177,7 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 
 旧的待确认图片会跳过，队列继续发送其余图片。若已在 Discord 核对这些图片尚未发出，可以在「发送记录」单张重试，或点「核对后重试 N 张」，选择「逐张发送」或「合并发送」。合并重试会按目标和原来的生图参数清理设置分组，每条回复最多 10 张。
 
-[2.14.0 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/releases/download/v2.14.0/st-bai-discord-gallery-2.14.0.zip) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)
+[2.14.1 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/releases/download/v2.14.1/st-bai-discord-gallery-2.14.1.zip) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)
 
 
 ## 生图扩展接入

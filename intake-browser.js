@@ -1,4 +1,5 @@
 import { generatedEvent, imageReference, isStarMapSource, mergeImages, normalizeGenerated, normalizeImage, normalizedFolder } from './intake.js';
+import { imageSourceLabel } from './image-sources.js';
 import { imageHash, maxImageBytes, signatureMatches } from './browser-delivery.js';
 
 const api = '/api/plugins/bai-discord/library';
@@ -105,7 +106,7 @@ export function createIntake({ request, account, onChange, onError, origin = loc
     function generated(detail) { return add(normalizeGenerated(detail, origin)); }
 
     function archive(references, chatId) {
-        const records = references.map(image => ({ ...image, chatId, source: 'starmap', sourceLabel: '星航仪', kind: 'generated' }));
+        const records = references.map(image => ({ ...image, chatId, source: 'starmap', sourceLabel: imageSourceLabel('starmap'), kind: 'generated' }));
         const signature = JSON.stringify([chatId, records.map(image => image.src)]);
         if (!server || signature === reportedArchive || records.length > 5000) return Promise.resolve();
         return locked(async () => {

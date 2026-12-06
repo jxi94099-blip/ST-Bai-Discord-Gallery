@@ -2,7 +2,7 @@ import { connectBrowserDelivery, galleryImagePath, galleryThemeKey, maxShareImag
 import { attachedRole, explicitRoleTarget, galleryRoles, gallerySource, isBaiFolder, matchingRole, matchingRoleTarget, matchingTarget, roleName } from './role-routing.js';
 import { createIntake } from './intake-browser.js';
 import { isStarMapSource, mergeImages } from './intake.js';
-import { isStarPortNotice, starMapImageEvent, starMapChatIdentity, starMapReadNotice, starmapChatGallery } from './starmap-gallery.js';
+import { isSameStarMapChat, isStarPortNotice, starMapImageEvent, starMapChatIdentity, starMapReadNotice, starmapChatGallery } from './starmap-gallery.js';
 import { openQQSharePage } from './qq-share-bridge.js';
 import { imageSourceLabel, installedImageSourceOptions } from './image-sources.js';
 import { addMarks, cancelDisabledCleanup, clearMarks, clearsReceiptAfterDelete, collectTrackedMarks, excludeMarkedImage, forgetCleanup, groupMarkedDestinations, markedDestination, markedDispatches, marksFor, pinMarkedRoutes, planMarkedBatch, readyForCleanup, rememberSentForCleanup, removeTrackedRule, roleDistributionTarget, trackRole } from './marked-queues.js';
@@ -456,7 +456,7 @@ export async function mount() {
     let queueTimer;
     let archiveTimer;
     let archiveRevision = 0;
-    let renderedStarMapChat;
+    let renderedStarMapContext;
 
     let updatingPending = false;
 
@@ -471,8 +471,9 @@ export async function mount() {
         const published = intake?.state().images ?? [];
         state.images = mergeImages(mergeImages(legacyImages, archiveImages).images, published).images;
         const options = new Map(sourceOptions);
-        for (const image of [...archiveImages, ...published]) if (image.sourceLabel) options.set(image.source, image.sourceLabel);
-        for (const folder of intake?.state().folders ?? []) options.set(folder.source, folder.sourceLabel);
+        if (starMapStatus?.available) options.set('starmap', imageSourceLabel('starmap'));
+        for (const image of [...archiveImages, ...published]) if (image.sourceLabel) options.set(image.source, imageSourceLabel(image.source, image.sourceLabel));
+        for (const folder of intake?.state().folders ?? []) options.set(folder.source, imageSourceLabel(folder.source, folder.sourceLabel));
         setOptions(refs.source, [['all', '全部图片'], ...options], refs.source.value);
         setOptions(markedFields.source, [['all', '全部来源'], ...options], markedFields.source.value);
     }
@@ -526,9 +527,9 @@ export async function mount() {
         let status;
         const pictures = await starmapChatGallery({ context, onRead: result => { status = result; } });
         const latest = globalThis.SillyTavern.getContext();
-        if (revision !== archiveRevision || chat !== starMapChatIdentity(latest)) return;
-        const sameChat = renderedStarMapChat === chat;
-        renderedStarMapChat = chat;
+        if (revision !== archiveRevision || !isSameStarMapChat(context, latest)) return;
+        const sameChat = isSameStarMapChat(renderedStarMapContext, context);
+        renderedStarMapContext = context;
         starMapStatus = status;
         if (!status.available && sameChat) return;
         const role = context.groupId ? String(context.groupId) : currentChatRole();
@@ -537,7 +538,7 @@ export async function mount() {
             if (selected.source === 'starmap' && !available.has(src)) state.selected.delete(src);
         }
         archiveImages = pictures.map(image => ({ ...image, role: role || roleName(image.folder, 'starmap'),
-            source: 'starmap', sourceLabel: sourceOptions.find(([id]) => id === 'starmap')?.[1] ?? '星航仪', kind: 'generated', chatId }));
+            source: 'starmap', sourceLabel: imageSourceLabel('starmap'), kind: 'generated', chatId }));
         redrawIntake();
 
         const recorded = archiveImages;
@@ -2071,8 +2072,9 @@ export async function mount() {
         const visibleTargets = availableMarkedTargets();
         const routes = byRole ? groupMarkedDestinations(visibleTargets, queue?.images ?? []) : null;
         const rules = (queue?.rules ?? []).map(rule => {
-            const title = `${rule.role || '全部角色'} · ${rule.source === 'all' ? '全部来源' : (state.images.find(image => image.source === rule.source)?.sourceLabel
-                ?? imageSourceLabel(isStarMapSource(rule.source) ? 'starmap' : rule.source))}`;
+            const labelText = rule.source === 'all' ? '全部来源' : imageSourceLabel(rule.source,
+                state.images.find(image => image.source === rule.source)?.sourceLabel);
+            const title = (rule.role || '全部角色') + ' · ' + labelText;
             const row = make('li');
             const controls = make('div', 'bd-marked-rule-controls');
             const label = make('label', 'bd-muted');

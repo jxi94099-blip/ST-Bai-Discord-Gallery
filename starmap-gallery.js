@@ -8,6 +8,11 @@ export function starMapChatIdentity(context) {
     return context.getCurrentChatId?.() ?? context.chatId ?? context.chat;
 }
 
+export function isSameStarMapChat(first, second) {
+    return Boolean(first && second && first.characterId === second.characterId && first.groupId === second.groupId
+        && starMapChatIdentity(first) === starMapChatIdentity(second));
+}
+
 export function starMapReadNotice(status) {
     if (!status?.available) return '星港画廊接口尚未读取到。请确认启用了星港 3.0.0，或先打开旧星航仪的「本存档画廊」。';
     if (!status.local) return '当前存档没有可收录的酒馆原图。请在星绘的「本存档画廊」确认这张图已保存到酒馆。';

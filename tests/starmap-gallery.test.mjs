@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { galleryImagePath } from '../browser-delivery.js';
-import { isStarPortNotice, starMapChatIdentity, starMapReadNotice, starmapChatGallery } from '../starmap-gallery.js';
+import { isSameStarMapChat, isStarPortNotice, starMapChatIdentity, starMapReadNotice, starmapChatGallery } from '../starmap-gallery.js';
 
 const image = index => `user/images/角色/illust_20261205_101402_${index}.png`;
 
@@ -106,4 +106,11 @@ test('uses the image URL when a bridge record has an unusable src and reports a 
     });
     assert.match(starMapReadNotice(status), /接口尚未读取到/);
     assert.match(starMapReadNotice({ available: true, local: 0 }), /没有可收录/);
+});
+
+test('identical archive names on different roles or groups are distinct', () => {
+    const chat = { chatId: 'story', characterId: 1 };
+    assert.equal(isSameStarMapChat(chat, { ...chat }), true);
+    assert.equal(isSameStarMapChat(chat, { ...chat, characterId: 2 }), false);
+    assert.equal(isSameStarMapChat({ chatId: 'story', groupId: 'a' }, { chatId: 'story', groupId: 'b' }), false);
 });
