@@ -97,23 +97,23 @@ footer { display: flex; gap: 14px; flex-wrap: wrap; padding: 9px 4px; font-size:
     </section>
 
     <section aria-labelledby="discord-title">
-        <h2 id="discord-title">2. 在 Discord 建频道和帖子</h2>
+        <h2 id="discord-title">2. 在 Discord 准备论坛频道和 Webhook</h2>
         <ol>
             <li><strong>先建论坛频道。</strong> 在服务器的频道列表点「＋」，频道类型选<strong>「论坛」</strong>，起个名字后点「创建频道」。如果已经有论坛频道，直接用那个。找不到「论坛」选项时，由管理员在「服务器设置」里启用社区。</li>
-            <li><strong>进论坛频道建帖子。</strong> 打开刚建好的论坛频道，点<strong>「新建帖子」</strong>，写好标题和首楼并发布。然后打开这个帖子，在帖子菜单里点「复制链接」。</li>
-            <li><strong>回论坛频道建 Webhook。</strong> 点<strong>论坛频道</strong>旁的齿轮，进入<strong>编辑频道 → 整合 → Webhook</strong>。点「新建 Webhook」，确认选的是这个论坛频道，再点「复制 Webhook URL」。同频道里的多个帖子可以共用它。</li>
+            <li><strong>在论坛频道创建 Webhook。</strong> 点<strong>论坛频道</strong>旁的齿轮，进入<strong>编辑频道 → 整合 → Webhook</strong>。点「新建 Webhook」，确认选的是这个论坛频道，再点「复制 Webhook URL」。同频道里的多个帖子可以共用它。</li>
         </ol>
         <p class="requirement">看不到「新建 Webhook」时，请让社区管理员创建，或请管理员给你该频道的「管理 Webhook」权限。Webhook 链接只填进插件，避免发到公开群聊。</p>
         <p class="references"><a href="https://support.discord.com/hc/en-us/articles/6208479917079-Forum-Channels-FAQ">Discord 论坛频道说明</a> · <a href="https://support.discord.com/hc/en-us/articles/228383668-Intro-to-Webhooks">Webhook 说明</a></p>
     </section>
 
     <section aria-labelledby="delivery-title">
-        <h2 id="delivery-title">3. 回酒馆发第一张图</h2>
+        <h2 id="delivery-title">3. 在图库投递选图，新建帖子</h2>
         <ol>
-            <li>打开 <strong>图库投递 → 添加帖子</strong>，分别粘贴帖子链接和 Webhook 链接，填个好认的备注并保存。</li>
-            <li>先选一张图，点<strong>「上传未上传过的」</strong>，确认后去 Discord 帖子的回复区看结果。</li>
+            <li>打开 <strong>图库投递 → 管理 Webhook</strong>，粘贴刚复制的 Webhook 链接，点「保存 Webhook」。</li>
+            <li><strong>先在图库勾选图片，再点「新建帖子」。</strong> 选择刚保存的 Webhook，填好标题，在「首楼图片」确认要放几张，最多 10 张。</li>
+            <li>点<strong>「创建并加入目标」</strong>。插件会在 Discord 创建帖子，把选好的图片放到首楼，并自动把新帖加入「目标帖子」。之后可以继续往这个帖子的回复区发图。</li>
         </ol>
-        <p>想发到新帖子，可以先在「管理 Webhook」保存链接，再点「新建帖子」。</p>
+        <p class="requirement"><strong>已经有帖子？</strong> 从 Discord 复制那个帖子的链接，在图库投递点「添加帖子」，填链接并选择同一论坛频道的 Webhook。再选图，点「上传未上传过的」。</p>
         <p class="references">浏览器连不上 Discord 时，可以请云酒馆管理员安装 VPS 服务端，再在「发送网络」里选「经 VPS 发送」。 <a href="https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery#vps">VPS 安装说明</a></p>
     </section>
 
