@@ -1,6 +1,6 @@
 import { connectBrowserDelivery, galleryImagePath, galleryThemeKey, maxShareImages, unboundWebhook } from './browser-delivery.js';
 import { attachedRole, explicitRoleTarget, galleryRoles, gallerySource, isBaiFolder, matchingRole, matchingRoleTarget, matchingTarget, roleName } from './role-routing.js';
-import { starmapChatGallery } from './starmap-gallery.js';
+import { isStarPortNotice, starMapImageEvent, starmapChatGallery } from './starmap-gallery.js';
 import { openQQSharePage } from './qq-share-bridge.js';
 import { imageSourceLabel, installedImageSourceOptions } from './image-sources.js';
 import { addMarks, cancelDisabledCleanup, clearMarks, clearsReceiptAfterDelete, collectTrackedMarks, excludeMarkedImage, forgetCleanup, groupMarkedDestinations, markedDestination, markedDispatches, markedScanScope, marksFor, pinMarkedRoutes, planMarkedBatch, readyForCleanup, rememberSentForCleanup, removeTrackedRule, roleDistributionTarget, trackRole } from './marked-queues.js';
@@ -457,6 +457,8 @@ export async function mount() {
     let delivery;
     let deliveryConnection;
     let settingsRequest;
+    let starMapTimer;
+    let starMapRevision = 0;
     let backgroundQueue;
     let previewImages = [];
     let previewIndex = -1;
@@ -989,6 +991,7 @@ export async function mount() {
     async function refresh({ followChat = false, settingsOnly = false } = {}) {
         if (state.loading || state.sending || state.checking || state.queueBusy) return;
         const initialRole = refs.folders.value;
+        const archiveAtStart = starMapRevision;
         state.loading = true;
         for (const action of ['refresh', 'add', 'edit', 'webhooks', 'import', 'new-post', 'sync', 'network']) actions[action].disabled = true;
         renderGallery();
@@ -1019,7 +1022,9 @@ export async function mount() {
         }
         if (gallery.status === 'fulfilled' && gallery.value) {
             const { images, failed } = gallery.value;
-            state.images = images;
+            state.images = archiveAtStart === starMapRevision ? images : [
+                ...images.filter(image => image.source !== 'starmap'), ...state.images.filter(image => image.source === 'starmap'),
+            ];
             state.galleryIssue = failed ? `${failed} 个目录读取失败` : '';
             const chatRole = followChat && refs.folders.value === initialRole ? currentChatRole() : '';
             const previousRole = refs.folders.value;
@@ -1031,7 +1036,7 @@ export async function mount() {
             }
             if (chatRole) preferred = currentRole ? null : '';
             if (!failed) {
-                const available = new Set(images.map(image => image.src));
+                const available = new Set(state.images.map(image => image.src));
                 for (const key of state.selected.keys()) if (!available.has(key)) state.selected.delete(key);
             }
         } else if (gallery.status === 'rejected') {
@@ -2351,6 +2356,43 @@ export async function mount() {
         dialogs.marked.close('send');
         void processMarkedQueues(false, target);
     });
+
+    async function refreshStarMap() {
+        const revision = ++starMapRevision;
+        const context = globalThis.SillyTavern.getContext();
+        const chat = context.getCurrentChatId?.() ?? context.chatId ?? context.chat;
+        let readable = false;
+        const pictures = await starmapChatGallery({ context, onRead: () => { readable = true; } });
+        const latest = globalThis.SillyTavern.getContext();
+        if (!readable || revision !== starMapRevision || chat !== (latest.getCurrentChatId?.() ?? latest.chatId ?? latest.chat)) return;
+        const role = context.groupId ? String(context.groupId) : currentChatRole();
+        const available = new Set(pictures.map(image => image.src));
+        for (const [src, selected] of state.selected) {
+            if (selected.source === 'starmap' && !available.has(src)) state.selected.delete(src);
+        }
+        state.images = [
+            ...state.images.filter(image => image.source !== 'starmap'),
+            ...pictures.map(image => ({ ...image, source: 'starmap', role: role || roleName(image.folder, 'starmap') })),
+        ];
+        if (main.open && !state.loading) {
+            updateRoleOptions();
+            renderGallery();
+            renderSelection();
+        } else if (!main.open) void processMarkedQueues(false);
+    }
+
+    function scheduleStarMapRefresh() {
+        if (typeof globalThis.STStarMap?.getChatGalleryImages !== 'function') return;
+        clearTimeout(starMapTimer);
+        starMapTimer = setTimeout(() => void refreshStarMap().catch(error => showMessage(refs.notice, niceError(error), 'warning')), 300);
+    }
+
+    window.addEventListener(starMapImageEvent, event => { if (isStarPortNotice(event.detail)) scheduleStarMapRefresh(); });
+    const { eventSource, eventTypes } = globalThis.SillyTavern.getContext();
+    for (const name of ['CHAT_CHANGED', 'MESSAGE_SWIPED', 'IMAGE_SWIPED']) {
+        if (eventTypes?.[name]) eventSource?.on(eventTypes[name], scheduleStarMapRefresh);
+    }
+
     setInterval(() => void processMarkedQueues(true), 30_000);
     refs.source.addEventListener('change', () => {
         showMessage(refs.galleryNotice);

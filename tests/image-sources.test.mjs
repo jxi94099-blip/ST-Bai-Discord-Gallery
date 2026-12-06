@@ -13,3 +13,8 @@ test('only shows supported image sources installed for this account or shared gl
         ['bai', '柏宝绘'], ['starmap', '星航仪'],
     ]);
 });
+
+test('offers StarPaint under the existing StarMap source ID', () => {
+    const starPort = { type: 'global', name: 'third-party/ST-Starport-main' };
+    assert.deepEqual(installedImageSourceOptions([starPort]), [['starmap', '星港 · 星绘']]);
+});

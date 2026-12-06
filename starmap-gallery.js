@@ -2,6 +2,9 @@ import { galleryImagePath } from './browser-delivery.js';
 
 // The compiled StarMap 2.9.8 archive gallery imports this read-only function.
 const starMapModule = '/dist/chunk-index-BDQ4Xh2f.js';
+export const starMapImageEvent = 'universal-gallery:generated';
+export const isStarPortNotice = detail => detail?.version === 1 && detail.sourceId === 'starmap-illust'
+    && Array.isArray(detail.images) && detail.images.some(image => image?.kind === 'generated-output');
 
 async function readInstalledGallery(resources = globalThis.performance?.getEntriesByType('resource') ?? []) {
     const origin = globalThis.location?.origin;
@@ -34,16 +37,33 @@ function localReference(source) {
 
 export async function starmapChatGallery({
     context,
+    onRead,
+    bridge = globalThis.STStarMap,
     readGallery = readInstalledGallery,
     renderedGallery = () => globalThis.document?.querySelectorAll('.stm-gallery-grid .stm-gallery-thumb > img') ?? [],
 }) {
-    const readIllustrations = await readGallery().catch(() => null);
-    // Older or unverified bundles can still provide their own rendered archive list.
-    const sources = readIllustrations
-        ? [...(context.chat ?? [])].reverse().flatMap(message => readIllustrations(message).map(item => item.imageUrl))
-        : Array.from(renderedGallery(), image => image.getAttribute('src'));
+
+    let sources;
+    if (typeof bridge?.getChatGalleryImages === 'function') {
+        // StarPort publishes the active archive and returns an empty array when it has no pictures.
+        try {
+            const archive = await bridge.getChatGalleryImages();
+            if (Array.isArray(archive)) sources = [...archive].reverse().map(item => item?.src || item?.imageUrl);
+        } catch { /* Fall back to the older StarMap exports. */ }
+    }
+    if (!sources) {
+        const readIllustrations = await readGallery().catch(() => null);
+        const rendered = readIllustrations ? [] : Array.from(renderedGallery());
+        if (readIllustrations || rendered.length) {
+            sources = readIllustrations
+                ? [...(context.chat ?? [])].reverse().flatMap(message => readIllustrations(message).map(item => item.imageUrl))
+                : rendered.map(image => image.getAttribute('src'));
+        }
+    }
+    if (sources) onRead?.();
+
     const images = new Map();
-    for (const source of sources) {
+    for (const source of sources ?? []) {
         const reference = localReference(source);
         if (reference) images.set(reference.src, reference);
     }
