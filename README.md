@@ -1,5 +1,7 @@
 # 图库投递
 
+[打开新手图文教程](https://jxi94099-blip.github.io/ST-Bai-Discord-Gallery/guide/)
+
 把柏宝绘、星绘和其他生图扩展保存的图片发到 Discord 论坛帖子的回复区。可以手动选择帖子，也可以按角色自动分发。
 
 

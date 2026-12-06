@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="从安装图库投递、创建 Discord Webhook，到把第一张图发进论坛帖子。">
+<title>图库投递 · 新手教程</title>
+<style>
+:root {
+    color-scheme: light;
+    --page: #f6f5fb;
+    --surface: #fff;
+    --text: #242238;
+    --muted: #54516b;
+    --accent: #523888;
+    --accent-hover: #3d276c;
+    --tint: #f0ebfa;
+    --line: #ddd6ed;
+    font: 16px/1.65 system-ui, "Microsoft YaHei UI", sans-serif;
+    background: var(--page);
+    color: var(--text);
+}
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; }
+a { color: var(--accent); text-underline-offset: .18em; }
+a:hover { color: var(--accent-hover); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+main { width: min(100% - 32px, 780px); margin-inline: auto; padding-block: clamp(26px, 7vw, 68px) 48px; }
+header { padding: 0 clamp(2px, 3vw, 24px) 23px; }
+h1, h2 { margin: 0; color: var(--text); line-height: 1.2; }
+h1 { font-size: clamp(34px, 8vw, 58px); letter-spacing: -.04em; }
+h2 { font-size: clamp(21px, 4vw, 27px); }
+p { margin: .65rem 0 0; }
+.lead { font-size: clamp(16px, 3vw, 19px); color: var(--muted); max-width: 34em; }
+section {
+    padding: clamp(17px, 4vw, 29px);
+    margin-block: 14px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+}
+ol, ul { padding-inline-start: 1.45em; margin: .7rem 0 0; }
+li + li { margin-top: .5rem; }
+.requirement { background: var(--tint); padding: 10px 13px; border-radius: 9px; }
+.install {
+    display: grid;
+    gap: 9px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    margin-top: .75rem;
+}
+.install a {
+    color: var(--text);
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: var(--page);
+    overflow-wrap: anywhere;
+    line-height: 1.4;
+}
+.install a:hover { color: var(--accent); }
+.install code { font: 500 .82rem/1.35 ui-monospace, Consolas, monospace; }
+button {
+    min-height: 44px;
+    padding: 8px 16px;
+    border: 0;
+    border-radius: 9px;
+    background: var(--accent);
+    color: white;
+    font: 650 .9rem/1.5 system-ui, "Microsoft YaHei UI", sans-serif;
+    cursor: pointer;
+}
+button:hover { background: var(--accent-hover); }
+[hidden] { display: none !important; }
+#copy-result:not(:empty) { color: var(--muted); font-size: .86rem; }
+.references { color: var(--muted); font-size: .9rem; }
+footer { display: flex; gap: 14px; flex-wrap: wrap; padding: 9px 4px; font-size: .88rem; }
+@media (max-width: 504px) { .install { grid-template-columns: minmax(0, 1fr); } }
+</style>
+</head>
+<body>
+<main>
+    <header>
+        <h1>图库投递新手教程</h1>
+        <p class="lead">把酒馆里的生图发到 Discord 论坛帖子的回复区，也可以在图库里直接新建帖子。</p>
+    </header>
+
+    <section aria-labelledby="install-title">
+        <h2 id="install-title">1. 在酒馆安装</h2>
+        <p>打开 <strong>扩展 → 安装扩展</strong>，粘贴仓库地址，点「安装」。</p>
+        <div class="install">
+            <a id="install-url" href="https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery"><code>https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery</code></a>
+            <button type="button" id="copy-url" hidden>复制安装地址</button>
+        </div>
+        <div id="copy-result" role="status"></div>
+        <p>安装后刷新酒馆，点聊天框旁的 <strong>魔法棒 → 图库投递</strong>。已经装过的，在扩展列表里点「更新」即可。</p>
+    </section>
+
+    <section aria-labelledby="discord-title">
+        <h2 id="discord-title">2. 在 Discord 复制两个链接</h2>
+        <ol>
+            <li><strong>Webhook 链接。</strong> 找到目标帖子所在的<b>论坛频道</b>，点频道旁的齿轮，进入<strong>编辑频道 → 整合 → Webhook</strong>。点「新建 Webhook」，确认它选的是这个论坛频道，再点「复制 Webhook URL」。</li>
+            <li><strong>帖子链接。</strong> 打开你想收图的帖子，在帖子菜单里点「复制链接」。同一个论坛频道里的多个帖子可以共用一个 Webhook。</li>
+        </ol>
+        <p class="requirement">看不到「新建 Webhook」时，请让社区管理员创建，或请管理员给你该频道的「管理 Webhook」权限。Webhook 链接只填进插件，避免发到公开群聊。</p>
+        <p class="references">还没有论坛频道的服务器，可以在「服务器设置」启用社区后创建。 <a href="https://support.discord.com/hc/en-us/articles/6208479917079-Forum-Channels-FAQ">Discord 论坛频道说明</a> · <a href="https://support.discord.com/hc/en-us/articles/228383668-Intro-to-Webhooks">Webhook 说明</a></p>
+    </section>
+
+    <section aria-labelledby="delivery-title">
+        <h2 id="delivery-title">3. 回酒馆发第一张图</h2>
+        <ol>
+            <li>打开 <strong>图库投递 → 添加帖子</strong>，分别粘贴帖子链接和 Webhook 链接，填个好认的备注并保存。</li>
+            <li>先选一张图，点<strong>「上传未上传过的」</strong>，确认后去 Discord 帖子的回复区看结果。</li>
+        </ol>
+        <p>想发到新帖子，可以先在「管理 Webhook」保存链接，再点「新建帖子」。</p>
+        <p class="references">浏览器连不上 Discord 时，可以请云酒馆管理员安装 VPS 服务端，再在「发送网络」里选「经 VPS 发送」。 <a href="https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery#vps">VPS 安装说明</a></p>
+    </section>
+
+    <section aria-labelledby="features-title">
+        <h2 id="features-title">图库投递还能做什么</h2>
+        <ul>
+            <li><strong>收图和筛选。</strong> 支持柏宝绘、星绘和其他已接入的生图插件。可以按来源或角色筛选、多选、全选和预览。</li>
+            <li><strong>批量发图。</strong> 逐张发送，或合并在一条回复里，每条最多 10 张。也可以跳过当前帖子已发过的图。</li>
+            <li><strong>去生图参数。</strong> 发送时可以清理提示词、画师串等生图信息，保留原图画质。</li>
+            <li><strong>自动发图。</strong> 给角色分配帖子，按规则满 10 张自动发。启用 VPS 后台队列后，关掉酒馆页面也能按规则处理。</li>
+            <li><strong>跨设备同步。</strong> 同一个酒馆账号可以在手机、平板和电脑之间同步帖子、Webhook 和规则。</li>
+        </ul>
+    </section>
+
+    <footer>
+        <a href="https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery">图库投递 GitHub 仓库</a>
+        <a href="https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/releases">版本和下载包</a>
+    </footer>
+</main>
+<script>
+const copyButton = document.getElementById('copy-url');
+const installLink = document.getElementById('install-url');
+const copyResult = document.getElementById('copy-result');
+
+if (navigator.clipboard?.writeText) {
+    copyButton.hidden = false;
+    copyButton.addEventListener('click', async () => {
+        try {
+            await navigator.clipboard.writeText(installLink.href);
+            copyResult.textContent = '已复制，回酒馆粘贴即可。';
+        } catch {
+            const range = document.createRange();
+            range.selectNodeContents(installLink);
+            const selection = window.getSelection();
+            selection?.removeAllRanges();
+            selection?.addRange(range);
+            copyResult.textContent = '请手动复制选中的安装地址。';
+        }
+    });
+}
+</script>
+</body>
+</html>
