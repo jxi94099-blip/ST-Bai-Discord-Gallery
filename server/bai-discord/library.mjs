@@ -2,7 +2,7 @@ import { watch } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join, relative, sep } from 'node:path';
-import { imagePath, isStarMapSource, mergeImages, normalizeImage, normalizedFolder } from './intake.mjs';
+import { imagePath, imageReference, isStarMapSource, mergeImages, normalizeImage, normalizedFolder } from './intake.mjs';
 import {
     collectTrackedMarks, clearsReceiptAfterDelete, forgetCleanup, markedDispatches, pinMarkedRoutes,
     readyForCleanup, rememberSentForCleanup, roleDistributionTarget,
@@ -12,12 +12,14 @@ const localOrigin = 'http://gallery.internal';
 const idOf = user => createHash('sha256').update(user.directories.root).digest('hex');
 const limit = 10;
 
-export function createLibrary({ storageDirectory, active, validateFile, deliver, failure, onError = () => {} }) {
+export function createLibrary({ storageDirectory, active, database, validateFile, deliver, failure, onError = () => {} }) {
     const directory = join(storageDirectory, 'library');
     const watches = new Map();
     const timers = new Map();
     const subscribers = new Map();
     const running = new Map();
+    const trackedByAccount = new Map();
+    let closed = false;
     const empty = user => ({
         user: { directories: { root: user.directories.root, userImages: user.directories.userImages },
             profile: { handle: user.profile?.handle } },
@@ -27,11 +29,27 @@ export function createLibrary({ storageDirectory, active, validateFile, deliver,
     const file = user => join(directory, idOf(user) + '.json');
 
     async function load(user) {
-        try { return JSON.parse(await readFile(file(user), 'utf8')); }
+        const key = idOf(user);
+        const readDatabase = () => database?.readLibrary(key, path => imageReference(path, localOrigin));
+        const current = readDatabase();
+        if (current) return current;
+        try {
+            const previous = JSON.parse(await readFile(file(user), 'utf8'));
+            const migrated = readDatabase();
+            if (migrated) return migrated;
+            database?.storeLibrary(key, previous);
+            return previous;
+        }
         catch (error) { if (error.code === 'ENOENT') return empty(user); throw error; }
     }
 
     async function save(state, notify = true) {
+        if (database) database.storeLibrary(idOf(state.user), state);
+        else await saveLegacy(state);
+        if (notify) for (const send of subscribers.get(idOf(state.user)) ?? []) send(state.revision);
+    }
+
+    async function saveLegacy(state) {
         await mkdir(directory, { recursive: true, mode: 0o700 });
         const destination = file(state.user);
         const temp = destination + '.' + randomUUID();
@@ -39,7 +57,13 @@ export function createLibrary({ storageDirectory, active, validateFile, deliver,
             await writeFile(temp, JSON.stringify(state), { flag: 'wx', mode: 0o600 });
             await rename(temp, destination);
         } finally { await rm(temp, { force: true }).catch(() => {}); }
-        if (notify) for (const send of subscribers.get(idOf(state.user)) ?? []) send(state.revision);
+    }
+
+    async function deliverySettings(user) {
+        const current = database?.readDelivery(idOf(user));
+        if (current) return current;
+        const { targets, webhooks } = await load(user);
+        return { targets, webhooks };
     }
 
     function view(state) {
@@ -266,8 +290,18 @@ export function createLibrary({ storageDirectory, active, validateFile, deliver,
         const archivePaths = new Set(state.images.filter(image => image.source === "starmap").map(image => image.src));
         let changed = false;
         const commit = async () => { state.revision++; state.queueRevision++; await save(state); };
-        const generated = state.images.filter(image => image.kind !== 'manual' && image.source !== 'starmap-illust');
-        for (const queue of state.queues) if (queue.enabled && collectTrackedMarks(queue, generated, excluded)) changed = true;
+        const key = idOf(state.user);
+        const previous = trackedByAccount.get(key);
+        const tracked = new Map();
+        const generated = state.images.filter(image => {
+            if (image.kind === 'manual' || image.source === 'starmap-illust') return false;
+            const signature = JSON.stringify([image.source, image.role]);
+            tracked.set(image.src, signature);
+            return previous?.queueRevision !== state.queueRevision || previous.images.get(image.src) !== signature;
+        });
+        if (generated.length) {
+            for (const queue of state.queues) if (queue.enabled && collectTrackedMarks(queue, generated, excluded)) changed = true;
+        }
         if (changed) await commit();
         const activeQueues = state.queues.filter(queue => queue.enabled);
         for (const { queue, target, routePaths } of markedDispatches(activeQueues, processor.targets)) {
@@ -304,9 +338,11 @@ export function createLibrary({ storageDirectory, active, validateFile, deliver,
         for (const { target, queue } of markedDispatches(activeQueues, processor.targets)) {
             await cleanConfirmed(state, target, queue, processor);
         }
+        trackedByAccount.set(key, { queueRevision: state.queueRevision, images: tracked });
     }
 
     function schedule(user, checkFolders = false, attempt = 0) {
+        if (closed) return;
         const id = idOf(user);
         const current = timers.get(id);
         if (current) clearTimeout(current.timer);
@@ -352,12 +388,22 @@ export function createLibrary({ storageDirectory, active, validateFile, deliver,
 
     async function start() {
         const names = await readdir(directory).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+        const restored = new Set();
+        for (const user of database?.libraryUsers() ?? []) {
+            try {
+                const state = await load(user);
+                await bind(state);
+                schedule(user, true);
+                restored.add(idOf(user));
+            } catch { onError(); }
+        }
         for (const name of names) {
             if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
             try {
                 const state = JSON.parse(await readFile(join(directory, name), 'utf8'));
                 if (!state.user?.directories || file(state.user) !== join(directory, name)) continue;
-                await bind(state);
+                if (restored.has(idOf(state.user))) continue;
+                await bind(await load(state.user));
                 schedule(state.user, true);
             } catch { onError(); }
         }
@@ -379,11 +425,12 @@ export function createLibrary({ storageDirectory, active, validateFile, deliver,
     }
 
     async function close() {
+        closed = true;
         for (const { timer } of timers.values()) clearTimeout(timer);
         timers.clear();
         for (const entries of watches.values()) for (const watcher of entries) watcher.close();
         watches.clear();
         await Promise.allSettled(running.values());
     }
-    return { add, removeMissing, replaceArchive, setFolder, syncRuntime, load, view, refresh, subscribe, start, close, schedule };
+    return { add, removeMissing, replaceArchive, setFolder, syncRuntime, load, deliverySettings, view, refresh, subscribe, start, close, schedule };
 }

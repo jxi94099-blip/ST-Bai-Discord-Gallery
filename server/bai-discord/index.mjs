@@ -7,12 +7,13 @@ import { stripGenerationMetadata } from './image-metadata.mjs';
 import { stripStealthPng } from './stealth-png.mjs';
 import nacl from './tweetnacl.cjs';
 import { createLibrary } from './library.mjs';
+import { openGalleryDatabase, jsonReceipts } from './gallery-database.mjs';
 import { imagePath } from './intake.mjs';
 import { createReceiptInventory } from './receipt-inventory.mjs';
 
 export const info = {
     id: 'bai-discord',
-    version: '2.10.1',
+    version: '2.11.0',
     name: '图库投递',
     description: '将图库中选中的图片发到指定的 Discord 帖子。',
 };
@@ -228,7 +229,7 @@ async function prepareImage(userImages, reference, stripMetadata, options) {
     return { ...image, bytes: attachment, rawBytes: image.bytes, cleanBytes, fileName };
 }
 
-async function inspectRelayImages({ request }) {
+async function inspectRelayImages({ request }, receiptInventory) {
     const { images, stripMetadata } = request.body ?? {};
     const limit = stripMetadata === false ? 30 : maxAttachments;
     if (!Array.isArray(images) || !images.length || images.length > limit) {
@@ -236,6 +237,10 @@ async function inspectRelayImages({ request }) {
     }
     async function inspect(reference) {
         try {
+            if (stripMetadata === false) {
+                const { values: [rawHash, hash = rawHash], size } = await receiptInventory.inspect(request.user, reference);
+                return { hash, rawHash, size };
+            }
             const { bytes, rawBytes, cleanBytes } = await prepareImage(request.user.directories.userImages, reference, stripMetadata !== false);
             const hash = createHash('sha256').update(cleanBytes).digest('hex');
             const rawHash = cleanBytes === rawBytes ? hash : createHash('sha256').update(rawBytes).digest('hex');
@@ -335,14 +340,22 @@ export async function init(router, {
     storageDirectory = fileURLToPath(new URL('./data/', import.meta.url)),
 } = {}) {
 
+    const database = await openGalleryDatabase(storageDirectory);
+    async function accountLedger(profile, lane, file, legacyState) {
+        const original = async () => (legacyState ?? await loadState(file)).receipts;
+        if (database) return database.ledger(profile, lane, original);
+        return jsonReceipts(await original(), receipts => saveState(file, legacyState ?? { receipts }));
+    }
     const receiptInventory = createReceiptInventory({
+        database,
         isDirectoryName: name => safeName(name) && name !== previewFolder,
         isImageName: name => Object.hasOwn(imageTypes, extname(name).toLowerCase()),
         failure: (status, message, code) => new RequestError(status, message, code),
         async imageHashes(root, file, allowInvalid) {
             const { rawBytes, cleanBytes, invalid } = await prepareImage(root, file, false, { inventory: allowInvalid });
             const rawHash = createHash('sha256').update(rawBytes).digest('hex');
-            const values = cleanBytes === rawBytes ? [rawHash] : [rawHash, createHash('sha256').update(cleanBytes).digest('hex')];
+            const cleanHash = cleanBytes === rawBytes ? rawHash : createHash('sha256').update(cleanBytes).digest('hex');
+            const values = rawHash === cleanHash ? [rawHash] : [rawHash, cleanHash];
             return { values, invalid };
         },
     });
@@ -368,7 +381,10 @@ export async function init(router, {
             if (writes) active.add(profile);
             try {
                 const state = stateless ? null : await loadState(file);
-                const result = await action({ request, state, save: () => saveState(file, state) });
+                const result = await action({
+                    request, state, save: () => saveState(file, state),
+                    legacyLedger: () => accountLedger(profile, 0, file, state),
+                });
                 return response.json(result);
             } catch (error) {
                 if (error instanceof RequestError) return response.status(error.status).json({ error: error.message, code: error.code });
@@ -403,12 +419,12 @@ export async function init(router, {
             const ledger = await personalContext(request);
             let changed = false;
             for (const [id, incoming] of Object.entries(body.receipts).slice(-2500)) {
-                if (!receiptIdPattern.test(id) || ledger.state.receipts[id] || !incoming || typeof incoming !== 'object') continue;
+                if (!receiptIdPattern.test(id) || ledger.receipts.get(id) || !incoming || typeof incoming !== 'object') continue;
                 const messageId = typeof incoming.messageId === 'string' && idPattern.test(incoming.messageId) ? incoming.messageId : undefined;
                 const pending = incoming.pending === true || undefined;
                 const reviewed = incoming.reviewed === 'uploaded' ? 'uploaded' : undefined;
                 if (!messageId && !pending && !reviewed) continue;
-                ledger.state.receipts[id] = { messageId, pending, reviewed };
+                ledger.receipts.set(id, { messageId, pending, reviewed });
                 changed = true;
             }
             if (changed) await ledger.save();
@@ -419,15 +435,14 @@ export async function init(router, {
 
     async function personalContext(request) {
         const profile = createHash('sha256').update(request.user.directories.root).digest('hex');
-        const configuration = await library.load(request.user);
+        const configuration = await library.deliverySettings(request.user);
         const file = join(storageDirectory, 'personal-' + profile + '.json');
-        const stored = await loadState(file);
-        const state = { targets: configuration.targets, webhooks: configuration.webhooks, receipts: stored.receipts };
-        return { request, state, save: () => saveState(file, { receipts: state.receipts }) };
+        const receipts = await accountLedger(profile, 1, file);
+        return { request, state: configuration, receipts, save: receipts.save };
     }
 
     const library = createLibrary({
-        active, storageDirectory,
+        active, storageDirectory, database,
         failure: (status, message, code) => new RequestError(status, message, code),
         validateFile: (root, reference) => readGalleryImage(root, reference.folder, reference.fileName),
         async deliver(runtime) {
@@ -436,11 +451,11 @@ export async function init(router, {
             return {
                 targets: context.state.targets,
                 async receipt(target, reference) {
-                    let image;
-                    try { image = await prepareImage(request.user.directories.userImages, reference, false); }
-                    catch (error) { if (error instanceof RequestError) return { unreadable: true }; throw error; }
-                    const ids = imageReceiptIds(target.threadId, image);
-                    const records = ids.map(id => context.state.receipts[id]);
+                    let values;
+                    try { ({ values } = await receiptInventory.inspect(request.user, reference)); }
+                    catch (error) { if (error instanceof RequestError || error.code === 'ENOENT') return { unreadable: true }; throw error; }
+                    const ids = values.map(hash => target.threadId + ':' + hash);
+                    const records = ids.map(id => context.receipts.get(id));
                     return { ids, pending: records.some(item => item?.pending), uploaded: records.some(isRecordedUpload),
                         messageId: records.find(isRecordedUpload)?.messageId };
                 },
@@ -461,7 +476,7 @@ export async function init(router, {
                 async prune(ids) {
                     const inventory = new Set((await galleryHashes({ request })).hashes);
                     const stale = ids.filter(id => !inventory.has(id.split(':')[1]));
-                    for (const id of stale) delete context.state.receipts[id];
+                    for (const id of stale) context.receipts.delete(id);
                     if (stale.length) await context.save();
                 },
             };
@@ -476,7 +491,7 @@ export async function init(router, {
     route('post', '/library/intake', ({ request }) => library.add(request.user, request.body), true);
     route('post', '/library/folder', ({ request }) => library.setFolder(request.user, request.body?.action, request.body?.folder), true);
     route('post', '/library/runtime', setLibraryRuntime, true);
-    route('get', '/personal/receipts', async ({ request }) => (await personalContext(request)).state.receipts, true);
+    route('get', '/personal/receipts', async ({ request }) => Object.fromEntries((await personalContext(request)).receipts.entries()), true);
     route('post', '/personal/send', async ({ request }) => sendOne(await personalContext(request)), true);
     route('post', '/personal/send-batch', async ({ request }) => sendBatch(await personalContext(request)), true);
     router.get('/library/events', (request, response) => {
@@ -502,7 +517,7 @@ export async function init(router, {
         }
     }, true);
     route('post', '/relay', context => relayWebhook(context, fetchDiscord), true);
-    route('post', '/relay/inspect', inspectRelayImages, true);
+    route('post', '/relay/inspect', context => inspectRelayImages(context, receiptInventory), true, false);
 
     route('get', '/relay/gallery-hashes', galleryHashes, true);
     route('get', '/relay/gallery-inventory', ({ request }) => receiptInventory.status(request.user, true), true);
@@ -511,8 +526,8 @@ export async function init(router, {
         if (!['browser', 'managed', 'personal'].includes(lane)) throw new RequestError(400, '发送网络无效。');
         let receipts;
         if (lane !== 'browser') {
-            const { state } = lane === 'managed' ? await managedContext(request) : await personalContext(request);
-            receipts = new Map(Object.entries(state.receipts)
+            const context = lane === 'managed' ? await managedContext(request) : await personalContext(request);
+            receipts = new Map(context.receipts.entries()
                 .filter(([id, receipt]) => receiptIdPattern.test(id) && (isRecordedUpload(receipt) || (receipt?.reviewed === 'new' && !receipt.pending)))
                 .map(([id, receipt]) => [id, JSON.stringify(receipt)]));
         }
@@ -592,9 +607,8 @@ export async function init(router, {
         const state = await managedSettings(request);
         const profile = createHash('sha256').update(request.user.directories.root).digest('hex');
         const file = join(storageDirectory, `managed-${profile}.json`);
-        const stored = await loadState(file);
-        state.receipts = stored.receipts;
-        return { request, state, save: () => saveState(file, { receipts: state.receipts }) };
+        const receipts = await accountLedger(profile, 2, file);
+        return { request, state, receipts, save: receipts.save };
     }
 
     route('get', '/managed/settings', async ({ request }) => {
@@ -602,30 +616,25 @@ export async function init(router, {
         return { version: 1, starmapStorage: true, stealthPng: true, targets: targets.map(({ webhookId, ...target }) => target), webhooks: [] };
     }, true);
 
-    route('post', '/managed/check', async ({ request }) => {
-        const { images, includeKeys } = request.body ?? {};
+    async function checkReceipts({ request, state, receipts }) {
+        const { images, includeKeys, pendingOnly } = request.body ?? {};
         if (!Array.isArray(images) || images.length > 40) throw new RequestError(400, '每次最多核对 40 张图片。');
-        const { state } = await managedContext(request);
         const threads = new Map(state.targets.map(target => [target.id, target.threadId]));
-        const recordedThreads = new Set(Object.keys(state.receipts).map(key => key.split(':', 1)[0]));
+        const checkThread = pendingOnly ? receipts.hasPending : receipts.hasThread;
+        const recorded = new Set([...new Set(threads.values())].filter(checkThread));
         const results = [];
         const receiptKeys = [];
         for (const reference of images) {
             const threadId = threads.get(reference?.targetId);
-            if (!threadId) {
-                results.push('unavailable');
-                receiptKeys.push([]);
-                continue;
-            }
-            let result = 'new';
+            let result = threadId ? 'new' : 'unavailable';
             let keys = [];
-            if (recordedThreads.has(threadId)) {
+            if (recorded.has(threadId)) {
                 try {
-                    const image = await prepareImage(request.user.directories.userImages, reference, false);
-                    const ids = imageReceiptIds(threadId, image);
-                    if (ids.some(id => state.receipts[id]?.pending)) result = 'pending';
-                    else {
-                        keys = ids.filter(id => isRecordedUpload(state.receipts[id]));
+                    const { values } = await receiptInventory.inspect(request.user, reference);
+                    const ids = [...new Set(values)].map(hash => threadId + ':' + hash);
+                    if (ids.some(id => receipts.get(id)?.pending)) result = 'pending';
+                    else if (!pendingOnly) {
+                        keys = ids.filter(id => isRecordedUpload(receipts.get(id)));
                         if (keys.length) result = 'sent';
                     }
                 } catch {
@@ -636,14 +645,18 @@ export async function init(router, {
             receiptKeys.push(keys);
         }
         return { results, ...(includeKeys === true && { receiptKeys }) };
-    }, true);
+    }
+
+    route('post', '/managed/check', async ({ request }) => checkReceipts(await managedContext(request)), true, false);
+    route('post', '/personal/check', async ({ request }) => checkReceipts(await personalContext(request)), true, false);
+    route('post', '/check', async context => checkReceipts({ ...context, receipts: await context.legacyLedger() }), false, false);
 
     route('post', '/managed/resolve-pending', async ({ request }) => {
         const { images, disposition } = request.body ?? {};
         if (!Array.isArray(images) || !images.length || images.length > 40 || !['uploaded', 'new'].includes(disposition)) {
             throw new RequestError(400, '请选择 1–40 张待核对的图片及核对结果。');
         }
-        const { state, save } = await managedContext(request);
+        const { state, receipts, save } = await managedContext(request);
         const threads = new Map(state.targets.map(target => [target.id, target.threadId]));
         const updated = [];
         for (const [index, reference] of images.entries()) {
@@ -656,11 +669,11 @@ export async function init(router, {
                 if (error instanceof RequestError) continue;
                 throw error;
             }
-            const ids = imageReceiptIds(thread, image).filter(id => state.receipts[id]);
-            if (!ids.some(id => state.receipts[id]?.pending)) continue;
+            const ids = imageReceiptIds(thread, image).filter(id => receipts.get(id));
+            if (!ids.some(id => receipts.get(id)?.pending)) continue;
             for (const id of ids) {
-                const { messageId } = state.receipts[id];
-                state.receipts[id] = { reviewed: disposition, ...(disposition === 'uploaded' && messageId && { messageId }) };
+                const { messageId } = receipts.get(id);
+                receipts.set(id, { reviewed: disposition, ...(disposition === 'uploaded' && messageId && { messageId }) });
             }
             if (ids.length) updated.push(index);
         }
@@ -668,48 +681,12 @@ export async function init(router, {
         return { updated };
     }, true);
 
-    route('post', '/personal/check', async ({ request }) => {
-        const { images, includeKeys } = request.body ?? {};
-        if (!Array.isArray(images) || images.length > 40) throw new RequestError(400, '每次最多核对 40 张图片。');
-        const { state } = await personalContext(request);
-        const threads = new Map(state.targets.map(target => [target.id, target.threadId]));
-        const recordedThreads = new Set(Object.keys(state.receipts).map(key => key.split(':', 1)[0]));
-        const results = [];
-        const receiptKeys = [];
-        for (const reference of images) {
-            const threadId = threads.get(reference?.targetId);
-            if (!threadId) {
-                results.push('unavailable');
-                receiptKeys.push([]);
-                continue;
-            }
-            let result = 'new';
-            let keys = [];
-            if (recordedThreads.has(threadId)) {
-                try {
-                    const image = await prepareImage(request.user.directories.userImages, reference, false);
-                    const ids = imageReceiptIds(threadId, image);
-                    if (ids.some(id => state.receipts[id]?.pending)) result = 'pending';
-                    else {
-                        keys = ids.filter(id => isRecordedUpload(state.receipts[id]));
-                        if (keys.length) result = 'sent';
-                    }
-                } catch {
-                    result = 'unreadable';
-                }
-            }
-            results.push(result);
-            receiptKeys.push(keys);
-        }
-        return { results, ...(includeKeys === true && { receiptKeys }) };
-    }, true);
-
     route('post', '/personal/resolve-pending', async ({ request }) => {
         const { images, disposition } = request.body ?? {};
         if (!Array.isArray(images) || !images.length || images.length > 40 || !['uploaded', 'new'].includes(disposition)) {
             throw new RequestError(400, '请选择 1–40 张待核对的图片及核对结果。');
         }
-        const { state, save } = await personalContext(request);
+        const { state, receipts, save } = await personalContext(request);
         const threads = new Map(state.targets.map(target => [target.id, target.threadId]));
         const updated = [];
         for (const [index, reference] of images.entries()) {
@@ -722,11 +699,11 @@ export async function init(router, {
                 if (error instanceof RequestError) continue;
                 throw error;
             }
-            const ids = imageReceiptIds(thread, image).filter(id => state.receipts[id]);
-            if (!ids.some(id => state.receipts[id]?.pending)) continue;
+            const ids = imageReceiptIds(thread, image).filter(id => receipts.get(id));
+            if (!ids.some(id => receipts.get(id)?.pending)) continue;
             for (const id of ids) {
-                const { messageId } = state.receipts[id];
-                state.receipts[id] = { reviewed: disposition, ...(disposition === 'uploaded' && messageId && { messageId }) };
+                const { messageId } = receipts.get(id);
+                receipts.set(id, { reviewed: disposition, ...(disposition === 'uploaded' && messageId && { messageId }) });
             }
             if (ids.length) updated.push(index);
         }
@@ -774,7 +751,7 @@ export async function init(router, {
         return publicSettings(state);
     });
 
-    async function sendImages({ request, state, save }, references) {
+    async function sendImages({ request, state, receipts, save }, references) {
         const { targetId, threadId, retryPending, stripMetadata, resendUploaded } = request.body ?? {};
         const target = state.targets.find(item => item.id === targetId && item.threadId === threadId);
         if (!target) throw new RequestError(409, '目标帖子配置已变更，请刷新后重新选择。');
@@ -798,9 +775,9 @@ export async function init(router, {
                 continue;
             }
             const key = receiptKey(useUploadScope ? image.cleanBytes : image.bytes);
-            const receipt = state.receipts[key];
+            const receipt = receipts.get(key);
             const rawKey = useUploadScope ? receiptKey(image.rawBytes) : key;
-            const rawReceipt = state.receipts[rawKey];
+            const rawReceipt = receipts.get(rawKey);
             const previous = [receipt, rawReceipt].find(value => value?.messageId || value?.reviewed === 'uploaded');
             const hasPending = receipt?.pending || rawReceipt?.pending;
             const resend = resendUploaded === true && (retryPending !== true || hasPending);
@@ -821,7 +798,7 @@ export async function init(router, {
             }
         }
         if (!pending.size) return results;
-        for (const [key, { previous }] of pending) state.receipts[key] = { ...previous, pending: true };
+        for (const [key, { previous }] of pending) receipts.set(key, { ...previous, pending: true });
         await save();
         let messageId;
         try {
@@ -830,8 +807,8 @@ export async function init(router, {
             const rejected = error instanceof RequestError && ['rejected', 'split-batch'].includes(error.code);
             if (rejected) {
                 for (const [key, { receipt }] of pending) {
-                    if (receipt) state.receipts[key] = receipt;
-                    else delete state.receipts[key];
+                    if (receipt) receipts.set(key, receipt);
+                    else receipts.delete(key);
                 }
                 await save();
                 if (error.code === 'split-batch') throw error;
@@ -843,13 +820,13 @@ export async function init(router, {
             return results;
         }
         for (const [key, { indices, rawKeys }] of pending) {
-            state.receipts[key] = { messageId };
-            for (const rawKey of rawKeys) state.receipts[rawKey] = { messageId };
+            receipts.set(key, { messageId });
+            for (const rawKey of rawKeys) receipts.set(rawKey, { messageId });
             for (const [position, index] of indices.entries()) {
                 results[index] = { status: position === 0 || resendUploaded === true ? 'sent' : 'duplicate', link: messageLink(messageId) };
             }
         }
-        await save().catch(() => { throw pendingError(); });
+        try { await save(); } catch { throw pendingError(); }
         return results;
     }
 
@@ -866,28 +843,35 @@ export async function init(router, {
         return { results: await sendImages(context, references) };
     }
 
-    route('post', '/send', sendOne);
-    route('post', '/send-batch', sendBatch);
+    async function legacySend(context, send) {
+        const receipts = await context.legacyLedger();
+        return send({ ...context, receipts, save: receipts.save });
+    }
+    route('post', '/send', context => legacySend(context, sendOne));
+    route('post', '/send-batch', context => legacySend(context, sendBatch));
     route('post', '/managed/send', async ({ request }) => sendOne(await managedContext(request)), true);
     route('post', '/managed/send-batch', async ({ request }) => sendBatch(await managedContext(request)), true);
     async function pruneManagedReceipts(request, ids) {
-        const { state, save } = await managedContext(request);
+        const { state, receipts, save } = await managedContext(request);
         const inventory = request.body?.inventoryId ? receiptInventory.completed(request.user, request.body.inventoryId, 'managed') : null;
         const { hashes } = inventory ?? await galleryHashes({ request });
         const present = new Set(hashes);
         let removed = 0;
         const allowed = new Set(state.targets.map(target => target.threadId));
-        for (const id of new Set(ids ?? Object.keys(state.receipts))) {
-            const receipt = state.receipts[id];
+        for (const id of new Set(ids ?? receipts.entries().map(([id]) => id))) {
+            const receipt = receipts.get(id);
             if (inventory && inventory.receipts?.get(id) !== JSON.stringify(receipt)) continue;
             const [threadId, hash] = id.split(':');
             const eligible = isRecordedUpload(receipt) || (!ids && receipt?.reviewed === 'new' && !receipt.pending);
             if (receiptIdPattern.test(id) && (!ids || allowed.has(threadId)) && eligible && !present.has(hash)) {
-                delete state.receipts[id];
+                receipts.delete(id);
                 removed++;
             }
         }
-        if (removed) await save();
+        if (removed) {
+            await save();
+            database?.reclaimDigests();
+        }
         return { removed };
     }
     route('post', '/managed/prune-receipts', ({ request }) => pruneManagedReceipts(request), true);
@@ -900,22 +884,26 @@ export async function init(router, {
     }, true);
 
     async function prunePersonalReceipts(request, ids) {
-        const { state, save } = await personalContext(request);
-        const { hashes } = await galleryHashes({ request });
+        const { state, receipts, save } = await personalContext(request);
+        const inventory = request.body?.inventoryId ? receiptInventory.completed(request.user, request.body.inventoryId, 'personal') : null;
+        const { hashes } = inventory ?? await galleryHashes({ request });
         const present = new Set(hashes);
         let removed = 0;
         const allowed = new Set(state.targets.map(target => target.threadId));
-        for (const id of new Set(ids ?? Object.keys(state.receipts))) {
-            const receipt = state.receipts[id];
+        for (const id of new Set(ids ?? receipts.entries().map(([id]) => id))) {
+            const receipt = receipts.get(id);
             if (inventory && inventory.receipts?.get(id) !== JSON.stringify(receipt)) continue;
             const [threadId, hash] = id.split(':');
             const eligible = isRecordedUpload(receipt) || (!ids && receipt?.reviewed === 'new' && !receipt.pending);
             if (receiptIdPattern.test(id) && (!ids || allowed.has(threadId)) && eligible && !present.has(hash)) {
-                delete state.receipts[id];
+                receipts.delete(id);
                 removed++;
             }
         }
-        if (removed) await save();
+        if (removed) {
+            await save();
+            database?.reclaimDigests();
+        }
         return { removed };
     }
     route('post', '/personal/prune-receipts', ({ request }) => prunePersonalReceipts(request), true);
@@ -927,5 +915,5 @@ export async function init(router, {
         return prunePersonalReceipts(request, ids);
     }, true);
     await library.start();
-    return { close: () => library.close() };
+    return { async close() { await library.close(); database?.close(); } };
 }

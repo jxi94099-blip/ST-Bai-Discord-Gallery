@@ -15,7 +15,11 @@ const red = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR
 
 test('VPS mode reuses browser settings, sends validated files and shares deduplication with direct mode', async t => {
     const directory = await mkdtemp(fileURLToPath(new URL('./.relay-fixture-', import.meta.url)));
-    t.after(() => rm(directory, { recursive: true, force: true }));
+    let plugin;
+    t.after(async () => {
+        await plugin?.close();
+        await rm(directory, { recursive: true, force: true });
+    });
     const folder = '柏宝绘_示例';
     const fileName = '测试图.png';
     const directories = { root: directory, userImages: join(directory, 'images') };
@@ -29,7 +33,7 @@ test('VPS mode reuses browser settings, sends validated files and shares dedupli
     let browserReads = 0;
     let reachable = true;
     let libraryAvailable = false;
-    await init(router, {
+    plugin = await init(router, {
         storageDirectory: join(directory, 'private'),
         async fetchDiscord(url, options) {
             assert.equal(options.redirect, 'error');
@@ -161,7 +165,11 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
         else delete globalThis.location;
     });
     const directory = await mkdtemp(fileURLToPath(new URL('./.sealed-fixture-', import.meta.url)));
-    t.after(() => rm(directory, { recursive: true, force: true }));
+    let plugin;
+    t.after(async () => {
+        await plugin?.close();
+        await rm(directory, { recursive: true, force: true });
+    });
     const folder = '角色';
     const fileName = 'illust_20261204_101402_7.png';
     const movedFolder = '星航仪/角色';
@@ -180,30 +188,33 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
     const router = Object.fromEntries(['get', 'post', 'delete'].map(method => [method, (path, fn) => routes.set(method + ' ' + path, fn)]));
     const hook = `https://discord.com/api/v10/webhooks/${ids.hook}/${token}`;
     const posts = [];
-    const install = () => init(router, {
-        storageDirectory: join(directory, 'private'),
-        async fetchDiscord(url, options) {
-            const parsed = new URL(url);
-            if (parsed.pathname === '/api/v10/gateway') return Response.json({});
-            assert.equal(parsed.origin + parsed.pathname, hook);
-            if (options.method === 'GET') {
-                return Response.json({ type: 1, id: ids.hook, channel_id: ids.parent, guild_id: ids.guild, name: 'Fixture' });
-            }
-            const payload = JSON.parse(options.body.get('payload_json'));
-            posts.push({ threadId: parsed.searchParams.get('thread_id'), title: payload.thread_name });
-            if (!payload.thread_name) {
-                const file = options.body.get('files[0]');
-                const bytes = Buffer.from(await file.arrayBuffer());
-                if (file.name === movedFileName) {
-                    const actual = inspectPng(bytes);
-                    assert.equal(actual.types.includes('tEXt'), false);
-                    assert.notEqual(actual.magic, 'stealth_pngcomp');
-                    assert.deepEqual(actual.pixels, inspectPng(samplePng({ hidden: false })).pixels);
-                } else assert.deepEqual(bytes, png);
-            }
-            return Response.json({ id: ids.message, channel_id: payload.thread_name ? ids.other : ids.thread });
-        },
-    });
+    const install = async () => {
+        await plugin?.close();
+        plugin = await init(router, {
+            storageDirectory: join(directory, 'private'),
+            async fetchDiscord(url, options) {
+                const parsed = new URL(url);
+                if (parsed.pathname === '/api/v10/gateway') return Response.json({});
+                assert.equal(parsed.origin + parsed.pathname, hook);
+                if (options.method === 'GET') {
+                    return Response.json({ type: 1, id: ids.hook, channel_id: ids.parent, guild_id: ids.guild, name: 'Fixture' });
+                }
+                const payload = JSON.parse(options.body.get('payload_json'));
+                posts.push({ threadId: parsed.searchParams.get('thread_id'), title: payload.thread_name });
+                if (!payload.thread_name) {
+                    const file = options.body.get('files[0]');
+                    const bytes = Buffer.from(await file.arrayBuffer());
+                    if (file.name === movedFileName) {
+                        const actual = inspectPng(bytes);
+                        assert.equal(actual.types.includes('tEXt'), false);
+                        assert.notEqual(actual.magic, 'stealth_pngcomp');
+                        assert.deepEqual(actual.pixels, inspectPng(samplePng({ hidden: false })).pixels);
+                    } else assert.deepEqual(bytes, png);
+                }
+                return Response.json({ id: ids.message, channel_id: payload.thread_name ? ids.other : ids.thread });
+            },
+        });
+    };
     await install();
     const requests = [];
     async function request(path, { method = 'GET', data, redirect } = {}, actor = user) {
@@ -276,7 +287,11 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
 
 test('managed relay exposes only assigned targets and reuses receipts across devices without sending their secrets', async t => {
     const directory = await mkdtemp(fileURLToPath(new URL('./.managed-fixture-', import.meta.url)));
-    t.after(() => rm(directory, { recursive: true, force: true }));
+    let plugin;
+    t.after(async () => {
+        await plugin?.close();
+        await rm(directory, { recursive: true, force: true });
+    });
     const folder = '柏宝绘_角色';
     const fileName = '图库.png';
     const directories = { root: join(directory, 'alice'), userImages: join(directory, 'alice', 'images') };
@@ -298,7 +313,7 @@ test('managed relay exposes only assigned targets and reuses receipts across dev
     const requests = [];
     const posts = [];
     let uncertain = false;
-    await init(router, {
+    plugin = await init(router, {
         storageDirectory,
         async fetchDiscord(url, options) {
             const parsed = new URL(url);
@@ -367,8 +382,9 @@ test('managed relay exposes only assigned targets and reuses receipts across dev
     const fixture = { image: { folder, fileName, src: 'photo' }, target: settings.targets[0] };
     uncertain = true;
     await assert.rejects(second.send({ ...body, resendUploaded: true }), { code: 'pending' });
-    assert.deepEqual([...(await second.findUploaded([fixture])).pending], ['photo']);
+    assert.deepEqual([...(await second.findUploaded([fixture], false, { pendingOnly: true })).pending], ['photo']);
     assert.deepEqual([...(await first.resolvePending([fixture], 'new'))], ['photo']);
+    assert.equal((await second.findUploaded([fixture], false, { pendingOnly: true })).pending.size, 0);
     uncertain = false;
     assert.equal((await second.send(body)).status, 'sent');
     const confirmed = await second.findUploaded([fixture], true);
@@ -391,7 +407,11 @@ test('managed relay exposes only assigned targets and reuses receipts across dev
 
 test('sends individual and grouped replies, persists receipts, and safely splits rejected batches', async t => {
     const directory = await mkdtemp(fileURLToPath(new URL('./.fixture-', import.meta.url)));
-    t.after(() => rm(directory, { recursive: true, force: true }));
+    let plugin;
+    t.after(async () => {
+        await plugin?.close();
+        await rm(directory, { recursive: true, force: true });
+    });
     const user = { directories: { root: join(directory, 'user'), userImages: join(directory, 'user', 'images') } };
     const storageDirectory = join(directory, 'private');
     const folder = '柏宝绘_示例角色';
@@ -437,7 +457,7 @@ test('sends individual and grouped replies, persists receipts, and safely splits
         if (failure) return Response.json({ code: 0 }, { status: failure });
         return Response.json({ id: ids.message, channel_id: thread });
     };
-    await init(router, { storageDirectory, fetchDiscord });
+    plugin = await init(router, { storageDirectory, fetchDiscord });
     const call = async (method, path, body, profile = user, params = {}) => {
         let status = 200;
         let data;
@@ -470,7 +490,8 @@ test('sends individual and grouped replies, persists receipts, and safely splits
     const sent = await call('post', '/send', attachment);
     assert.equal(sent.data.status, 'sent');
     assert.equal(sent.data.link, `${newTarget.link}/${ids.message}`);
-    await init(router, { storageDirectory, fetchDiscord });
+    await plugin.close();
+    plugin = await init(router, { storageDirectory, fetchDiscord });
     assert.equal((await call('post', '/send', attachment)).data.status, 'duplicate');
     assert.equal(calls, 2);
 

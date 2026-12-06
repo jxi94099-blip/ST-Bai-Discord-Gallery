@@ -206,8 +206,9 @@ test('reply timeouts explain the failure and only send again after an explicit r
     const messageId = '666666666666666666';
     let posts = 0;
     let reads = 0;
+    let galleryReads = 0;
     const delivery = createBrowserDelivery({
-        account: 'fixture', storage, fetchGallery: async () => new Response(png),
+        account: 'fixture', storage, fetchGallery: async () => { galleryReads++; return new Response(png); },
         async fetchDiscord(url, options) {
             if (url === webhookUrl) return Response.json({ id: webhookId, name: 'Discord name', guild_id: guild, channel_id: channel, type: 1 });
             if (options.method === 'POST') {
@@ -225,11 +226,16 @@ test('reply timeouts explain the failure and only send again after an explicit r
     const body = { folder: '柏宝绘_测试', fileName: 'image.png', targetId: selectedId, threadId: firstId };
     await assert.rejects(delivery.send(body), { code: 'pending', message: /上传超时/ });
     const settings = await delivery.getSettings();
-    const receiptState = await delivery.findUploaded([{ image: { ...body, src: 'fixture' }, target: settings.targets[0] }]);
+    const items = [{ image: { ...body, src: 'fixture' }, target: settings.targets[0] }];
+    const receiptState = await delivery.findUploaded(items, false, { pendingOnly: true });
+    assert.deepEqual([...receiptState.pending], ['fixture']);
     assert.deepEqual([...receiptState.unverified], ['fixture']);
     await assert.rejects(delivery.send(body), { code: 'pending-existing', message: /本次已跳过/ });
     assert.equal(posts, 1);
     assert.equal((await delivery.send({ ...body, retryPending: true })).link, `${first}/${messageId}`);
     assert.equal(posts, 2);
     assert.equal(reads, 1);
+    const before = galleryReads;
+    assert.equal((await delivery.findUploaded(items, false, { pendingOnly: true })).pending.size, 0);
+    assert.equal(galleryReads, before);
 });

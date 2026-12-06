@@ -139,7 +139,7 @@ async function main() {
     const config = existingConfig ? realpathSync(standardConfig) : standardConfig;
     const oldConfig = readFileSync(existingConfig ? config : join(root, 'default', 'config.yaml'), 'utf8');
     const newConfig = enabledConfig(root, oldConfig);
-    const files = ['tweetnacl.LICENSE.txt', 'tweetnacl.cjs', 'image-metadata.mjs', 'stealth-png.mjs', 'intake.mjs', 'role-routing.mjs', 'marked-queues.mjs', 'library.mjs', 'receipt-inventory.mjs', 'index.mjs']
+    const files = ['tweetnacl.LICENSE.txt', 'tweetnacl.cjs', 'image-metadata.mjs', 'stealth-png.mjs', 'intake.mjs', 'role-routing.mjs', 'marked-queues.mjs', 'library.mjs', 'receipt-inventory.mjs', 'gallery-database.mjs', 'index.mjs']
         .map(name => [name, readFileSync(join(__dirname, 'server', 'bai-discord', name))]);
     const plugin = join(root, 'plugins', 'bai-discord');
 

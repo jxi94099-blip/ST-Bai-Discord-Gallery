@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
+import { imagePath } from './intake.mjs';
 import { setImmediate } from 'node:timers/promises';
 
 const cacheAccounts = 8;
@@ -9,7 +10,7 @@ const resultLifetime = 45_000;
 const jobLifetime = 10 * 60_000;
 const invalidImage = new Set([413, 415]);
 
-export function createReceiptInventory({ isDirectoryName, isImageName, imageHashes, failure }) {
+export function createReceiptInventory({ isDirectoryName, isImageName, imageHashes, failure, database }) {
     const caches = new Map();
     const jobs = new Map();
 
@@ -54,7 +55,8 @@ export function createReceiptInventory({ isDirectoryName, isImageName, imageHash
 
     async function scan(user, { signal = AbortSignal.timeout(40_000), allowInvalid = false, onProgress = () => {} } = {}) {
         const root = await realpath(user.directories.userImages).catch(error => { throw scanError(error, null, signal); });
-        const previous = caches.get(root) ?? new Map();
+        const key = owner(user);
+        const previous = caches.get(key) ?? new Map();
         const snapshot = new Map();
         const hashes = new Set();
         let skipped = 0;
@@ -65,6 +67,7 @@ export function createReceiptInventory({ isDirectoryName, isImageName, imageHash
                 current = file;
                 const stamp = await fingerprint(file);
                 let row = previous.get(file.path);
+                if (row?.stamp !== stamp) row = database?.fingerprint(key, file.path);
                 if (row?.stamp !== stamp) {
                     try {
                         row = { stamp, ...await imageHashes(root, file, allowInvalid) };
@@ -85,7 +88,7 @@ export function createReceiptInventory({ isDirectoryName, isImageName, imageHash
                     await setImmediate(undefined, { signal });
                 }
             }
-            remember(root, snapshot);
+            remember(key, snapshot);
             current = null;
             onProgress({ checked: count, skipped, phase: 'verifying' });
             let verified = 0;
@@ -96,15 +99,41 @@ export function createReceiptInventory({ isDirectoryName, isImageName, imageHash
                 verified++;
             }
             if (verified !== count) throw failure(409, '扫描期间图库发生了变化，上传记录已保留。', 'inventory-changed');
+            database?.storeFingerprints(key, snapshot, true);
             return { hashes: [...hashes], checked: count, skipped };
         } catch (error) {
-            if (snapshot.size) remember(root, new Map([...previous, ...snapshot]));
+            if (snapshot.size) remember(key, new Map([...previous, ...snapshot]));
             if (!allowInvalid) throw failure(409, '图库尚未完整核对，上传记录已保留。');
             throw scanError(error, current, signal);
         }
     }
 
     const owner = user => createHash('sha256').update(user.directories.root).digest('hex');
+    async function inspect(user, reference) {
+        const { folder, fileName } = reference ?? {};
+        try { imagePath(folder, fileName); }
+        catch { throw failure(400, '图库图片路径无效。'); }
+        const root = await realpath(user.directories.userImages);
+        const path = join(root, ...(folder ? folder.split('/') : []), fileName);
+        const file = { folder, fileName, path };
+        if (await realpath(path) !== path) throw failure(400, '图库图片路径无效。');
+        const key = owner(user);
+        const stamp = await fingerprint(file);
+        const cache = caches.get(key) ?? new Map();
+        let row = cache.get(path);
+        if (row?.stamp !== stamp) row = database?.fingerprint(key, path);
+        if (row?.stamp !== stamp || row.invalid) {
+            row = { stamp, ...await imageHashes(root, file, false) };
+            if (await fingerprint(file) !== stamp) throw failure(409, '原图已变更，请重新核对。');
+            if (database) database.storeFingerprints(key, new Map([[path, row]]));
+        }
+        if (cache.size < cacheFiles || cache.has(path)) {
+            cache.set(path, row);
+            remember(key, cache);
+        }
+        return { ...row, size: Number(stamp.split(':')[2]) };
+    }
+
     const status = (user, withHashes = false) => {
         const job = jobs.get(owner(user));
         if (!job || (job.finished && Date.now() - job.finished > resultLifetime)) return { phase: 'idle' };
@@ -163,5 +192,5 @@ export function createReceiptInventory({ isDirectoryName, isImageName, imageHash
         return job;
     }
 
-    return { start, status, scan, completed };
+    return { start, status, scan, inspect, completed };
 }

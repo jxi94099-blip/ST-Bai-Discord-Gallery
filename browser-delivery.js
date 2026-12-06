@@ -1376,7 +1376,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
                 return updated;
             });
         },
-        async findUploaded(items, includeKeys = false) {
+        async findUploaded(items, includeKeys = false, { pendingOnly = false } = {}) {
             await ensureRuntime();
             const uploaded = new Set();
             const pending = new Set();
@@ -1391,7 +1391,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
                     if (signal.aborted) throw signal.reason;
                     const page = candidates.slice(offset, offset + 40);
                     const images = page.map(({ image, target }) => ({ folder: image.folder, fileName: image.fileName, targetId: target.id }));
-                    const result = await managedRequest('/check', { images, includeKeys }, signal);
+                    const result = await managedRequest('/check', { images, includeKeys, pendingOnly }, signal);
                     const { results } = result;
                     if (!Array.isArray(results) || results.length !== page.length) throw new RequestError(502, '酒馆返回的上传记录不完整。');
                     if (includeKeys && !Array.isArray(result.receiptKeys)) throw new RequestError(409, '自动清理上传记录需要配套的图库投递服务端。');
@@ -1412,7 +1412,8 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             const state = update?.state ?? read();
             mergeReceipts(state, readReceipts());
             const { receipts } = state;
-            const recordedThreads = new Set(Object.keys(receipts).map(key => key.split(':', 1)[0]));
+            const recordedThreads = new Set(Object.entries(receipts)
+                .filter(([, receipt]) => !pendingOnly || receipt?.pending).map(([key]) => key.split(':', 1)[0]));
             const candidates = items.filter(({ target }) => target && recordedThreads.has(target.threadId));
             let offset = 0;
             for await (const inspected of scanGalleryHashes(candidates.map(({ image }) => image), signal)) {

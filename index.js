@@ -86,11 +86,24 @@ async function openDelivery() {
         async connectSync(data) { return combined(await browser.connectSync(data)); },
         async disconnectSync() { return combined(await browser.disconnectSync()); },
         async resetLocalData() { return combined(await browser.resetLocalData()); },
-        async findUploaded(items, includeKeys) {
+        async findUploaded(items, includeKeys, options) {
             const eligible = items.filter(item => !isLegacy(item.target?.id));
-            const result = await browser.findUploaded(eligible, includeKeys);
-            for (const { image, target } of items) if (isLegacy(target?.id)) result.unverified.add(image.src);
-            return { ...result, unavailable: (result.unavailable ?? 0) + items.length - eligible.length };
+            const legacy = items.filter(item => isLegacy(item.target?.id));
+            const result = await browser.findUploaded(eligible, includeKeys, options);
+            if (options?.pendingOnly) {
+                for (let offset = 0; offset < legacy.length; offset += 40) {
+                    const page = legacy.slice(offset, offset + 40);
+                    const images = page.map(({ image, target }) => ({ folder: image.folder, fileName: image.fileName, targetId: unwrap(target.id) }));
+                    const checked = await request(legacyApi + '/check', {
+                        method: 'POST', data: { images, pendingOnly: true }, signal: AbortSignal.timeout(15_000),
+                    }).catch(() => null);
+                    checked?.results?.forEach((status, index) => {
+                        if (status === 'pending') result.pending.add(page[index].image.src);
+                    });
+                }
+            }
+            for (const { image } of legacy) result.unverified.add(image.src);
+            return { ...result, unavailable: (result.unavailable ?? 0) + legacy.length };
         },
         send: data => isLegacy(data.targetId) ? request(`${legacyApi}/send`, { method: 'POST', data: { ...data, targetId: unwrap(data.targetId) } }) : browser.send(data),
         sendBatch: data => isLegacy(data.targetId) ? request(`${legacyApi}/send-batch`, { method: 'POST', data: { ...data, targetId: unwrap(data.targetId) } }) : browser.sendBatch(data),
@@ -448,6 +461,10 @@ export async function mount() {
     let qqSharing = false;
     let qqShareHandoff;
     let pendingRows = [];
+    let tileImages = [];
+    let badgeScope = '';
+    let badgeTimer;
+    let badgeRevision = 0;
     let intake;
     let archiveImages = [];
     let legacyImages = [];
@@ -606,7 +623,8 @@ export async function mount() {
     function renderGallery() {
         const filtered = visibleImages();
         const fragment = document.createDocumentFragment();
-        for (const image of filtered.slice(0, state.limit)) {
+        tileImages = filtered.slice(0, state.limit);
+        for (const image of tileImages) {
             const card = make('article', 'bd-tile');
             const choose = make('button', 'bd-choose');
             choose.type = 'button';
@@ -621,7 +639,9 @@ export async function mount() {
             thumbnail.addEventListener('error', () => card.classList.add('bd-image-missing'), { once: true });
             const check = make('span', 'bd-check');
             check.append(icon('check'));
-            choose.append(thumbnail, check);
+            const pending = make('span', 'bd-pending-badge', '待核对');
+            pending.hidden = true;
+            choose.append(thumbnail, check, pending);
             const preview = make('button', 'bd-tile-preview');
             preview.type = 'button';
             preview.setAttribute('aria-label', `预览 ${image.fileName}`);
@@ -647,6 +667,39 @@ export async function mount() {
         refs.empty.textContent = empty;
         refs.empty.hidden = !empty;
         actions.more.hidden = total <= state.limit;
+        refreshPendingBadges(true);
+    }
+
+    function refreshPendingBadges(force = false) {
+        if (!main.open || !delivery) return;
+        const buttons = [...refs.grid.querySelectorAll('.bd-choose')];
+        const items = planned(tileImages);
+        const scope = JSON.stringify([delivery.getNetworkMode(), ...items.map(({ image, target }) => [image.src, target?.id, target?.threadId])]);
+        if (!force && scope === badgeScope) return;
+        const changed = scope !== badgeScope;
+        badgeScope = scope;
+        const revision = ++badgeRevision;
+        clearTimeout(badgeTimer);
+        function paint(pending) {
+            buttons.forEach((button, index) => {
+                const hasPending = pending.has(button.dataset.src);
+                button.querySelector('.bd-pending-badge').hidden = !hasPending;
+                const image = items[index].image;
+                button.setAttribute('aria-label', `选择 ${image.role} · ${image.fileName}${hasPending ? ' · 待核对' : ''}`);
+            });
+        }
+        if (changed) paint(new Set());
+        const candidates = items.filter(({ target }) => target);
+        if (!candidates.length) return;
+        const lookup = async () => {
+            try {
+                const { pending } = await delivery.findUploaded(candidates, false, { pendingOnly: true });
+                if (revision === badgeRevision && main.open) paint(pending);
+            } catch {
+                if (revision === badgeRevision) badgeScope = '';
+            }
+        };
+        badgeTimer = setTimeout(lookup, 200);
     }
 
     function renderTargets(preferred = refs.targets.value) {
@@ -677,6 +730,7 @@ export async function mount() {
                     : browserHooks().length ? '新建帖子，或添加一个已有的 Discord 帖子。' : '先保存论坛频道的 Webhook，再新建或添加帖子。';
         actions.review.disabled = actions['review-all'].disabled = unbound || !state.selected.size || !refs.targets.value
             || state.sending || state.loading || state.checking || state.queueBusy;
+        refreshPendingBadges();
     }
 
     function selectionLocked() {
@@ -859,6 +913,7 @@ export async function mount() {
             state.results = state.results.filter(result => !(result.pending && selected.some(({ item }) =>
                 item.target.threadId === result.target.threadId && item.image.src === result.image.src && updated.has(item.image.src))));
             renderResults();
+            refreshPendingBadges(true);
             showMessage(refs.pendingNotice, `已更新 ${updated.size} 张。${updated.size < selected.length ? ' 部分记录已变更或原图无法读取，请重新核对。' : ''}`, updated.size === selected.length ? 'success' : 'warning');
         } catch (error) {
             showMessage(refs.pendingNotice, niceError(error), 'warning');
@@ -1496,6 +1551,7 @@ export async function mount() {
             : mode === 'vps' ? '正在检查 VPS 能否访问 Discord…' : '正在保存…';
         return handleConfig(refs.networkForm, actions['close-network'], refs.networkStatus, checking, async () => {
             await delivery.setNetworkMode(mode);
+            refreshPendingBadges(true);
             dialogs.network.close();
             if ((previous === 'managed') !== (mode === 'managed')) {
                 state.results = [];
@@ -2047,6 +2103,7 @@ export async function mount() {
             }
         } finally {
             setSending(false);
+            refreshPendingBadges(true);
             const failed = items.length - successful - duplicates;
             summary = [successful && `已发送 ${successful} 张，${replies.size} 条评论`, duplicates && `已发过 ${duplicates} 张`,
                 skippedPending && `${skippedPending} 张有待确认记录，可在发送记录里核对后重试`,
