@@ -133,6 +133,24 @@ test('VPS mode reuses browser settings, sends validated files and shares dedupli
     assert.deepEqual(JSON.parse(values.get(settingsKey)).receipts, {
         [pending]: snapshot.receipts[pending], [otherConfirmed]: snapshot.receipts[otherConfirmed],
     });
+
+    const oldRecords = JSON.parse(values.get(settingsKey));
+    oldRecords.receipts[confirmed] = { messageId: ids.message };
+    values.set(settingsKey, JSON.stringify(oldRecords));
+    await writeFile(join(nested, '副本.jpg'), png);
+    await writeFile(join(nested, '损坏.png'), 'broken image');
+    const phases = [];
+    let skipped = 0;
+    assert.equal(await delivery.pruneMissingReceipts(undefined, progress => {
+        phases.push(progress.phase);
+        skipped = progress.skipped;
+    }), 1);
+    assert.equal(phases[0], 'reading');
+    assert.equal(phases.at(-1), 'complete');
+    assert.equal(skipped, 2);
+    assert.deepEqual(JSON.parse(values.get(settingsKey)).receipts, {
+        [pending]: snapshot.receipts[pending], [confirmed]: { messageId: ids.message },
+    });
 });
 
 test('HTTP personal forwarding encrypts the request, supports saved and new posts, and refuses envelope replay', async t => {
@@ -294,9 +312,9 @@ test('managed relay exposes only assigned targets and reuses receipts across dev
             return Response.json({ id: ids.message, channel_id: ids.thread });
         },
     });
-    async function relayRequest(path, { method, data, redirect }, actor = user) {
+    async function relayRequest(path, { method = "GET", data, redirect }, actor = user) {
         assert.equal(redirect, 'error');
-        assert.match(path, /^\/api\/plugins\/bai-discord\/(managed\/|library)/);
+        assert.match(path, /^\/api\/plugins\/bai-discord\/(managed\/|library|relay\/gallery-inventory)/);
         const entry = await routes.get(method.toLowerCase() + ' ' + path.replace('/api/plugins/bai-discord', ''));
         let status = 200;
         let result;
@@ -358,7 +376,10 @@ test('managed relay exposes only assigned targets and reuses receipts across dev
     assert.equal(keys.length, 1);
     assert.equal(await first.pruneMissingReceipts(keys), 0);
     await rm(join(directories.userImages, folder, fileName));
-    assert.equal(await first.pruneMissingReceipts(keys), 1);
+    const phases = [];
+    assert.equal(await first.pruneMissingReceipts(undefined, progress => phases.push(progress.phase)), 1);
+    assert.equal(phases[0], 'reading');
+    assert.equal(phases.at(-1), 'complete');
     await writeFile(managedFile, '[]');
     await assert.rejects(second.send(body), { status: 409 });
     assert.equal(posts.length, 5);

@@ -360,7 +360,7 @@
 
 <dialog class="bd bd-modal" data-dialog="prune-receipts" aria-labelledby="bd-prune-title" aria-describedby="bd-prune-help">
   <header class="bd-modal-header"><h2 id="bd-prune-title">清理已删图的上传记录</h2></header>
-  <p id="bd-prune-help" class="bd-muted">会核对整座图库，清理原图已不在图库里的已确认记录。待确认记录和 Discord 评论会保留。日后重新导入同一张图时，可能会被视为未上传。</p>
+  <p id="bd-prune-help" class="bd-muted">会在后台核对图库，清理原图已不在图库里的已确认记录。核对期间可以继续使用图库。待确认记录和 Discord 评论会保留。日后重新导入同一张图时，可能会被视为未上传。</p>
   <form method="dialog" class="bd-form-actions">
     <button value="cancel" class="bd-button bd-subtle" autofocus>取消</button>
     <button value="prune" class="bd-button bd-danger">确认清理记录</button>

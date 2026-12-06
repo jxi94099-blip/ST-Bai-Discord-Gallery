@@ -1072,6 +1072,59 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         return action(queues, save, excluded, protectedPaths);
     }
 
+
+    const receiptLane = () => mode === 'managed' ? 'managed' : personalLedger() ? 'personal' : 'browser';
+
+    async function fastReceiptCleanup(onProgress) {
+        const lane = receiptLane();
+        const eligible = (id, receipt) => receiptIdPattern.test(id)
+            && (isRecordedUpload(receipt) || (receipt?.reviewed === 'new' && !receipt.pending));
+        const prior = lane === 'browser' ? await write(({ state }) => new Map(
+            Object.entries(state.receipts).filter(([id, receipt]) => eligible(id, receipt))
+                .map(([id, receipt]) => [id, JSON.stringify(receipt)]),
+        )) : null;
+        if (prior && !prior.size) return 0;
+        const path = relayApi + '/gallery-inventory';
+        let result;
+        try {
+            result = await relayRequest(path, {
+                method: 'POST', data: { lane }, redirect: 'error', signal: AbortSignal.timeout(8_000),
+            });
+        } catch (error) {
+            if ([404, 405].includes(error.status)) return null;
+            throw error;
+        }
+        const id = result?.id;
+        const end = Date.now() + 10 * 60_000;
+        while (true) {
+            if (!id || result?.id !== id || result.lane !== lane || receiptLane() !== lane) {
+                throw new RequestError(409, '发送网络或核对任务已变更，请重新清理。');
+            }
+            onProgress(result);
+            if (result.phase === 'complete') break;
+            if (result.phase === 'failed') throw new RequestError(409, result.error || 'VPS 无法核对图库，上传记录已保留。');
+            if (Date.now() >= end) throw new RequestError(408, '后台核对尚未结束，请稍后再次打开清理。');
+            await delay(900);
+            result = await probeRelay('gallery-inventory');
+        }
+        if (lane !== 'browser') return (await managedRequest('/prune-receipts', { inventoryId: id })).removed;
+        if (!Array.isArray(result.hashes) || result.hashes.some(hash => typeof hash !== 'string' || !hashPattern.test(hash))) {
+            throw new RequestError(502, '图库校验结果不完整，上传记录已保留。');
+        }
+        const present = new Set(result.hashes);
+        return write(async ({ state, save }) => {
+            if (receiptLane() !== lane) throw new RequestError(409, '发送网络已变更，请重新清理。');
+            let removed = 0;
+            for (const [id, old] of prior) {
+                if (!present.has(id.split(':')[1]) && old === JSON.stringify(state.receipts[id])) {
+                    delete state.receipts[id];
+                    removed++;
+                }
+            }
+            if (removed) await save();
+            return removed;
+        });
+    }
     return {
         getAccountId: () => account,
         getNetworkMode: () => mode,
@@ -1250,9 +1303,13 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         deleteWebhook: id => writeSettings(context => deleteWebhook(context, id)),
         importTargets: body => writeSettings(context => importTargets(context, body)),
         createPost: body => writeSettings(context => createPost(context, body, fetchGallery, fetchDiscord, inspectImages)),
-        async pruneMissingReceipts(ids) {
+        async pruneMissingReceipts(ids, onProgress) {
             await ensureRuntime();
             try {
+                if (!ids && onProgress && relayRequest) {
+                    const removed = await fastReceiptCleanup(onProgress);
+                    if (removed !== null) return removed;
+                }
                 if (mode === 'managed' || personalLedger()) return (await managedRequest(ids ? '/prune-selected-receipts' : '/prune-receipts', ids ? { ids } : {})).removed;
                 return await write(async ({ state, save }) => {
                     const known = (ids ?? Object.keys(state.receipts)).filter(id => receiptIdPattern.test(id)

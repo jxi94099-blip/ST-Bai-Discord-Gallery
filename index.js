@@ -676,7 +676,7 @@ export async function mount() {
                 : delivery?.getNetworkMode() === 'managed' ? '从管理员开放的帖子中选择。'
                     : browserHooks().length ? '新建帖子，或添加一个已有的 Discord 帖子。' : '先保存论坛频道的 Webhook，再新建或添加帖子。';
         actions.review.disabled = actions['review-all'].disabled = unbound || !state.selected.size || !refs.targets.value
-            || state.sending || state.loading || state.checking || state.queueBusy || state.pruning;
+            || state.sending || state.loading || state.checking || state.queueBusy;
     }
 
     function selectionLocked() {
@@ -684,16 +684,16 @@ export async function mount() {
     }
 
     function renderSelection() {
-        const inactive = state.sending || state.loading || state.checking || state.queueBusy || state.pruning;
+        const inactive = state.sending || state.loading || state.checking || state.queueBusy;
         const selectionDisabled = selectionLocked();
         showMessage(refs.activity, state.checking || (state.automaticSend ? '上一批自动发送正在收尾，可以继续选图。'
             : state.sending ? '正在发送图片，可以预览图库。'
-                : state.pruning ? '正在核对已删图的上传记录，可以继续选图。'
+                : state.pruning ? '正在后台核对上传记录。'
                     : state.queueBusy ? '正在更新待发标记，可以继续选图。' : ''));
         actions['open-qq-share'].hidden = !delivery?.isQQShareUnlocked();
         actions['open-qq-share'].disabled = selectionDisabled || !state.selected.size;
         actions['manage-posts'].disabled = inactive || !delivery || Boolean(state.settingsIssue);
-        actions['prune-receipts'].disabled = inactive || !delivery;
+        actions['prune-receipts'].disabled = state.pruning || inactive || !delivery;
         actions['marked-queues'].disabled = inactive || !availableMarkedTargets().length;
         actions['role-default'].disabled = inactive || !roleDefaultTargets().length
             || !(state.images.length || currentChatRole() || state.targets.some(target => target.roleNames?.length));
@@ -759,7 +759,7 @@ export async function mount() {
             renderSelection();
             return;
         }
-        if (state.sending || state.loading || state.queueBusy || state.pruning) return;
+        if (state.sending || state.loading || state.queueBusy) return;
         if (!delivery || !refs.targets.value) return showMessage(refs.notice, '先选目标帖子，再核对哪些图片已上传。', 'warning');
         setGalleryChecking(`正在核对 ${images.length} 张图的发送记录…`);
         try {
@@ -872,9 +872,21 @@ export async function mount() {
         if (!delivery || state.loading || state.checking || state.sending || state.queueBusy || state.pruning) return;
         state.pruning = true;
         renderSelection();
+        showMessage(refs.galleryNotice, '正在后台核对图库，可以继续选图和发送。');
+        let skipped = 0;
+        let previous = '';
         try {
-            const removed = await delivery.pruneMissingReceipts();
-            showMessage(refs.galleryNotice, removed ? `已清理 ${removed} 条已删图的上传记录。` : '没有需要清理的上传记录。', 'success');
+            const removed = await delivery.pruneMissingReceipts(undefined, progress => {
+                skipped = progress.skipped ?? 0;
+                const message = progress.phase === 'verifying'
+                    ? '正在确认核对期间图片没有变化…'
+                    : '正在后台核对图库，已检查 ' + (progress.checked ?? 0) + ' 张。';
+                if (message !== previous) showMessage(refs.galleryNotice, message);
+                previous = message;
+            });
+            const detail = skipped ? ' 发现 ' + skipped + ' 个格式无效或超出上传大小的文件。' : '';
+            const message = removed ? '已清理 ' + removed + ' 条已删图的上传记录。' : '没有需要清理的上传记录。';
+            showMessage(refs.galleryNotice, message + detail, 'success');
         } catch (error) {
             showMessage(refs.galleryNotice, niceError(error), 'warning');
         } finally {
@@ -1875,7 +1887,7 @@ export async function mount() {
     }
 
     function review(items, retry = false, resendUploaded = false) {
-        if (state.sending || state.checking || state.pruning || !items.length) return;
+        if (state.sending || state.checking || !items.length) return;
         const missing = items.filter(item => !item.target);
         if (missing.length) {
             const names = [...new Set(missing.map(item => item.image.role))];
@@ -1956,7 +1968,7 @@ export async function mount() {
     }
 
     async function upload({ items, retry, stripMetadata, together, automatic = false, scheduled = false }) {
-        if (state.sending || state.checking || state.pruning) return;
+        if (state.sending || state.checking) return;
         if (!retry && !automatic) state.results = [];
         setSending(true, automatic);
         let successful = 0;
@@ -2338,7 +2350,7 @@ export async function mount() {
         const controller = manualTarget ? null : new AbortController();
         const interrupted = () => controller?.signal.aborted || Object.values(dialogs).some(dialog => dialog.open)
             || (!manualTarget && (main.open || document.hidden || (!navigator.locks && !document.hasFocus())));
-        const occupied = () => state.queueBusy || state.loading || state.sending || state.checking || state.pruning;
+        const occupied = () => state.queueBusy || state.loading || state.sending || state.checking;
         if (occupied() || interrupted()) return;
         if (controller) backgroundQueue = controller;
         try {

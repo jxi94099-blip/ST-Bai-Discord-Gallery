@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -8,10 +8,11 @@ import { stripStealthPng } from './stealth-png.mjs';
 import nacl from './tweetnacl.cjs';
 import { createLibrary } from './library.mjs';
 import { imagePath } from './intake.mjs';
+import { createReceiptInventory } from './receipt-inventory.mjs';
 
 export const info = {
     id: 'bai-discord',
-    version: '2.10.0',
+    version: '2.10.1',
     name: '图库投递',
     description: '将图库中选中的图片发到指定的 Discord 帖子。',
 };
@@ -110,7 +111,7 @@ function isImage(bytes, mime) {
     return bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP';
 }
 
-async function readGalleryImage(userImages, folder, fileName) {
+async function readGalleryImage(userImages, folder, fileName, { inventory = false } = {}) {
     const folders = typeof folder === 'string' && folder ? folder.split('/') : [];
     try { imagePath(folder, fileName); }
     catch { throw new RequestError(400, '只能使用当前账号图库内的原图。'); }
@@ -130,7 +131,11 @@ async function readGalleryImage(userImages, folder, fileName) {
             if (stat.size > maxImageBytes) throw new RequestError(413, '单张图片超过 20 MiB，请缩小后再上传。');
             const bytes = await file.readFile();
             if (bytes.length > maxImageBytes) throw new RequestError(413, '单张图片超过 20 MiB，请缩小后再上传。');
-            if (!isImage(bytes, mime)) throw new RequestError(415, '文件内容与图片格式不符。');
+            if (!isImage(bytes, mime)) {
+                if (!inventory) throw new RequestError(415, '文件内容与图片格式不符。');
+                const detected = Object.values(imageTypes).find(type => isImage(bytes, type));
+                return { bytes, mime: detected, invalid: true };
+            }
             return { bytes, mime };
         } finally {
             await file.close();
@@ -205,13 +210,13 @@ function splitBatchError() {
     return new RequestError(413, '这条评论的附件超过 Discord 限制，需要拆成多条发送。', 'split-batch');
 }
 
-async function prepareImage(userImages, reference, stripMetadata) {
+async function prepareImage(userImages, reference, stripMetadata, options) {
     const { folder, fileName } = reference ?? {};
-    const image = await readGalleryImage(userImages, folder, fileName);
+    const image = await readGalleryImage(userImages, folder, fileName, options);
     let cleanBytes = image.bytes;
     let attachment = image.bytes;
     try {
-        cleanBytes = stripGenerationMetadata(image.bytes, image.mime);
+        if (image.mime) cleanBytes = stripGenerationMetadata(image.bytes, image.mime);
         if (stripMetadata) attachment = await stripStealthPng(cleanBytes, image.mime);
     } catch (error) {
         if (!(error instanceof SyntaxError || error instanceof RangeError)) throw error;
@@ -244,53 +249,6 @@ async function inspectRelayImages({ request }) {
         results.push(...await Promise.all(images.slice(offset, offset + 3).map(inspect)));
     }
     return { results };
-}
-
-async function galleryHashes({ request }) {
-    const root = await realpath(request.user.directories.userImages);
-    const deadline = AbortSignal.timeout(40_000);
-    const snapshot = new Map();
-    const hashes = new Set();
-    const changed = () => new RequestError(409, '图库尚未完整核对，上传记录已保留。');
-    const checkTime = () => {
-        if (deadline.aborted) throw changed();
-    };
-    async function scan(folders, verify) {
-        checkTime();
-        const path = join(root, ...folders);
-        const entries = await readdir(path, { withFileTypes: true });
-        for (const entry of entries) {
-            checkTime();
-            const name = entry.name;
-            if (!safeName(name) || name === previewFolder) continue;
-            if (entry.isDirectory()) {
-                if (folders.length < 8) await scan([...folders, name], verify);
-                continue;
-            }
-            if (!imageTypes[extname(name).toLowerCase()]) continue;
-            if (!entry.isFile()) throw changed();
-            const source = join(path, name);
-            const info = await stat(source);
-            const fingerprint = `${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
-            if (verify) {
-                if (snapshot.get(source) !== fingerprint) throw changed();
-                snapshot.delete(source);
-                continue;
-            }
-            const { rawBytes, cleanBytes } = await prepareImage(root, { folder: folders.join('/'), fileName: name }, false);
-            hashes.add(createHash('sha256').update(rawBytes).digest('hex'));
-            if (cleanBytes !== rawBytes) hashes.add(createHash('sha256').update(cleanBytes).digest('hex'));
-            snapshot.set(source, fingerprint);
-        }
-    }
-    try {
-        await scan([], false);
-        await scan([], true);
-        if (snapshot.size) throw changed();
-    } catch {
-        throw changed();
-    }
-    return { hashes: [...hashes] };
 }
 
 async function relayWebhook({ request }, fetchDiscord) {
@@ -376,6 +334,19 @@ export async function init(router, {
     fetchDiscord = globalThis.fetch,
     storageDirectory = fileURLToPath(new URL('./data/', import.meta.url)),
 } = {}) {
+
+    const receiptInventory = createReceiptInventory({
+        isDirectoryName: name => safeName(name) && name !== previewFolder,
+        isImageName: name => Object.hasOwn(imageTypes, extname(name).toLowerCase()),
+        failure: (status, message, code) => new RequestError(status, message, code),
+        async imageHashes(root, file, allowInvalid) {
+            const { rawBytes, cleanBytes, invalid } = await prepareImage(root, file, false, { inventory: allowInvalid });
+            const rawHash = createHash('sha256').update(rawBytes).digest('hex');
+            const values = cleanBytes === rawBytes ? [rawHash] : [rawHash, createHash('sha256').update(cleanBytes).digest('hex')];
+            return { values, invalid };
+        },
+    });
+    const galleryHashes = ({ request }) => receiptInventory.scan(request.user);
     const active = new Set();
     const relayKeys = nacl.box.keyPair.fromSecretKey(randomBytes(32));
     const relayPublicKey = Buffer.from(relayKeys.publicKey).toString('base64url');
@@ -385,14 +356,14 @@ export async function init(router, {
     const clientBinding = (request, expires) => createHmac('sha256', bindingSecret)
         .update(request.user.directories.root).update('\0').update(String(expires)).digest();
 
-    function route(method, path, action, stateless = false) {
+    function route(method, path, action, stateless = false, exclusive = true) {
         router[method](path, async (request, response) => {
             response.set('Cache-Control', 'no-store');
             const directories = request.user?.directories;
             if (!directories?.root || !directories?.userImages) return response.status(401).json({ error: '请先登录酒馆。' });
             const profile = createHash('sha256').update(directories.root).digest('hex');
             const file = join(storageDirectory, `${profile}.json`);
-            const writes = method !== 'get';
+            const writes = exclusive && method !== 'get';
             if (writes && active.has(profile)) return response.status(409).json({ error: '酒馆正在处理另一项投递操作，请稍后重试。', code: stateless ? 'relay-not-sent' : undefined });
             if (writes) active.add(profile);
             try {
@@ -532,7 +503,21 @@ export async function init(router, {
     }, true);
     route('post', '/relay', context => relayWebhook(context, fetchDiscord), true);
     route('post', '/relay/inspect', inspectRelayImages, true);
+
     route('get', '/relay/gallery-hashes', galleryHashes, true);
+    route('get', '/relay/gallery-inventory', ({ request }) => receiptInventory.status(request.user, true), true);
+    route('post', '/relay/gallery-inventory', async ({ request }) => {
+        const lane = request.body?.lane;
+        if (!['browser', 'managed', 'personal'].includes(lane)) throw new RequestError(400, '发送网络无效。');
+        let receipts;
+        if (lane !== 'browser') {
+            const { state } = lane === 'managed' ? await managedContext(request) : await personalContext(request);
+            receipts = new Map(Object.entries(state.receipts)
+                .filter(([id, receipt]) => receiptIdPattern.test(id) && (isRecordedUpload(receipt) || (receipt?.reviewed === 'new' && !receipt.pending)))
+                .map(([id, receipt]) => [id, JSON.stringify(receipt)]));
+        }
+        return receiptInventory.start(request.user, { lane, receipts });
+    }, true, false);
 
     route('get', '/relay/key', ({ request }) => {
         const expires = Date.now() + envelopeLifetime;
@@ -887,12 +872,14 @@ export async function init(router, {
     route('post', '/managed/send-batch', async ({ request }) => sendBatch(await managedContext(request)), true);
     async function pruneManagedReceipts(request, ids) {
         const { state, save } = await managedContext(request);
-        const { hashes } = await galleryHashes({ request });
+        const inventory = request.body?.inventoryId ? receiptInventory.completed(request.user, request.body.inventoryId, 'managed') : null;
+        const { hashes } = inventory ?? await galleryHashes({ request });
         const present = new Set(hashes);
         let removed = 0;
         const allowed = new Set(state.targets.map(target => target.threadId));
         for (const id of new Set(ids ?? Object.keys(state.receipts))) {
             const receipt = state.receipts[id];
+            if (inventory && inventory.receipts?.get(id) !== JSON.stringify(receipt)) continue;
             const [threadId, hash] = id.split(':');
             const eligible = isRecordedUpload(receipt) || (!ids && receipt?.reviewed === 'new' && !receipt.pending);
             if (receiptIdPattern.test(id) && (!ids || allowed.has(threadId)) && eligible && !present.has(hash)) {
@@ -920,6 +907,7 @@ export async function init(router, {
         const allowed = new Set(state.targets.map(target => target.threadId));
         for (const id of new Set(ids ?? Object.keys(state.receipts))) {
             const receipt = state.receipts[id];
+            if (inventory && inventory.receipts?.get(id) !== JSON.stringify(receipt)) continue;
             const [threadId, hash] = id.split(':');
             const eligible = isRecordedUpload(receipt) || (!ids && receipt?.reviewed === 'new' && !receipt.pending);
             if (receiptIdPattern.test(id) && (!ids || allowed.has(threadId)) && eligible && !present.has(hash)) {

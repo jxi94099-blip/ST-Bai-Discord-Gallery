@@ -1,0 +1,167 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, readdir, realpath } from 'node:fs/promises';
+import { join } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
+
+const cacheAccounts = 8;
+const cacheFiles = 25_000;
+const resultLifetime = 45_000;
+const jobLifetime = 10 * 60_000;
+const invalidImage = new Set([413, 415]);
+
+export function createReceiptInventory({ isDirectoryName, isImageName, imageHashes, failure }) {
+    const caches = new Map();
+    const jobs = new Map();
+
+    function remember(root, snapshot) {
+        if (snapshot.size > cacheFiles) return;
+        caches.delete(root);
+        caches.set(root, snapshot);
+        if (caches.size > cacheAccounts) caches.delete(caches.keys().next().value);
+    }
+
+    async function* images(root, signal, folders = []) {
+        signal.throwIfAborted();
+        const directory = join(root, ...folders);
+        if (await realpath(directory) !== directory) throw failure(409, '图库目录在核对期间发生变化。', 'inventory-changed');
+        for (const entry of await readdir(directory, { withFileTypes: true })) {
+            signal.throwIfAborted();
+            if (!isDirectoryName(entry.name)) continue;
+            if (entry.isDirectory()) {
+                if (folders.length < 8) yield* images(root, signal, [...folders, entry.name]);
+                continue;
+            }
+            if (!isImageName(entry.name) || entry.isSymbolicLink()) continue;
+            if (entry.isFile()) yield { folder: folders.join('/'), fileName: entry.name, path: join(directory, entry.name) };
+        }
+    }
+
+    async function fingerprint(file) {
+        const info = await lstat(file.path, { bigint: true });
+        if (!info.isFile()) throw failure(409, '扫描期间有图片路径发生变化，上传记录已保留。', 'inventory-changed');
+        return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
+    }
+
+    function scanError(error, current, signal) {
+        if (signal.aborted) return failure(408, '核对图库超时，能确认的图片指纹已缓存，请重新清理。', 'inventory-timeout');
+        if (error.status === 404 || ['ENOENT', 'ENOTDIR', 'ESTALE'].includes(error.code)) {
+            return failure(409, '扫描期间图库发生了变化，上传记录已保留。', 'inventory-changed');
+        }
+        if (error.status && error.code?.startsWith('inventory-')) return error;
+        return failure(409, (current ? 'VPS 无法读取图片「' + [current.folder, current.fileName].filter(Boolean).join('/') + '」。'
+            : 'VPS 无法读取图库目录。') + ' 上传记录已保留。', 'inventory-unreadable');
+    }
+
+    async function scan(user, { signal = AbortSignal.timeout(40_000), allowInvalid = false, onProgress = () => {} } = {}) {
+        const root = await realpath(user.directories.userImages).catch(error => { throw scanError(error, null, signal); });
+        const previous = caches.get(root) ?? new Map();
+        const snapshot = new Map();
+        const hashes = new Set();
+        let skipped = 0;
+        let count = 0;
+        let current;
+        try {
+            for await (const file of images(root, signal)) {
+                current = file;
+                const stamp = await fingerprint(file);
+                let row = previous.get(file.path);
+                if (row?.stamp !== stamp) {
+                    try {
+                        row = { stamp, ...await imageHashes(root, file, allowInvalid) };
+                    } catch (error) {
+                        if (!allowInvalid || !invalidImage.has(error.status)) throw error;
+                        row = { stamp, values: [], invalid: true };
+                    }
+                }
+                if (row.invalid) {
+                    if (!allowInvalid) throw failure(409, '图库尚未完整核对，上传记录已保留。', 'inventory-unreadable');
+                    skipped++;
+                }
+                for (const hash of row.values) hashes.add(hash);
+                snapshot.set(file.path, row);
+                count++;
+                if (count % 12 === 0) {
+                    onProgress({ checked: count, skipped, phase: 'reading' });
+                    await setImmediate(undefined, { signal });
+                }
+            }
+            remember(root, snapshot);
+            current = null;
+            onProgress({ checked: count, skipped, phase: 'verifying' });
+            let verified = 0;
+            for await (const file of images(root, signal)) {
+                if (snapshot.get(file.path)?.stamp !== await fingerprint(file)) {
+                    throw failure(409, '扫描期间图库发生了变化，上传记录已保留。', 'inventory-changed');
+                }
+                verified++;
+            }
+            if (verified !== count) throw failure(409, '扫描期间图库发生了变化，上传记录已保留。', 'inventory-changed');
+            return { hashes: [...hashes], checked: count, skipped };
+        } catch (error) {
+            if (snapshot.size) remember(root, new Map([...previous, ...snapshot]));
+            if (!allowInvalid) throw failure(409, '图库尚未完整核对，上传记录已保留。');
+            throw scanError(error, current, signal);
+        }
+    }
+
+    const owner = user => createHash('sha256').update(user.directories.root).digest('hex');
+    const status = (user, withHashes = false) => {
+        const job = jobs.get(owner(user));
+        if (!job || (job.finished && Date.now() - job.finished > resultLifetime)) return { phase: 'idle' };
+        const { id, lane, phase, checked, skipped, error } = job;
+        const publicResult = { id, lane, phase, checked, skipped, error };
+        if (phase === 'complete' && withHashes) publicResult.hashes = job.hashes;
+        return publicResult;
+    };
+
+    function start(user, { lane, receipts }) {
+        const key = owner(user);
+        const now = Date.now();
+        for (const [key, job] of jobs) {
+            if (job.finished && now - job.finished > resultLifetime) jobs.delete(key);
+        }
+        const active = jobs.get(key);
+        if (active && !active.finished) {
+            if (active.lane !== lane) throw failure(409, '另一种发送方式正在核对图库，请稍后再试。', 'inventory-busy');
+            return status(user);
+        }
+        if (jobs.size >= cacheAccounts && !active) throw failure(503, '服务器正在核对其他图库，请稍后再试。', 'inventory-busy');
+        const job = { id: randomUUID(), lane, receipts, checked: 0, skipped: 0, phase: 'reading' };
+        jobs.set(key, job);
+        if (receipts && !receipts.size) {
+            Object.assign(job, { phase: 'complete', finished: now, hashes: [] });
+            return status(user);
+        }
+        const signal = AbortSignal.timeout(jobLifetime);
+        void (async () => {
+            await setImmediate();
+            try {
+                const options = { signal, allowInvalid: true, onProgress: progress => Object.assign(job, progress) };
+                let result;
+                try { result = await scan(user, options); }
+                catch (error) {
+                    if (error.code !== 'inventory-changed') throw error;
+                    job.phase = 'reading';
+                    result = await scan(user, options);
+                }
+                Object.assign(job, result, { phase: 'complete' });
+            } catch (error) {
+                job.error = error.status ? error.message : 'VPS 无法核对图库，上传记录已保留。';
+                job.phase = 'failed';
+            } finally {
+                job.finished = Date.now();
+            }
+        })();
+        return status(user);
+    }
+
+    function completed(user, id, lane) {
+        const job = jobs.get(owner(user));
+        if (!job || job.id !== id || job.lane !== lane || job.phase !== 'complete' || Date.now() - job.finished > resultLifetime) {
+            throw failure(409, '这次核对结果已过期，请重新清理。', 'inventory-expired');
+        }
+        return job;
+    }
+
+    return { start, status, scan, completed };
+}

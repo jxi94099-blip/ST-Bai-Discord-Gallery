@@ -5,6 +5,10 @@
 把柏宝绘、星绘和其他生图扩展保存的图片发到 Discord 论坛帖子的回复区。可以手动选择帖子，也可以按角色自动分发。
 
 
+## 2.14.2 更新
+
+「清理已删图的上传记录」改为后台核对。点击后可继续选图和发送。服务端会复用未变化图片的指纹，保留仍有副本的图片和待确认回执。请更新前端和 2.10.1 服务端，重启酒馆。
+
 ## 2.14.0 更新
 
 通用收图已经并入「图库投递」，继续用同一个扩展地址和酒馆账号。原有帖子、Webhook、同步口令、主题和待发规则可继续使用。
@@ -51,7 +55,7 @@ https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery
 也适用于只能通过终端安装的 Luker。进入 VPS 上实际运行酒馆的根目录（`server.js` 所在目录）执行下面一条命令。Docker 部署时在容器内执行。安装器会备份配置、启用服务端插件，成功后显示安装版本和路径。
 
 ```sh
-npx --yes --ignore-scripts --package=https://codeload.github.com/jxi94099-blip/ST-Bai-Discord-Gallery/tar.gz/refs/heads/main?version=2.10.0 bai-discord-install .
+npx --yes --ignore-scripts --package=https://codeload.github.com/jxi94099-blip/ST-Bai-Discord-Gallery/tar.gz/refs/heads/main?version=2.10.1 bai-discord-install .
 ```
 
 安装后重启酒馆，再在「图库投递 → 发送网络」选择「经 VPS 发送」并保存。
@@ -77,7 +81,7 @@ HTTP 下，浏览器用 TweetNaCl 加密本次转发的请求，VPS 解密后通
 管理员转发沿用现有酒馆地址和端口，支持 HTTP。管理员在 VPS 的酒馆根目录运行下面一条命令。按提示填写酒馆账号 ID（单人酒馆直接回车）、帖子备注、Discord 帖子链接和 Webhook。输入 Webhook 时终端不会显示内容。
 
 ```sh
-npx --yes --ignore-scripts --package=https://codeload.github.com/jxi94099-blip/ST-Bai-Discord-Gallery/tar.gz/refs/heads/main?version=2.10.0 bai-discord-install . --managed
+npx --yes --ignore-scripts --package=https://codeload.github.com/jxi94099-blip/ST-Bai-Discord-Gallery/tar.gz/refs/heads/main?version=2.10.1 bai-discord-install . --managed
 ```
 
 第一次安装或升级服务端后重启酒馆。之前已选择「管理员转发」的设备可以继续用管理员开放的帖子。此模式可以逐张发送或合并成一条评论，也支持无损清理生图参数和核对已上传图片。管理员转发的上传记录随酒馆账号共享。
@@ -93,7 +97,7 @@ npx --yes --ignore-scripts --package=https://codeload.github.com/jxi94099-blip/S
 
 Docker 使用官方配置时，在容器内以运行酒馆的账号执行同一条命令，再重启容器。`/home/node/app/plugins` 需要挂载到持久目录。安装器会跟随官方镜像的 `config.yaml` 链接修改挂载中的配置。使用自定义 `--configPath` 时，把该配置文件路径附在命令末尾。
 
-也可以使用 [VPS 服务端 ZIP](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/releases/download/v2.14.0/st-bai-discord-vps-2.10.0.zip)。将包内的 `bai-discord` 目录放进酒馆根目录的 `plugins`，在酒馆配置里设置 `enableServerPlugins: true`，再重启。已有同名插件时，用包内的程序文件覆盖，保留 `data`。
+也可以使用 [VPS 服务端 ZIP](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/releases/download/v2.14.2/st-bai-discord-vps-2.10.1.zip)。将包内的 `bai-discord` 目录放进酒馆根目录的 `plugins`，在酒馆配置里设置 `enableServerPlugins: true`，再重启。已有同名插件时，用包内的程序文件覆盖，保留 `data`。
 
 </details>
 
@@ -179,7 +183,7 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 
 旧的待确认图片会跳过，队列继续发送其余图片。若已在 Discord 核对这些图片尚未发出，可以在「发送记录」单张重试，或点「核对后重试 N 张」，选择「逐张发送」或「合并发送」。合并重试会按目标和原来的生图参数清理设置分组，每条回复最多 10 张。
 
-[2.14.1 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/releases/download/v2.14.1/st-bai-discord-gallery-2.14.1.zip) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)
+[2.14.2 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/releases/download/v2.14.2/st-bai-discord-gallery-2.14.2.zip) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)
 
 
 ## 生图扩展接入
