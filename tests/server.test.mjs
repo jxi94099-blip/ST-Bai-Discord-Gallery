@@ -28,6 +28,7 @@ test('VPS mode reuses browser settings, sends validated files and shares dedupli
     const replies = [];
     let browserReads = 0;
     let reachable = true;
+    let libraryAvailable = false;
     await init(router, {
         storageDirectory: join(directory, 'private'),
         async fetchDiscord(url, options) {
@@ -50,6 +51,9 @@ test('VPS mode reuses browser settings, sends validated files and shares dedupli
     });
     async function relayRequest(path, { method = 'GET', data, redirect } = {}, user = { directories }) {
         assert.equal(redirect, 'error');
+        if (!libraryAvailable && path === '/api/plugins/bai-discord/library') {
+            throw Object.assign(new Error('older server'), { status: 404 });
+        }
         let status = 200;
         let result;
         const response = { set() {}, status(value) { status = value; return this; }, json(value) { result = value; return this; } };
@@ -83,9 +87,15 @@ test('VPS mode reuses browser settings, sends validated files and shares dedupli
     reachable = true;
     await delivery.setNetworkMode('vps');
     assert.equal(makeDelivery().getNetworkMode(), 'vps');
+    assert.equal(delivery.serverRunsMarked(), false);
     const body = { folder, fileName, targetId:'target', threadId:ids.thread };
     assert.equal((await makeDelivery().send(body)).status, 'sent');
     const target = (await delivery.getSettings()).targets[0];
+    libraryAvailable = true;
+    await makeDelivery().setNetworkMode('vps');
+    await delivery.getSettings();
+    assert.equal(delivery.serverRunsMarked(), true);
+    assert.equal((await delivery.send(body)).status, 'duplicate');
     const checkedUploads = await delivery.findUploaded([{ image: { folder, fileName, src: 'photo' }, target }]);
     assert.deepEqual([...checkedUploads.uploaded], ['photo']);
     assert.equal(browserReads, 0);
@@ -99,7 +109,7 @@ test('VPS mode reuses browser settings, sends validated files and shares dedupli
     await delivery.setNetworkMode('browser');
     assert.equal((await delivery.send(body)).status, 'duplicate');
     assert.equal(replies.length, 2);
-    assert.deepEqual(await readdir(directory), ['images']);
+    assert.deepEqual((await readdir(directory)).sort(), ['images', 'private']);
     const checked = await relayRequest(path, options({operation:'verify', webhook}));
     assert.ok(!JSON.stringify(checked).includes(token));
     const confirmed = `${ids.thread}:${reference.sha256}`;
@@ -152,7 +162,6 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
     const router = Object.fromEntries(['get', 'post', 'delete'].map(method => [method, (path, fn) => routes.set(method + ' ' + path, fn)]));
     const hook = `https://discord.com/api/v10/webhooks/${ids.hook}/${token}`;
     const posts = [];
-    let oldRelay = true;
     const install = () => init(router, {
         storageDirectory: join(directory, 'private'),
         async fetchDiscord(url, options) {
@@ -183,7 +192,7 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
         assert.equal(redirect, 'error');
         if (data) {
             assert.ok(!JSON.stringify(data).includes(token));
-            assert.deepEqual(Object.keys(data).sort(), ['ciphertext', 'nonce', 'receiver', 'sender']);
+            if (path.endsWith('/relay/sealed')) assert.deepEqual(Object.keys(data).sort(), ['ciphertext', 'nonce', 'receiver', 'sender']);
         }
         requests.push({path, data});
         const route = routes.get(method.toLowerCase() + ' ' + path.replace('/api/plugins/bai-discord', ''));
@@ -191,7 +200,6 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
         let result;
         await route({ user: actor, body: data }, { set() {}, status(value) { status = value; return this; }, json(value) { result = value; return this; } });
         if (status >= 400) throw Object.assign(new Error(result.error), { status, code: result.code });
-        if (oldRelay && path.endsWith('/relay/key')) return { ...result, serviceVersion: '2.7.2', galleryInspect: undefined, starmap: undefined, starmapStorage: undefined, stealthPng: undefined };
         return result;
     }
     const values = new Map();
@@ -202,26 +210,20 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
         fetchDiscord: async () => assert.fail('the HTTP browser must not contact Discord directly'),
         relayRequest: request,
     });
-    let delivery = makeDelivery();
+    const delivery = makeDelivery();
     await delivery.getSettings();
     assert.equal(delivery.getNetworkMode(), 'vps');
+    assert.equal(delivery.serverRunsMarked(), false);
+    await delivery.setNetworkMode('vps');
     const { webhookId } = await delivery.saveWebhook({ webhookUrl: hook });
     const saved = await delivery.saveTarget({ label: '已有帖子', link: `https://discord.com/channels/${ids.guild}/${ids.thread}`, webhookId, folder });
     assert.equal(saved.targets[0].folder, folder);
-    await assert.rejects(delivery.send({ folder, fileName: 'ordinary.png', targetId: saved.selectedId, threadId: ids.thread }), { status: 400 });
-    assert.equal(posts.length, 0);
-    await assert.rejects(delivery.send({ folder, fileName, targetId: saved.selectedId, threadId: ids.thread }), { message: /当前加载 2\.7\.2/ });
     const movedImage = { folder: movedFolder, fileName: movedFileName, targetId: saved.selectedId, threadId: ids.thread };
-    await assert.rejects(delivery.send(movedImage), { message: /2\.9\.5/ });
     assert.equal(posts.length, 0);
-    oldRelay = false;
-    await install();
-    delivery = makeDelivery();
-    await delivery.getSettings();
     browserReads = 0;
     const result = await delivery.send({ folder, fileName, targetId: saved.selectedId, threadId: ids.thread });
     assert.equal(result.status, 'sent');
-    const used = requests.at(-1);
+    const used = requests.findLast(({ path }) => path.endsWith('/relay/sealed'));
     assert.equal(used.path, '/api/plugins/bai-discord/relay/sealed');
     const post = data => ({ method: 'POST', redirect: 'error', data });
     await assert.rejects(request(used.path, post(used.data)), { code: 'relay-pending' });
@@ -232,7 +234,7 @@ test('HTTP personal forwarding encrypts the request, supports saved and new post
     const created = await delivery.createPost({ webhookId, title: '用户新建', content: '首楼' });
     assert.equal(created.targets.at(-1).threadId, ids.other);
     assert.deepEqual(posts, [{ threadId:ids.thread, title:undefined }, { threadId:null, title:'用户新建' }]);
-    assert.ok(requests.every(({ path }) => path.endsWith('/relay/key') || path.endsWith('/relay/sealed')));
+    assert.ok(requests.some(({ path }) => path.endsWith('/personal/send')));
     assert.equal((await delivery.send({ folder, fileName: importedFile, targetId: saved.selectedId, threadId: ids.thread, resendUploaded: true })).status, 'sent');
     assert.equal((await delivery.send(movedImage)).status, 'sent');
     assert.equal(browserReads, 0);
@@ -294,7 +296,7 @@ test('managed relay exposes only assigned targets and reuses receipts across dev
     });
     async function relayRequest(path, { method, data, redirect }, actor = user) {
         assert.equal(redirect, 'error');
-        assert.ok(path.startsWith('/api/plugins/bai-discord/managed/'));
+        assert.match(path, /^\/api\/plugins\/bai-discord\/(managed\/|library)/);
         const entry = await routes.get(method.toLowerCase() + ' ' + path.replace('/api/plugins/bai-discord', ''));
         let status = 200;
         let result;
@@ -331,6 +333,11 @@ test('managed relay exposes only assigned targets and reuses receipts across dev
     assert.equal(posts.length, 0);
     assert.equal((await first.send({ ...body, webhook: { token } })).status, 'sent');
     assert.equal((await second.send(body)).status, 'duplicate');
+    // The assigned-target endpoint must remain available even from a device in personal VPS mode.
+    values.set(directKey + '/network', 'vps');
+    const switching = device(user, values);
+    await switching.setNetworkMode('managed');
+    assert.equal(switching.getNetworkMode(), 'managed');
     const uploaded = await second.findUploaded([{image: { folder, fileName, src: 'photo' }, target: settings.targets[0]}]);
     assert.deepEqual([...uploaded.uploaded], ['photo']);
     const results = await second.sendBatch({ ...body, images: [{ folder, fileName }, { folder, fileName: '另一张.png' }] });

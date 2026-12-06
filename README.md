@@ -1,19 +1,36 @@
 # 图库投递
 
-从柏宝绘或星航仪在酒馆保存的图库选择图片，发送到指定 Discord 论坛帖子的回复区。可以手动选择帖子，也可以按角色自动分发。
+把柏宝绘、星港 · 星绘和其他生图扩展保存的图片发到 Discord 论坛帖子的回复区。可以手动选择帖子，也可以按角色自动分发。
+
+
+## 2.14.0 更新
+
+通用收图已经并入「图库投递」，继续用同一个扩展地址和酒馆账号。原有帖子、Webhook、同步口令、主题和待发规则可继续使用。
+
+- 先在「扩展」里更新前端。原本可用的柏宝绘和星航仪发送方式兼容旧服务端。
+- 需要监听服务器目录、通过 VPS 投递新接入来源，或关掉酒馆页面后仍按规则发送时，把服务端更新到 **2.10.0**，再重启酒馆。接着在图库的「发送网络」重新保存「经 VPS 发送」或「管理员转发」，让服务端接管待发规则。
+- 已启用「满 10 张自动发送」的规则才会在后台发图。浏览器直连仍需保持酒馆页面在前台。
+- 独立通用图库投递可保留。它有独立的配置和同步数据。如果两版都收录同一份原图并发往同一个帖子，只在其中一版启用自动发送。
+
+## 收图来源
+
+- 接入统一通知的生图插件，在成品保存到酒馆后会自动添加到「图片来源」。
+- 在「收图来源」可监听只存成品的服务器目录。填写相对于酒馆账号 images 目录的路径。监听开始后写入的新图会自动收录。
+- 混有垫图或锁脸素材的目录可以用手动收录。粘贴一张酒馆原图地址，或选本地文件。
+- 星港只读取当前聊天的「本存档画廊」。星绘通知由打开的酒馆页面接收。关页后的收录来自服务器上已配置的成品目录。
 
 ## 第一次安装
 
 先装扩展。本地酒馆和云酒馆的扩展安装方法相同。浏览器能连 Discord 时，装完扩展就可以[第一次发送](#第一次发送)。希望借用云酒馆的 VPS 网络时，再完成下面的 [VPS 安装](#vps)。
 
 1. 在酒馆打开「扩展 → 安装扩展」，粘贴下面的仓库地址并安装。
-2. 在聊天输入框旁点魔法棒，打开「图库投递」。在「图片来源」选柏宝绘、星港 · 星绘或星航仪。
+2. 在聊天输入框旁点魔法棒，打开「图库投递」。在「图片来源」选柏宝绘、星港 · 星绘或已经接入的其他来源。
 
 ```text
 https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery
 ```
 
-已安装扩展的用户，可以在扩展列表点「更新」并刷新页面。星港 3.0.0 使用公开画廊接口，打开图库就能读取当前「本存档画廊」，新图保存后自动刷新。只收当前生效的回复和图片版本，垫图与锁脸素材不会加入。旧星航仪 2.9.8 仍可直接读取，其他旧版本可以先打开星航仪的「本存档画廊」再刷新。此次更新只需更新前端扩展。
+已安装扩展的用户，可以在扩展列表点「更新」并刷新页面。星港 3.0.0 使用公开画廊接口，打开图库就能读取当前「本存档画廊」，新图保存后自动刷新。只收当前生效的回复和图片版本，垫图与锁脸素材不会加入。旧星航仪 2.9.8 仍可直接读取，其他旧版本可以先打开星航仪的「本存档画廊」再刷新。已保存的图仍以各扩展的本地原图为准。
 
 ## VPS
 
@@ -32,7 +49,7 @@ https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery
 也适用于只能通过终端安装的 Luker。进入 VPS 上实际运行酒馆的根目录（`server.js` 所在目录）执行下面一条命令。Docker 部署时在容器内执行。安装器会备份配置、启用服务端插件，成功后显示安装版本和路径。
 
 ```sh
-npx --yes --ignore-scripts --package=https://codeload.github.com/jxi94099-blip/ST-Bai-Discord-Gallery/tar.gz/refs/heads/main?version=2.9.7 bai-discord-install .
+npx --yes --ignore-scripts --package=https://codeload.github.com/jxi94099-blip/ST-Bai-Discord-Gallery/tar.gz/refs/heads/main?version=2.10.0 bai-discord-install .
 ```
 
 安装后重启酒馆，再在「图库投递 → 发送网络」选择「经 VPS 发送」并保存。
@@ -58,7 +75,7 @@ HTTP 下，浏览器用 TweetNaCl 加密本次转发的请求，VPS 解密后通
 管理员转发沿用现有酒馆地址和端口，支持 HTTP。管理员在 VPS 的酒馆根目录运行下面一条命令。按提示填写酒馆账号 ID（单人酒馆直接回车）、帖子备注、Discord 帖子链接和 Webhook。输入 Webhook 时终端不会显示内容。
 
 ```sh
-npx --yes --ignore-scripts --package=https://codeload.github.com/jxi94099-blip/ST-Bai-Discord-Gallery/tar.gz/refs/heads/main?version=2.9.7 bai-discord-install . --managed
+npx --yes --ignore-scripts --package=https://codeload.github.com/jxi94099-blip/ST-Bai-Discord-Gallery/tar.gz/refs/heads/main?version=2.10.0 bai-discord-install . --managed
 ```
 
 第一次安装或升级服务端后重启酒馆。之前已选择「管理员转发」的设备可以继续用管理员开放的帖子。此模式可以逐张发送或合并成一条评论，也支持无损清理生图参数和核对已上传图片。管理员转发的上传记录随酒馆账号共享。
@@ -74,7 +91,7 @@ npx --yes --ignore-scripts --package=https://codeload.github.com/jxi94099-blip/S
 
 Docker 使用官方配置时，在容器内以运行酒馆的账号执行同一条命令，再重启容器。`/home/node/app/plugins` 需要挂载到持久目录。安装器会跟随官方镜像的 `config.yaml` 链接修改挂载中的配置。使用自定义 `--configPath` 时，把该配置文件路径附在命令末尾。
 
-也可以使用 [VPS 服务端 ZIP](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-vps-2.9.7.zip?raw=true)。将包内的 `bai-discord` 目录放进酒馆根目录的 `plugins`，在酒馆配置里设置 `enableServerPlugins: true`，再重启。已有同名插件时，用包内的程序文件覆盖，保留 `data`。
+也可以使用 [VPS 服务端 ZIP](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/releases/download/v2.14.0/st-bai-discord-vps-2.10.0.zip)。将包内的 `bai-discord` 目录放进酒馆根目录的 `plugins`，在酒馆配置里设置 `enableServerPlugins: true`，再重启。已有同名插件时，用包内的程序文件覆盖，保留 `data`。
 
 </details>
 
@@ -115,7 +132,7 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 1. 打开「待发标记」，选一个已保存的目标帖子。「标记来源」可选全部来源、柏宝绘或星航仪。
 2. 可把已勾选的图标记为待发，也可以在「追踪角色」里选角色，再点「添加追踪规则」。角色规则只收建立规则之后新增的图，旧图可以手动勾选加入。
 3. 同一帖子可以加多条规则。要发到两个帖子，就切换目标帖子再加一条。各帖子各自计数、启停和去重。同一张图可以发到两个不同的目标帖子。
-4. 勾选该帖子的「满 10 张自动发送」。酒馆页面在前台且图库投递窗口关闭时约每 30 秒检查，达到 10 张后按选定的发送网络合并发送。附件过大时会自动拆分。不到 10 张也可点「现在发送」。遇到未确认或发送失败时，可以在发送记录里核对，再恢复该队列。
+4. 勾选该帖子的「满 10 张自动发送」。浏览器直连和旧 VPS 服务端在酒馆页面前台、图库窗口关闭时运行队列。启用新版 VPS 后台队列后，服务端按既有规则合并发送。附件过大时会自动拆分。不到 10 张也可点「现在发送」。遇到未确认或发送失败时，可以在发送记录里核对，再恢复该队列。
 5. 只想丢掉当前排队的图时，点「清空待发标记」。追踪规则和自动发送的设置会保留，之后新增的图仍会入队。想结束这个帖子的整个队列，再用「清空标记并停止追踪」。
 6. 每条追踪规则可以单独勾选「发送后删除原图」，默认关闭。它只处理按该规则追踪、自动发送且收到 Discord 确认的图。同一张图还在当前浏览器的其他帖子队列里待发时，会等其他队列处理完。手动上传的图和 Discord 上的附件会保留。删除酒馆原图后，聊天里引用它的图片可能无法显示。
 7. 开启「发送后删除原图」后，还可勾选「删图后清理上传记录」。原图删除成功且图库里没有同图副本时，才清理这条规则对应帖子的确认记录。个人 VPS 或浏览器直连需要 2.9.6 或更新的服务端提供图库核对，管理员转发需要 2.9.7。其他存档的星航仪待发标记会保留，切回对应存档时继续处理。
@@ -124,7 +141,7 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 
 在图片预览点「跳过自动发送」，可将这张图从所有待发队列移除。角色追踪、重新标记和队列自动删除都会跳过这张图，图库里的手动上传仍可使用。点「恢复自动发送」后，符合追踪规则的图片可以重新入队，也可以手动重新标记。
 
-待发队列、追踪规则和单张图的跳过设置可随酒馆账号同步。开启同步后，由一台设备执行待发队列，图库里的手动上传仍可在各设备使用。换设备或把酒馆地址从 HTTP 换成 HTTPS 时，可到「跨设备同步 → 在此设备自动发送」切换。个人 VPS 或浏览器直连用户更新扩展即可使用。管理员转发用户更新服务端到 2.9.0 后，也可以在批量选择和队列里识别待确认的记录。
+待发队列、追踪规则和单张图的跳过设置可随酒馆账号同步。浏览器执行队列时，开启同步后由一台设备执行待发队列。启用新版 VPS 后台队列时，同一个酒馆账号由服务端统一执行。换设备或把酒馆地址从 HTTP 换成 HTTPS 时，可到「跨设备同步 → 在此设备自动发送」切换。个人 VPS 或浏览器直连用户更新扩展即可使用。管理员转发用户更新服务端到 2.9.0 后，也可以在批量选择和队列里识别待确认的记录。
 
 ## 评论方式
 
@@ -160,4 +177,11 @@ VPS 读取当前酒馆账号自己的图库，核对图片后发给 Discord。�
 
 旧的待确认图片会跳过，队列继续发送其余图片。若已在 Discord 核对这些图片尚未发出，可以在「发送记录」单张重试，或点「核对后重试 N 张」，选择「逐张发送」或「合并发送」。合并重试会按目标和原来的生图参数清理设置分组，每条回复最多 10 张。
 
-[2.13.0 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/blob/main/downloads/st-bai-discord-gallery-2.13.0.zip?raw=true) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)
+[2.14.0 扩展下载包](https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery/releases/download/v2.14.0/st-bai-discord-gallery-2.14.0.zip) · [Discord Webhook 文档](https://docs.discord.com/developers/resources/webhook#execute-webhook) · [SillyTavern 服务端插件文档](https://docs.sillytavern.app/for-contributors/server-plugins/)
+
+
+## 生图扩展接入
+
+成品写入酒馆后，在页面发送名为 universal-gallery:generated 的 CustomEvent。事件的 detail 带 version: 1、稳定的 sourceId、用于图库显示的 sourceLabel，以及 images 数组。每张图使用 { kind: 'generated-output', src: '/user/images/目录/文件.png' }。role 和 chatId 可选。垫图、参考图和预览图的导入流程不发送成品通知。
+
+[通用收图事件示例](https://github.com/jxi94099-blip/ST-Universal-Gallery-Delivery#生图扩展接入)

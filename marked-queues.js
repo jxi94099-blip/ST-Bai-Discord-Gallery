@@ -1,7 +1,8 @@
+import { isStarMapSource } from './intake.js';
 import { matchingTarget } from './role-routing.js';
 
 export function marksFor(images, source, role) {
-    return images.filter(image => (source === 'all' || image.source === source) && (!role || image.role === role));
+    return images.filter(image => (source === 'all' || image.source === source || (isStarMapSource(source) && isStarMapSource(image.source))) && (!role || image.role === role));
 }
 
 export function addMarks(queue, images) {
@@ -17,7 +18,7 @@ export function addMarks(queue, images) {
 }
 
 export function trackRole(queue, role, source, images) {
-    if (queue.rules.some(rule => rule.role === role && rule.source === source)) return false;
+    if (queue.rules.some(rule => rule.role === role && (rule.source === source || (isStarMapSource(source) && isStarMapSource(rule.source))))) return false;
     queue.rules.push({ role, source, seen: marksFor(images, source, role).map(image => image.src) });
     return true;
 }

@@ -192,9 +192,10 @@ test('new forum posts use the full title as the saved label and track first-post
 test('eligible gallery paths retain literal image names for deletion and reject external paths', () => {
     assert.equal(galleryImagePath('柏宝绘_测试', '首楼 #1.png', false), 'user/images/柏宝绘_测试/首楼 #1.png');
     assert.equal(galleryImagePath('柏宝绘_测试', '首楼 #1.png'), '/user/images/%E6%9F%8F%E5%AE%9D%E7%BB%98_%E6%B5%8B%E8%AF%95/%E9%A6%96%E6%A5%BC%20%231.png');
-    for (const folder of ['柏宝绘_画师串', '柏宝绘_试/../test', 'other']) {
+    for (const folder of ['柏宝绘_画师串', '柏宝绘_试/../test']) {
         assert.throws(() => galleryImagePath(folder, 'image.png', false), { status: 400 });
     }
+    assert.equal(galleryImagePath('custom/output', 'image.png'), '/user/images/custom/output/image.png');
     assert.throws(() => galleryImagePath('柏宝绘_测试', '..\\image.png', false), { status: 400 });
 });
 

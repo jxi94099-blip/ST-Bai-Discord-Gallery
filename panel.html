@@ -22,6 +22,7 @@
       <div class="bd-section-top">
         <div><h2 id="bd-gallery-title">图库</h2><p class="bd-muted" data-ref="galleryInfo" role="status"></p></div>
         <div class="bd-bulk-actions">
+          <button type="button" class="bd-button bd-subtle" data-action="open-intake">收图来源</button>
           <details class="bd-select-menu" data-ref="selectMenu">
             <summary class="bd-button bd-subtle">选择 <i class="fa-solid fa-chevron-down" aria-hidden="true"></i></summary>
             <div class="bd-select-options">
@@ -268,7 +269,7 @@
       <option value="managed" hidden>管理员转发</option>
     </select></label>
     <p class="bd-muted">两种方式都使用你自己保存的帖子和 Webhook，可以添加已有帖子或新建帖子。经 VPS 发送沿用当前酒馆地址和端口。</p>
-    <a href="https://github.com/jxi94099-blip/ST-Bai-Discord-Gallery#vps" target="_blank" rel="noopener noreferrer">VPS 部署说明</a>
+    <p class="bd-muted">VPS 两种方式需要安装图库投递配套的服务端插件。</p>
     <p class="bd-notice" data-ref="networkStatus" role="status" hidden></p>
     <div class="bd-form-actions bd-network-actions">
       <div class="bd-network-links">
@@ -393,4 +394,23 @@
     <label class="bd-preview-check"><input type="checkbox" data-ref="previewDeleteProtection"> 删除保护</label>
   </div>
   <p class="bd-notice" data-ref="previewAutoSendStatus" role="status" hidden></p>
+</dialog>
+
+<dialog class="bd bd-modal" data-dialog="intake" aria-labelledby="bd-intake-title">
+  <header class="bd-modal-header"><h2 id="bd-intake-title">收图来源</h2><button type="button" class="bd-icon" data-action="close-intake" aria-label="关闭"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></header>
+  <p class="bd-muted">接入统一成品通知的插件会自动出现在图片来源。也可以监听只存生图成品的目录，或手动选图。</p>
+  <form class="bd-form" data-ref="watchForm">
+    <label class="bd-field">成品目录<input name="folder" placeholder="例如 我的生图插件/雪地" required maxlength="512"></label>
+    <label class="bd-field">来源名称<input name="label" placeholder="例如 我的生图插件" required maxlength="60"></label>
+    <label class="bd-field">角色（可选）<input name="role" maxlength="255"></label>
+    <button class="bd-button bd-subtle" type="submit">监听这个成品目录</button>
+  </form>
+  <p class="bd-muted">目录相对于酒馆账号的 images 目录。添加后只收新图。目录监听需要安装图库投递的服务端。</p>
+  <ul class="bd-destination-list" data-ref="watchList" aria-label="已监听的成品目录"></ul>
+  <form class="bd-form" data-ref="manualIntakeForm">
+    <label class="bd-field">酒馆原图地址<input name="image" placeholder="粘贴聊天中的原图地址"></label>
+    <label class="bd-field">或选择图片文件<input name="files" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple></label>
+    <button class="bd-button bd-primary" type="submit">收录选中的图片</button>
+  </form>
+  <p class="bd-notice" data-ref="intakeStatus" role="status" hidden></p>
 </dialog>

@@ -6,10 +6,12 @@ import { fileURLToPath } from 'node:url';
 import { stripGenerationMetadata } from './image-metadata.mjs';
 import { stripStealthPng } from './stealth-png.mjs';
 import nacl from './tweetnacl.cjs';
+import { createLibrary } from './library.mjs';
+import { imagePath } from './intake.mjs';
 
 export const info = {
     id: 'bai-discord',
-    version: '2.9.7',
+    version: '2.10.0',
     name: '图库投递',
     description: '将图库中选中的图片发到指定的 Discord 帖子。',
 };
@@ -30,9 +32,6 @@ const discordHosts = new Set(['discord.com', 'www.discord.com', 'discordapp.com'
 const apiBase = 'https://discord.com/api/v10/webhooks';
 const folderPrefix = '柏宝绘_';
 const previewFolder = '柏宝绘_画师串';
-// Matches 星航仪's saved illustration names in ordinary character folders.
-const starmapFilename = /^illust_\d{8}_\d{6}_(?:0|[1-9]\d{0,2})\.(?:png|jpe?g|webp)$/i;
-const starmapImportFilename = /^illust_import_[a-f0-9]{64}\.(?:png|jpg|webp|gif)$/i;
 
 class RequestError extends Error {
     constructor(status, message, code) {
@@ -113,12 +112,8 @@ function isImage(bytes, mime) {
 
 async function readGalleryImage(userImages, folder, fileName) {
     const folders = typeof folder === 'string' && folder ? folder.split('/') : [];
-    const moved = typeof folder === 'string' && (!folder || folders.length > 1);
-    const validOldFolder = safeName(folder) && (folder.startsWith(folderPrefix) || starmapFilename.test(fileName) || starmapImportFilename.test(fileName));
-    const validNewFolder = moved && folders.length <= 8 && folders.every(safeName) && starmapFilename.test(fileName);
-    if (!safeName(fileName) || folders.includes(previewFolder) || (!validOldFolder && !validNewFolder)) {
-        throw new RequestError(400, '只能发送柏宝绘或星航仪图库内的图片。');
-    }
+    try { imagePath(folder, fileName); }
+    catch { throw new RequestError(400, '只能使用当前账号图库内的原图。'); }
     const mime = imageTypes[extname(fileName).toLowerCase()];
     if (!mime) throw new RequestError(415, '仅支持 PNG、JPEG、WebP 和 GIF。');
     try {
@@ -273,9 +268,6 @@ async function galleryHashes({ request }) {
                 continue;
             }
             if (!imageTypes[extname(name).toLowerCase()]) continue;
-            const included = starmapFilename.test(name) || (folders.length === 1
-                && (folders[0].startsWith(folderPrefix) || starmapImportFilename.test(name)));
-            if (!included) continue;
             if (!entry.isFile()) throw changed();
             const source = join(path, name);
             const info = await stat(source);
@@ -416,6 +408,119 @@ export async function init(router, {
         });
     }
 
+
+    async function setLibraryRuntime({ request }) {
+        const body = request.body ?? {};
+        if (!Array.isArray(body.targets) || body.targets.length > 50 || !body.webhooks || typeof body.webhooks !== 'object') {
+            throw new RequestError(400, '发送设置无效。');
+        }
+        const targets = [];
+        const webhooks = {};
+        if (body.mode === 'vps') {
+            for (const target of body.targets) {
+                if (typeof target.id !== 'string' || target.id.length > 120 || !idPattern.test(target.threadId) || !idPattern.test(target.guildId)) continue;
+                const hook = Object.hasOwn(body.webhooks, target.webhookId) ? body.webhooks[target.webhookId] : null;
+                if (!hook || !idPattern.test(hook.id) || typeof hook.token !== 'string' || !/^[\w-]{30,150}$/.test(hook.token)) continue;
+                targets.push({ id: target.id, guildId: target.guildId, threadId: target.threadId, webhookId: hook.id,
+                    label: String(target.label || '').slice(0, 100), folder: String(target.folder || '').slice(0, 255),
+                    roleNames: Array.isArray(target.roleNames) ? target.roleNames.filter(role => typeof role === 'string' && role.length <= 255).slice(0, 100) : [] });
+                webhooks[hook.id] = { id: hook.id, token: hook.token };
+            }
+        }
+
+        if (body.mode === 'vps' && body.receipts && typeof body.receipts === 'object' && !Array.isArray(body.receipts)) {
+            const ledger = await personalContext(request);
+            let changed = false;
+            for (const [id, incoming] of Object.entries(body.receipts).slice(-2500)) {
+                if (!receiptIdPattern.test(id) || ledger.state.receipts[id] || !incoming || typeof incoming !== 'object') continue;
+                const messageId = typeof incoming.messageId === 'string' && idPattern.test(incoming.messageId) ? incoming.messageId : undefined;
+                const pending = incoming.pending === true || undefined;
+                const reviewed = incoming.reviewed === 'uploaded' ? 'uploaded' : undefined;
+                if (!messageId && !pending && !reviewed) continue;
+                ledger.state.receipts[id] = { messageId, pending, reviewed };
+                changed = true;
+            }
+            if (changed) await ledger.save();
+        }
+        return library.syncRuntime(request.user, { ...body, targets, webhooks });
+
+    }
+
+    async function personalContext(request) {
+        const profile = createHash('sha256').update(request.user.directories.root).digest('hex');
+        const configuration = await library.load(request.user);
+        const file = join(storageDirectory, 'personal-' + profile + '.json');
+        const stored = await loadState(file);
+        const state = { targets: configuration.targets, webhooks: configuration.webhooks, receipts: stored.receipts };
+        return { request, state, save: () => saveState(file, { receipts: state.receipts }) };
+    }
+
+    const library = createLibrary({
+        active, storageDirectory,
+        failure: (status, message, code) => new RequestError(status, message, code),
+        validateFile: (root, reference) => readGalleryImage(root, reference.folder, reference.fileName),
+        async deliver(runtime) {
+            const request = { user: runtime.user };
+            const context = runtime.mode === 'managed' ? await managedContext(request) : await personalContext(request);
+            return {
+                targets: context.state.targets,
+                async receipt(target, reference) {
+                    let image;
+                    try { image = await prepareImage(request.user.directories.userImages, reference, false); }
+                    catch (error) { if (error instanceof RequestError) return { unreadable: true }; throw error; }
+                    const ids = imageReceiptIds(target.threadId, image);
+                    const records = ids.map(id => context.state.receipts[id]);
+                    return { ids, pending: records.some(item => item?.pending), uploaded: records.some(isRecordedUpload),
+                        messageId: records.find(isRecordedUpload)?.messageId };
+                },
+                async send(target, images) {
+                    context.request.body = { targetId: target.id, threadId: target.threadId, stripMetadata: true, resendUploaded: false };
+                    const dispatch = async batch => {
+                        try { return await sendImages(context, batch); }
+                        catch (error) {
+                            if (error.code !== 'split-batch' || batch.length < 2) throw error;
+                            const middle = Math.ceil(batch.length / 2);
+                            const first = await dispatch(batch.slice(0, middle));
+                            if (first.some(result => !result.status)) return [...first, ...batch.slice(middle).map(() => ({ error: '本批未完成。' }))];
+                            return [...first, ...await dispatch(batch.slice(middle))];
+                        }
+                    };
+                    return dispatch(images);
+                },
+                async prune(ids) {
+                    const inventory = new Set((await galleryHashes({ request })).hashes);
+                    const stale = ids.filter(id => !inventory.has(id.split(':')[1]));
+                    for (const id of stale) delete context.state.receipts[id];
+                    if (stale.length) await context.save();
+                },
+            };
+        },
+        onError: () => console.warn('[图库投递] 后台图库任务未能完整执行。'),
+    });
+
+    route('get', '/library', async ({ request }) => library.view(await library.load(request.user)), true);
+    route('post', '/library/refresh', ({ request }) => library.refresh(request.user), true);
+    route('post', '/library/archive', ({ request }) => library.replaceArchive(request.user, request.body), true);
+    route('post', '/library/remove-missing', ({ request }) => library.removeMissing(request.user, request.body?.paths), true);
+    route('post', '/library/intake', ({ request }) => library.add(request.user, request.body), true);
+    route('post', '/library/folder', ({ request }) => library.setFolder(request.user, request.body?.action, request.body?.folder), true);
+    route('post', '/library/runtime', setLibraryRuntime, true);
+    route('get', '/personal/receipts', async ({ request }) => (await personalContext(request)).state.receipts, true);
+    route('post', '/personal/send', async ({ request }) => sendOne(await personalContext(request)), true);
+    route('post', '/personal/send-batch', async ({ request }) => sendBatch(await personalContext(request)), true);
+    router.get('/library/events', (request, response) => {
+        if (!request.user?.directories?.root || !request.user?.directories?.userImages) return response.status(401).end();
+        response.set('Content-Type', 'text/event-stream');
+        response.set('Cache-Control', 'no-store');
+        response.set('X-Accel-Buffering', 'no');
+        response.flushHeaders?.();
+        response.write('event: library\ndata: ready\n\n');
+        const unsubscribe = library.subscribe(request.user, revision => response.write('event: library\ndata: ' + revision + '\n\n'));
+        const heartbeat = setInterval(() => response.write(': alive\n\n'), 20_000);
+        heartbeat.unref?.();
+        response.on('close', () => { clearInterval(heartbeat); unsubscribe(); });
+    });
+
     route('get', '/relay/status', async () => {
         try {
             const status = await fetchDiscord('https://discord.com/api/v10/gateway', { redirect: 'error', signal: AbortSignal.timeout(5_000) });
@@ -446,7 +551,7 @@ export async function init(router, {
         const publicKey = decode(sender, 43);
         const nonceBytes = decode(nonce, 32);
         if (publicKey.length !== nacl.box.publicKeyLength || nonceBytes.length !== nacl.box.nonceLength) throw invalid();
-        const opened = nacl.box.open(decode(ciphertext, 48_000), nonceBytes, publicKey, relayKeys.secretKey);
+        const opened = nacl.box.open(decode(ciphertext, 1_600_000), nonceBytes, publicKey, relayKeys.secretKey);
         if (!opened) throw invalid();
         let sealed;
         try {
@@ -468,7 +573,9 @@ export async function init(router, {
         if (usedEnvelopes.size >= 8192) throw new RequestError(503, 'VPS 正忙，请稍后再发送。', 'relay-not-sent');
         usedEnvelopes.set(replayId, expires);
         const context = { request: { user: request.user, body: data } };
-        return data?.operation === 'inspect' ? inspectRelayImages(context) : relayWebhook(context, fetchDiscord);
+        if (data?.operation === 'library-runtime') return setLibraryRuntime(context);
+        if (data?.operation === 'inspect') return inspectRelayImages(context);
+        return relayWebhook(context, fetchDiscord);
     }, true);
 
     async function managedSettings(request) {
@@ -552,6 +659,72 @@ export async function init(router, {
             throw new RequestError(400, '请选择 1–40 张待核对的图片及核对结果。');
         }
         const { state, save } = await managedContext(request);
+        const threads = new Map(state.targets.map(target => [target.id, target.threadId]));
+        const updated = [];
+        for (const [index, reference] of images.entries()) {
+            const thread = threads.get(reference?.targetId);
+            if (!thread || thread !== reference.threadId) continue;
+            let image;
+            try {
+                image = await prepareImage(request.user.directories.userImages, reference, false);
+            } catch (error) {
+                if (error instanceof RequestError) continue;
+                throw error;
+            }
+            const ids = imageReceiptIds(thread, image).filter(id => state.receipts[id]);
+            if (!ids.some(id => state.receipts[id]?.pending)) continue;
+            for (const id of ids) {
+                const { messageId } = state.receipts[id];
+                state.receipts[id] = { reviewed: disposition, ...(disposition === 'uploaded' && messageId && { messageId }) };
+            }
+            if (ids.length) updated.push(index);
+        }
+        if (updated.length) await save();
+        return { updated };
+    }, true);
+
+    route('post', '/personal/check', async ({ request }) => {
+        const { images, includeKeys } = request.body ?? {};
+        if (!Array.isArray(images) || images.length > 40) throw new RequestError(400, '每次最多核对 40 张图片。');
+        const { state } = await personalContext(request);
+        const threads = new Map(state.targets.map(target => [target.id, target.threadId]));
+        const recordedThreads = new Set(Object.keys(state.receipts).map(key => key.split(':', 1)[0]));
+        const results = [];
+        const receiptKeys = [];
+        for (const reference of images) {
+            const threadId = threads.get(reference?.targetId);
+            if (!threadId) {
+                results.push('unavailable');
+                receiptKeys.push([]);
+                continue;
+            }
+            let result = 'new';
+            let keys = [];
+            if (recordedThreads.has(threadId)) {
+                try {
+                    const image = await prepareImage(request.user.directories.userImages, reference, false);
+                    const ids = imageReceiptIds(threadId, image);
+                    if (ids.some(id => state.receipts[id]?.pending)) result = 'pending';
+                    else {
+                        keys = ids.filter(id => isRecordedUpload(state.receipts[id]));
+                        if (keys.length) result = 'sent';
+                    }
+                } catch {
+                    result = 'unreadable';
+                }
+            }
+            results.push(result);
+            receiptKeys.push(keys);
+        }
+        return { results, ...(includeKeys === true && { receiptKeys }) };
+    }, true);
+
+    route('post', '/personal/resolve-pending', async ({ request }) => {
+        const { images, disposition } = request.body ?? {};
+        if (!Array.isArray(images) || !images.length || images.length > 40 || !['uploaded', 'new'].includes(disposition)) {
+            throw new RequestError(400, '请选择 1–40 张待核对的图片及核对结果。');
+        }
+        const { state, save } = await personalContext(request);
         const threads = new Map(state.targets.map(target => [target.id, target.threadId]));
         const updated = [];
         for (const [index, reference] of images.entries()) {
@@ -738,4 +911,33 @@ export async function init(router, {
         }
         return pruneManagedReceipts(request, ids);
     }, true);
+
+    async function prunePersonalReceipts(request, ids) {
+        const { state, save } = await personalContext(request);
+        const { hashes } = await galleryHashes({ request });
+        const present = new Set(hashes);
+        let removed = 0;
+        const allowed = new Set(state.targets.map(target => target.threadId));
+        for (const id of new Set(ids ?? Object.keys(state.receipts))) {
+            const receipt = state.receipts[id];
+            const [threadId, hash] = id.split(':');
+            const eligible = isRecordedUpload(receipt) || (!ids && receipt?.reviewed === 'new' && !receipt.pending);
+            if (receiptIdPattern.test(id) && (!ids || allowed.has(threadId)) && eligible && !present.has(hash)) {
+                delete state.receipts[id];
+                removed++;
+            }
+        }
+        if (removed) await save();
+        return { removed };
+    }
+    route('post', '/personal/prune-receipts', ({ request }) => prunePersonalReceipts(request), true);
+    route('post', '/personal/prune-selected-receipts', ({ request }) => {
+        const { ids } = request.body ?? {};
+        if (!Array.isArray(ids) || !ids.length || ids.length > 5_000 || ids.some(id => typeof id !== 'string' || !receiptIdPattern.test(id))) {
+            throw new RequestError(400, '上传记录范围无效。');
+        }
+        return prunePersonalReceipts(request, ids);
+    }, true);
+    await library.start();
+    return { close: () => library.close() };
 }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { galleryImagePath } from '../browser-delivery.js';
-import { isStarPortNotice, starmapChatGallery } from '../starmap-gallery.js';
+import { isStarPortNotice, starMapChatIdentity, starMapReadNotice, starmapChatGallery } from '../starmap-gallery.js';
 
 const image = index => `user/images/角色/illust_20261205_101402_${index}.png`;
 
@@ -68,4 +68,42 @@ test('recognizes only StarPort final-output notices for archive refresh', () => 
     assert.equal(isStarPortNotice(notice), true);
     assert.equal(isStarPortNotice({ ...notice, images: [{ kind: 'reference' }] }), false);
     assert.equal(isStarPortNotice({ ...notice, sourceId: 'other-plugin' }), false);
+});
+
+test('falls back to the public per-message reader when the archive bridge fails', async () => {
+    const imageUrl = 'user/images/角色/illust_20261206_131501_456.png';
+    const previous = 'user/images/角色/illust_20261206_131502_789.png';
+    const context = { chatId: 'archive-a', chat: [{ active: [{ imageUrl, versions: [{ imageUrl: previous }] }] }] };
+    let status;
+    const images = await starmapChatGallery({
+        context,
+        onRead: result => { status = result; },
+        bridge: {
+            getChatGalleryImages() { throw new Error('bridge not ready'); },
+            readMessageIllustrations(message) { return message.active; },
+        },
+        readGallery: () => assert.fail('public reader is available'),
+    });
+    assert.equal(starMapChatIdentity(context), 'archive-a');
+    assert.equal(images.length, 1);
+    assert.equal(images[0].fileName, 'illust_20261206_131501_456.png');
+    assert.deepEqual(status, { available: true, returned: 1, local: 1 });
+});
+
+test('uses the image URL when a bridge record has an unusable src and reports a missing integration separately', async () => {
+    const context = { chat: [] };
+    let status;
+    const images = await starmapChatGallery({
+        context,
+        bridge: { getChatGalleryImages: () => [{ src: 'blob:preview', imageUrl: '/user/images/角色/illust_20261206_131501_456.png' }] },
+        onRead: result => { status = result; },
+    });
+    assert.equal(images.length, 1);
+    assert.equal(starMapReadNotice(status), '');
+    await starmapChatGallery({
+        context, bridge: null, readGallery: async () => null, renderedGallery: () => [],
+        onRead: result => { status = result; },
+    });
+    assert.match(starMapReadNotice(status), /接口尚未读取到/);
+    assert.match(starMapReadNotice({ available: true, local: 0 }), /没有可收录/);
 });
