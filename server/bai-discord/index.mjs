@@ -13,7 +13,7 @@ import { createReceiptInventory } from './receipt-inventory.mjs';
 
 export const info = {
     id: 'bai-discord',
-    version: '2.11.0',
+    version: '2.11.1',
     name: '图库投递',
     description: '将图库中选中的图片发到指定的 Discord 帖子。',
 };
@@ -677,7 +677,10 @@ export async function init(router, {
             }
             if (ids.length) updated.push(index);
         }
-        if (updated.length) await save();
+        if (updated.length) {
+            await save();
+            library.schedule(request.user);
+        }
         return { updated };
     }, true);
 
@@ -707,7 +710,10 @@ export async function init(router, {
             }
             if (ids.length) updated.push(index);
         }
-        if (updated.length) await save();
+        if (updated.length) {
+            await save();
+            library.schedule(request.user);
+        }
         return { updated };
     }, true);
 

@@ -304,16 +304,29 @@ export function createLibrary({ storageDirectory, active, database, validateFile
         }
         if (changed) await commit();
         const activeQueues = state.queues.filter(queue => queue.enabled);
+        const waiting = [];
         for (const { queue, target, routePaths } of markedDispatches(activeQueues, processor.targets)) {
             const completed = new Set();
             const candidates = [];
+            let pending = 0;
+            let unavailable = 0;
             for (const image of queue.images) {
-                if (excluded.has(image.src) || (isStarMapSource(image.source) && !archivePaths.has(image.src)) || (routePaths && !routePaths.has(image.src))) continue;
+                if (excluded.has(image.src) || (routePaths && !routePaths.has(image.src))) continue;
+                if (isStarMapSource(image.source) && !archivePaths.has(image.src)) {
+                    unavailable++;
+                    continue;
+                }
                 const receipt = await processor.receipt(target, image);
-                if (receipt.uploaded && !receipt.pending) completed.add(image.src);
-                else if (!receipt.pending && !receipt.unreadable) candidates.push(image);
+                if (receipt.pending) pending++;
+                else if (receipt.unreadable) unavailable++;
+                else if (receipt.uploaded) completed.add(image.src);
+                else candidates.push(image);
             }
             if (completed.size) { queue.images = queue.images.filter(image => !completed.has(image.src)); await commit(); }
+            if (candidates.length < limit && candidates.length + pending + unavailable >= limit) {
+                const details = [pending && pending + ' 张待核对', unavailable && unavailable + ' 张原图不可用或不在当前画廊'].filter(Boolean);
+                waiting.push(target.label + '可发送 ' + candidates.length + '/' + limit + ' 张（' + details.join('，') + '）');
+            }
             if (candidates.length >= limit) {
                 const images = candidates.slice(0, limit);
                 if (queue.targetId === roleDistributionTarget.id) pinMarkedRoutes(images.map(image => ({ image, target })));
@@ -337,6 +350,12 @@ export function createLibrary({ storageDirectory, active, database, validateFile
         }
         for (const { target, queue } of markedDispatches(activeQueues, processor.targets)) {
             await cleanConfirmed(state, target, queue, processor);
+        }
+        const status = waiting.join(' · ');
+        if ((state.status ?? '') !== status) {
+            state.status = status;
+            state.revision++;
+            await save(state);
         }
         trackedByAccount.set(key, { queueRevision: state.queueRevision, images: tracked });
     }

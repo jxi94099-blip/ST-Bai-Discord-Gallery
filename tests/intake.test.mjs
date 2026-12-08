@@ -107,6 +107,54 @@ test('server watches a configured output folder without a browser and only sends
     assert.equal(sends.length, 1);
 });
 
+
+test('reports a 48-image queue with too few eligible images, then resumes in batches after review', async t => {
+    const root = await mkdtemp(join(tmpdir(), 'ugd-marked-review-'));
+    const user = { directories: { root: join(root, 'user'), userImages: root } };
+    const target = { id: 'post', threadId: '120000000000000001', label: '测试帖子' };
+    const images = Array.from({ length: 48 }, (_, index) => ({ ...image(index), index }));
+    const pending = new Set(images.slice(0, 39).map(shot => shot.src));
+    const sent = new Set();
+    const batches = [];
+    const gallery = createLibrary({
+        storageDirectory: root, active: new Set(), validateFile: async () => {},
+        failure: (status, message, code) => Object.assign(new Error(message), { status, code }),
+        deliver: async () => ({
+            targets: [target],
+            async receipt(post, shot) {
+                return { uploaded: sent.has(shot.src), pending: pending.has(shot.src), unreadable: shot.index === 47 };
+            },
+            async send(post, shots) {
+                batches.push(shots.length);
+                for (const shot of shots) sent.add(shot.src);
+                return shots.map(() => ({ status: 'sent' }));
+            },
+        }),
+    });
+    t.after(async () => { await gallery.close(); await rm(root, { recursive: true, force: true }); });
+    async function until(predicate) {
+        for (let attempt = 0; attempt < 60; attempt++) {
+            const state = await gallery.load(user);
+            if (predicate(state)) return state;
+            await delay(100);
+        }
+        assert.fail('Queued review did not finish');
+    }
+    const queue = { targetId: target.id, threadId: target.threadId, enabled: true, images, rules: [] };
+    await gallery.syncRuntime(user, { mode: 'vps', queues: [queue], excluded: [], protected: [], queueRevision: 0 });
+    const waiting = await until(state => state.status.includes('39 张待核对'));
+    assert.match(waiting.status, /8\/10 张.*1 张原图不可用/);
+    assert.equal(waiting.queues[0].images.length, 48);
+    assert.equal(waiting.queues[0].enabled, true);
+    assert.deepEqual(batches, []);
+    pending.clear();
+    gallery.schedule(user);
+    await until(state => state.queues[0].images.length === 8 && !state.status);
+    assert.deepEqual(batches, [10, 10, 10, 10]);
+    assert.equal(sent.size, 40);
+    assert.equal(sent.has(images[47].src), false);
+});
+
 test('archive replacement keeps manual and generated sources apart and removes the previous StarMap archive', async t => {
     const root = await mkdtemp(join(tmpdir(), 'ugd-archive-'));
     const user = { directories: { root, userImages: root } };

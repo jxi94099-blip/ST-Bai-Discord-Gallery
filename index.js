@@ -514,12 +514,12 @@ export async function mount() {
         if (!intake) {
             intake = createIntake({
                 request, account: connection.getAccountId(), onError: intakeError,
-                onChange: ({ available, status }) => {
+                onChange: ({ available }) => {
                     redrawIntake();
                     if (available && connection.getNetworkMode() !== 'browser') {
                         void connection.refreshRuntime().then(() => {
                             state.marked = readMarkedQueues();
-                            if (!state.queueBusy && dialogs.marked.open) renderMarkedForm(status);
+                            if (!state.queueBusy && dialogs.marked.open) renderMarkedForm();
                         }).catch(() => {});
                     }
                     kickQueue();
@@ -2204,6 +2204,9 @@ export async function mount() {
         refs.markedTracking.textContent = progress + (awaitingCleanup ? ` · ${awaitingCleanup} 张待清理` : '')
             + (otherDevice ? ' · 由另一台设备自动发送，可在「跨设备同步」中切换' : '');
         refs.markedRoutingHelp.hidden = !byRole;
+        refs.markedNetworkHelp.textContent = delivery.serverRunsMarked()
+            ? '由 VPS 检查队列，关闭页面后也会继续。'
+            : '关闭图库窗口后，保持酒馆页面在前台，浏览器才会检查队列。';
         markedFields.enabled.checked = queue?.enabled === true;
         refs.markedEnableLabel.textContent = queue && !queue.enabled ? '恢复满 10 张自动发送' : '满 10 张自动发送';
         for (const field of [markedFields.targetId, markedFields.source, markedFields.enabled]) field.disabled = state.queueBusy;
@@ -2219,7 +2222,7 @@ export async function mount() {
         actions['remove-marked-queue'].disabled = state.queueBusy || !queue;
         actions['reconnect-marked'].hidden = !state.markedSyncIssue && !delivery.isSyncPaired();
         actions['reconnect-marked'].disabled = state.queueBusy;
-        showMessage(refs.markedNotice, message ?? (state.markedSyncIssue || queue?.issue), message ? '' : 'warning');
+        showMessage(refs.markedNotice, message ?? (state.markedSyncIssue || queue?.issue || delivery.markedRuntimeIssue()), message ? '' : 'warning');
     }
 
     function setMarkedTargets(preferred) {
@@ -2240,6 +2243,15 @@ export async function mount() {
         renderMarkedForm();
         dialogs.marked.returnValue = '';
         dialogs.marked.showModal();
+        if (delivery.getNetworkMode() !== 'browser') {
+            void delivery.refreshRuntime().then(() => {
+                if (!dialogs.marked.open || state.queueBusy) return;
+                state.marked = readMarkedQueues();
+                renderMarkedForm();
+            }).catch(error => {
+                if (dialogs.marked.open) showMessage(refs.markedNotice, niceError(error), 'warning');
+            });
+        }
     }
 
     async function changeMarkedQueue(action, changedRule) {
@@ -2430,9 +2442,11 @@ export async function mount() {
             const targets = availableMarkedTargets(settings?.targets);
             const activeQueues = queues => [roleDistributionTarget, ...targets].map(target => markedQueue(queues, target)).filter(Boolean);
 
+            let scanFailed = Boolean(state.galleryIssue);
             if (scanBai && snapshot.some(queue => queue.enabled && queue.rules.some(rule => ['all', 'bai'].includes(rule.source)))) {
                 const scanned = await fetchGallery(undefined, controller?.signal).catch(() => null);
-                if (scanned && !scanned.failed && !interrupted()) {
+                scanFailed = !scanned || Boolean(scanned.failed);
+                if (!scanFailed && !interrupted()) {
                     legacyImages = scanned.images;
                     loadedLegacy = true;
                     updateSourceOptions();
@@ -2500,7 +2514,7 @@ export async function mount() {
                         await save(queues);
                     }
                 }
-                if (!manualTarget && !interrupted() && !(rescan ? gallery.failed : state.galleryIssue)) {
+                if (!manualTarget && !interrupted() && !scanFailed) {
                     const cleanup = markedDispatches(active, targets).filter(({ target }) => hasTargetWebhook(target));
                     await completeMarkedCleanup(cleanup, queues, save, interrupted, currentStarMap);
                 }

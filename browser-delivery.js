@@ -1156,6 +1156,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         },
         refreshRuntime,
         serverRunsMarked,
+        markedRuntimeIssue: () => serverRunsMarked() ? libraryRuntime.status : '',
         readMarkedQueues: () => visibleMarked().queues,
         readMarkedExclusions: () => visibleMarked().excluded,
         readProtectedImages: () => visibleMarked().protectedPaths,
