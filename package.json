@@ -1,6 +1,6 @@
 {
   "name": "st-bai-discord-gallery",
-  "version": "2.11.1",
+  "version": "2.12.1",
   "private": true,
   "type": "module",
   "description": "图库投递服务端",

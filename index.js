@@ -1,3 +1,4 @@
+import { maxBackupBytes } from './cloud-configuration.js';
 import { connectBrowserDelivery, galleryImagePath, galleryThemeKey, maxShareImages, unboundWebhook } from './browser-delivery.js';
 import { attachedRole, explicitRoleTarget, galleryRoles, gallerySource, isBaiFolder, matchingRole, matchingRoleTarget, matchingTarget, roleName } from './role-routing.js';
 import { createIntake } from './intake-browser.js';
@@ -24,8 +25,9 @@ function currentChatRole() {
     return name ?? context.characters?.[context.characterId]?.name ?? '';
 }
 
-async function request(path, { method = 'GET', data, signal, redirect = 'follow' } = {}) {
-    const headers = globalThis.SillyTavern.getContext().getRequestHeaders();
+async function request(path, { method = 'GET', data, signal, redirect = 'follow', syncAccount } = {}) {
+    const headers = new Headers(globalThis.SillyTavern.getContext().getRequestHeaders());
+    if (syncAccount) headers.set('X-Bai-Sync-Account', encodeURIComponent(syncAccount));
     const response = await fetch(path, {
         method,
         headers,
@@ -744,11 +746,11 @@ export async function mount() {
             : state.sending ? '正在发送图片，可以预览图库。'
                 : state.pruning ? '正在后台核对上传记录。'
                     : state.queueBusy ? '正在更新待发标记，可以继续选图。' : ''));
-        actions['open-qq-share'].hidden = !delivery?.isQQShareUnlocked();
+        actions['open-qq-share'].hidden = !delivery?.isFeatureUnlocked();
         actions['open-qq-share'].disabled = selectionDisabled || !state.selected.size;
         actions['manage-posts'].disabled = inactive || !delivery || Boolean(state.settingsIssue);
         actions['prune-receipts'].disabled = state.pruning || inactive || !delivery;
-        actions['marked-queues'].disabled = inactive || !availableMarkedTargets().length;
+        actions['marked-queues'].disabled = inactive || !delivery;
         actions['role-default'].disabled = inactive || !roleDefaultTargets().length
             || !(state.images.length || currentChatRole() || state.targets.some(target => target.roleNames?.length));
         const waiting = state.marked.reduce((sum, queue) => sum + queue.images.length, 0);
@@ -1165,7 +1167,7 @@ export async function mount() {
         const initialRole = refs.folders.value;
         const scanLegacy = !settingsOnly && (!loadedLegacy || forceScan);
         state.loading = true;
-        for (const action of ['refresh', 'add', 'edit', 'webhooks', 'import', 'new-post', 'sync', 'network']) actions[action].disabled = true;
+        for (const action of ['refresh', 'add', 'edit', 'webhooks', 'import', 'new-post', 'sync', 'backup', 'network']) actions[action].disabled = true;
         renderGallery();
         renderSelection();
         // Tavern Helper has no installed-extension list. Use the host's extension discovery.
@@ -1185,7 +1187,7 @@ export async function mount() {
         const [gallery, settings, extensions] = results;
         let preferred = settingsOnly ? (refs.folders.value ? null : undefined) : refs.targets.value || (refs.folders.value ? '' : undefined);
         for (const action of ['add', 'edit', 'webhooks', 'sync']) actions[action].disabled = settings.status === 'rejected';
-        actions.network.disabled = !delivery;
+        actions.network.disabled = actions.backup.disabled = !delivery;
         if (extensions.status === 'fulfilled' && Array.isArray(extensions.value)) {
             sourceOptions = installedImageSourceOptions(extensions.value);
             updateSourceOptions();
@@ -1461,6 +1463,11 @@ export async function mount() {
     async function openSync() {
         const retry = actions['retry-sync'];
         if (state.loading || state.sending || state.checking || state.queueBusy || retry.disabled || !delivery) return;
+        if (!delivery.isFeatureUnlocked()) {
+            if (dialogs.sync.open) dialogs.sync.close();
+            openFeatureUnlock();
+            return;
+        }
         retry.disabled = true;
         refs.syncForm.reset();
         refs.syncForm.hidden = true;
@@ -1474,15 +1481,29 @@ export async function mount() {
             if (!dialogs.sync.open) return;
             refs.syncPause.hidden = !status.paired;
             if (status.issue) {
+                state.markedSyncIssue = status.issue;
+                if (dialogs.marked.open) renderMarkedForm();
                 retry.hidden = false;
                 showMessage(refs.syncStatus, status.issue, 'warning');
                 return;
+            }
+            if (!status.connected && !status.paired && state.markedSyncIssue) {
+                state.markedSyncIssue = '';
+                if (dialogs.marked.open) renderMarkedForm();
             }
             let needsUnlock = false;
             if (status.connected) {
                 const result = await delivery.getSettings();
                 if (!dialogs.sync.open) return;
+                if (!delivery.isFeatureUnlocked()) {
+                    dialogs.sync.close();
+                    renderSelection();
+                    openFeatureUnlock();
+                    return;
+                }
                 if (result.syncWarning) {
+                    state.markedSyncIssue = result.syncWarning;
+                    if (dialogs.marked.open) renderMarkedForm();
                     needsUnlock = ['sync-password', 'sync-locked'].includes(result.syncWarningCode);
                     retry.hidden = needsUnlock;
                     showMessage(refs.syncStatus, result.syncWarning, 'warning');
@@ -1529,7 +1550,7 @@ export async function mount() {
         renderSelection();
         if (dialogs.marked.open) {
             setMarkedTargets(markedFields.targetId.value);
-            renderMarkedForm('同步已恢复。');
+            renderMarkedForm('同步已连接。自动发送状态请查看队列开关。');
         }
     }
 
@@ -1565,37 +1586,126 @@ export async function mount() {
         });
     }
 
-    function openFeatureUnlock() {
-        const unlocked = delivery.isQQShareUnlocked();
-        refs.shareUnlockForm.reset();
-        refs.shareUnlockForm.hidden = unlocked;
-        actions['lock-qq-share'].hidden = !unlocked;
-        showMessage(refs.shareUnlockStatus, unlocked ? '分享功能已解锁。' : '');
-        dialogs['feature-unlock'].showModal();
+    let stagedBackup;
+    function discardPreview() {
+        stagedBackup = undefined;
+        actions['apply-backup'].hidden = true;
+        showMessage(refs.backupStatus);
+    }
+    function backupMode(importing) {
+        refs.backupForm.reset();
+        discardPreview();
+        refs.backupOut.hidden = importing;
+        refs.backupIn.hidden = !importing;
+        actions['backup-in'].setAttribute('aria-pressed', String(importing));
+        actions['backup-out'].setAttribute('aria-pressed', String(!importing));
+        refs.backupForm.elements.secret.autocomplete = importing ? 'off' : 'new-password';
+        const exists = delivery.hasSavedBackup();
+        refs.savedStatus.textContent = exists ? '本机已有一份备份。再次保存会替换它；导出文件不会替换。' : '清除浏览器数据也会清除本机备份，建议另外导出一份。';
+        actions['load-backup'].hidden = !exists;
+    }
+    function openBackup() {
+        if (!delivery || state.loading || state.sending || state.checking || state.queueBusy) return;
+        backupMode(false);
+        dialogs.backup.showModal();
+    }
+    function runBackup(operation) {
+        const form = refs.backupForm;
+        const password = form.elements.secret.value;
+        const file = form.elements.backupFile.files?.[0];
+        const preview = stagedBackup;
+        discardPreview();
+        return handleConfig(form, actions['close-backup'], refs.backupStatus, '正在处理设置备份…', async () => {
+            if (operation === 'apply') {
+                if (!preview) throw new Error('请先预览备份。');
+                await preview.apply();
+                dialogs.backup.close();
+                state.results = [];
+                renderResults();
+                await refresh({ settingsOnly: true });
+                if (!state.settingsIssue) showMessage(refs.notice, '本机设置已恢复。请核对投递目标后再发送，未开启自动发送。', 'success');
+                return;
+            }
+            if (operation === 'save' || operation === 'export') {
+                if (password !== form.elements.repeat.value) throw new Error('两次输入的备份密码不一致。');
+                if (operation === 'save') {
+                    await delivery.saveSettingsBackup(password);
+                    backupMode(false);
+                    showMessage(refs.backupStatus, '已将一份加密备份保存到本机。', 'success');
+                } else {
+                    const text = await delivery.exportSettingsBackup(password);
+                    const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+                    const anchor = make('a');
+                    anchor.download = 'bai-discord-settings-' + new Date().toISOString().slice(0, 10) + '.json';
+                    anchor.href = url;
+                    document.body.append(anchor);
+                    try { anchor.click(); }
+                    finally { anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 60_000); }
+                    form.reset();
+                    showMessage(refs.backupStatus, '已请求下载加密备份，请检查下载列表。', 'success');
+                }
+                return;
+            }
+            if (operation === 'file' && (!file || file.size > maxBackupBytes)) throw new Error('请选择不超过 1 MiB 的备份文件。');
+            const result = await delivery.previewSettingsBackup(operation === 'file' ? await file.text() : null, password);
+            form.elements.secret.value = '';
+            stagedBackup = result;
+            const summary = '帖子 ' + result.previousTargets + ' → ' + result.targets + '，Webhook ' + result.previousWebhooks + ' → '
+                + result.webhooks + '，角色绑定 ' + result.roles + ' 个。确认后将替换这些本机设置和主题，不改发送记录、权限和队列。';
+            showMessage(refs.backupStatus, summary, 'warning');
+            actions['apply-backup'].hidden = false;
+        });
     }
 
-    function unlockShare(event) {
+    function renderFeatureAccess(localOnly = false) {
+        const unlocked = delivery.isFeatureUnlocked();
+        refs.shareUnlockForm.reset();
+        refs.shareUnlockForm.hidden = unlocked;
+        refs.featureLockHint.hidden = !unlocked;
+        actions.sync.hidden = !unlocked;
+        actions['lock-qq-share'].hidden = !unlocked;
+        actions['pause-locked-sync'].hidden = unlocked || !delivery.isSyncPaired();
+        const updated = unlocked ? '跨设备同步和 QQ 分享已解锁。' : '下次使用这两项功能时需重新输入密钥。';
+        showMessage(refs.shareUnlockStatus, localOnly ? updated + '当前只在本机生效，恢复同步时将重新核对云端设置。'
+            : unlocked ? updated : '', localOnly ? 'warning' : 'success');
+        refs.syncCapability.textContent = delivery.isSyncPaired() ? '本机已配对。' : '本机尚未配对。';
+    }
+
+    function openFeatureUnlock() {
+        if (!dialogs['feature-unlock'].open) dialogs['feature-unlock'].showModal();
+        renderFeatureAccess();
+        if (!refs.shareUnlockForm.hidden) refs.shareUnlockForm.elements.accessKey.focus();
+    }
+
+    function unlockFeatures(event) {
         event.preventDefault();
         const field = refs.shareUnlockForm.elements.accessKey;
         return handleConfig(refs.shareUnlockForm, actions['close-feature-unlock'], refs.shareUnlockStatus, '正在验证密钥…', async () => {
             const value = field.value;
             field.value = '';
-            await delivery.unlockQQShare(value);
-            dialogs['feature-unlock'].close();
-            dialogs.network.close();
+            const grant = await delivery.unlockFeatures(value);
             renderSelection();
-            showMessage(refs.notice, '分享功能已解锁。', 'success');
+            renderFeatureAccess(grant.localOnly);
+            if (dialogs.marked.open && dialogs['feature-unlock'].open) {
+                dialogs['feature-unlock'].close();
+                await openSync();
+            } else {
+                actions.sync.focus();
+            }
         });
     }
 
-    async function lockShare() {
+    async function lockFeatures() {
+        actions['lock-qq-share'].disabled = true;
         try {
-            await delivery.lockQQShare();
-            dialogs['feature-unlock'].close();
+            const grant = await delivery.lockFeatures();
             renderSelection();
-            showMessage(refs.networkStatus, '分享功能已锁定。', 'success');
+            renderFeatureAccess(grant.localOnly);
+            refs.shareUnlockForm.elements.accessKey.focus();
         } catch (error) {
             showMessage(refs.shareUnlockStatus, niceError(error), 'warning');
+        } finally {
+            actions['lock-qq-share'].disabled = false;
         }
     }
 
@@ -1628,7 +1738,7 @@ export async function mount() {
     }
 
     function openQQShare() {
-        if (!delivery?.isQQShareUnlocked() || !state.selected.size || qqSharing) return;
+        if (!delivery?.isFeatureUnlocked() || !state.selected.size || qqSharing) return;
         if (state.selected.size > maxShareImages) {
             showMessage(refs.notice, `一次最多分享 ${maxShareImages} 张，请减少选图数量。`, 'warning');
             return;
@@ -1666,7 +1776,7 @@ export async function mount() {
 
     async function shareWithSystem(event) {
         const usePage = event.currentTarget === actions['open-qq-share-page'];
-        if (qqSharing || !delivery.isQQShareUnlocked() || !qqShareFiles.length || (!usePage && !canSharePreparedFiles())) return;
+        if (qqSharing || !delivery.isFeatureUnlocked() || !qqShareFiles.length || (!usePage && !canSharePreparedFiles())) return;
         qqSharing = true;
         updateShareButtons();
         try {
@@ -1749,6 +1859,8 @@ export async function mount() {
             const result = await delivery.connectSync({ password, setup });
             applySyncedSettings(result);
             dialogs.sync.close();
+            if (dialogs['feature-unlock'].open) dialogs['feature-unlock'].close();
+            if (dialogs.network.open) dialogs.network.close();
             showMessage(refs.notice, '此设备已开启跨设备同步。', 'success');
         });
     }
@@ -1768,19 +1880,22 @@ export async function mount() {
     }
 
     async function pauseSync() {
-        refs.syncPause.disabled = true;
+        const fromFeature = !dialogs.sync.open;
+        refs.syncPause.disabled = actions['pause-locked-sync'].disabled = true;
         try {
             applySettings(await delivery.disconnectSync());
             state.marked = readMarkedQueues();
             state.markedSyncIssue = '';
             renderSelection();
-            if (dialogs.marked.open) renderMarkedForm('已暂停此设备的同步。');
-            dialogs.sync.close();
+            if (dialogs.marked.open) renderMarkedForm('已暂停此设备的同步。点「恢复同步连接」可用原同步口令重新配对。');
+            if (!fromFeature) dialogs.sync.close();
+            if (dialogs['feature-unlock'].open) dialogs['feature-unlock'].close();
+            if (dialogs.network.open) dialogs.network.close();
             showMessage(refs.notice, '此设备已暂停同步，仍可使用本机配置。', 'success');
         } catch (error) {
-            showMessage(refs.syncStatus, niceError(error), 'warning');
+            showMessage(fromFeature ? refs.shareUnlockStatus : refs.syncStatus, niceError(error), 'warning');
         } finally {
-            refs.syncPause.disabled = false;
+            refs.syncPause.disabled = actions['pause-locked-sync'].disabled = false;
         }
     }
 
@@ -2016,7 +2131,7 @@ export async function mount() {
     function setSending(sending, automatic = false) {
         state.sending = sending;
         state.automaticSend = sending && automatic;
-        for (const action of ['add', 'edit', 'refresh', 'webhooks', 'sync', 'network']) actions[action].disabled = sending;
+        for (const action of ['add', 'edit', 'refresh', 'webhooks', 'sync', 'backup', 'network']) actions[action].disabled = sending;
         syncPostActions();
         refs.targets.disabled = sending || !state.targets.length;
         renderSelection();
@@ -2220,7 +2335,11 @@ export async function mount() {
         actions['send-marked'].disabled = state.queueBusy || otherDevice || !count || !canSend;
         actions['clear-marked'].disabled = state.queueBusy || !count;
         actions['remove-marked-queue'].disabled = state.queueBusy || !queue;
-        actions['reconnect-marked'].hidden = !state.markedSyncIssue && !delivery.isSyncPaired();
+        // New devices can have no local posts yet. Keep the sync action
+        // outside the form so that reconnecting never submits a queue action.
+        refs.markedForm.hidden = !visibleTargets.length;
+        refs.markedSyncHelp.textContent = (visibleTargets.length ? '' : '还没有目标帖也可以连接。')
+            + '首次连接、暂停后恢复或掉线重连都点这里。此按钮不会开启自动发送开关或立即发送图片。';
         actions['reconnect-marked'].disabled = state.queueBusy;
         showMessage(refs.markedNotice, message ?? (state.markedSyncIssue || queue?.issue || delivery.markedRuntimeIssue()), message ? '' : 'warning');
     }
@@ -2232,7 +2351,6 @@ export async function mount() {
     function openMarkedQueues() {
         state.marked = readMarkedQueues();
         const targets = availableMarkedTargets();
-        if (!targets.length) return;
         const preferred = targets.some(target => target.id === refs.targets.value) ? refs.targets.value : autoTarget;
         setMarkedTargets(preferred);
         markedFields.source.value = refs.source.value;
@@ -2609,14 +2727,28 @@ export async function mount() {
     refs.postSearch.addEventListener('input', renderPostManager);
     actions.import.addEventListener('click', openImport);
     actions['new-post'].addEventListener('click', openNewPost);
+    actions.backup.addEventListener('click', openBackup);
+    actions['backup-out'].addEventListener('click', () => backupMode(false));
+    actions['backup-in'].addEventListener('click', () => backupMode(true));
+    for (const [button, operation] of [['save', 'save'], ['export', 'export'], ['preview', 'file'], ['load', 'local'], ['apply', 'apply']]) {
+        actions[button + '-backup'].addEventListener('click', () => runBackup(operation));
+    }
+    refs.backupForm.addEventListener('submit', event => event.preventDefault());
+    refs.backupForm.addEventListener('input', discardPreview);
+    refs.backupForm.elements.backupFile.addEventListener('change', discardPreview);
+    dialogs.backup.addEventListener('close', () => { refs.backupForm.reset(); discardPreview(); });
     actions.sync.addEventListener('click', openSync);
     actions['reconnect-marked'].addEventListener('click', openSync);
     actions['retry-sync'].addEventListener('click', openSync);
     actions.network.addEventListener('click', openNetwork);
     actions['open-feature-unlock'].addEventListener('click', openFeatureUnlock);
-    actions['lock-qq-share'].addEventListener('click', lockShare);
-    refs.shareUnlockForm.addEventListener('submit', unlockShare);
-    dialogs['feature-unlock'].addEventListener('close', () => refs.shareUnlockForm.reset());
+    actions['lock-qq-share'].addEventListener('click', lockFeatures);
+    actions['pause-locked-sync'].addEventListener('click', pauseSync);
+    refs.shareUnlockForm.addEventListener('submit', unlockFeatures);
+    dialogs['feature-unlock'].addEventListener('close', () => {
+        refs.shareUnlockForm.reset();
+        if (dialogs.marked.open && !dialogs.sync.open) actions['reconnect-marked'].focus();
+    });
     actions['open-qq-share'].addEventListener('click', openQQShare);
     actions['share-with-system'].addEventListener('click', shareWithSystem);
     actions['open-qq-share-page'].addEventListener('click', shareWithSystem);
@@ -2644,7 +2776,7 @@ export async function mount() {
     dialogs.target.addEventListener('close', () => { fields.webhookUrl.value = ''; });
     refs.targetForm.addEventListener('submit', updateTarget);
     fields.webhookId.addEventListener('change', syncWebhook);
-    for (const name of ['webhook', 'import', 'new-post', 'sync', 'network', 'feature-unlock', 'reset-local']) {
+    for (const name of ['webhook', 'import', 'new-post', 'sync', 'network', 'feature-unlock', 'reset-local', 'backup']) {
         const close = actions[`close-${name}`];
         close.addEventListener('click', () => dialogs[name].close());
         dialogs[name].addEventListener('cancel', event => { if (close.disabled) event.preventDefault(); });
@@ -2659,7 +2791,11 @@ export async function mount() {
     refs.networkForm.addEventListener('submit', submitNetwork);
     refs.syncPause.addEventListener('click', pauseSync);
     refs.syncTakeOver.addEventListener('click', takeOverSyncQueue);
-    dialogs.sync.addEventListener('close', () => refs.syncForm.reset());
+    dialogs.sync.addEventListener('close', () => {
+        refs.syncForm.reset();
+        if (dialogs['feature-unlock'].open) renderFeatureAccess();
+        else if (dialogs.marked.open) actions['reconnect-marked'].focus();
+    });
     refs.newPostForm.addEventListener('submit', submitNewPost);
     newPostFields.webhookId.addEventListener('change', syncNewPostChannel);
     newPostFields.imageCount.addEventListener('change', syncNewPostImages);

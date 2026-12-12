@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { stripGenerationMetadata } from './image-metadata.mjs';
 import { stripStealthPng } from './stealth-png.mjs';
 import nacl from './tweetnacl.cjs';
+import { registerSyncVault } from './sync-vault.mjs';
 import { createLibrary } from './library.mjs';
 import { openGalleryDatabase, jsonReceipts } from './gallery-database.mjs';
 import { imagePath } from './intake.mjs';
@@ -13,7 +14,7 @@ import { createReceiptInventory } from './receipt-inventory.mjs';
 
 export const info = {
     id: 'bai-discord',
-    version: '2.11.1',
+    version: '2.12.1',
     name: '图库投递',
     description: '将图库中选中的图片发到指定的 Discord 帖子。',
 };
@@ -395,6 +396,8 @@ export async function init(router, {
         });
     }
 
+
+    registerSyncVault({ route, storageDirectory, failure: (status, message, code) => new RequestError(status, message, code) });
 
     async function setLibraryRuntime({ request }) {
         const body = request.body ?? {};

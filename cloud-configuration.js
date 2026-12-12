@@ -1,5 +1,4 @@
-const filename = 'bai-discord-sync-v1.txt';
-const remotePath = `/user/files/${filename}`;
+const remotePath = '/user/files/bai-discord-sync-v1.txt';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const iterations = 600_000;
@@ -96,6 +95,9 @@ function mergeLocal(remote, local) {
     }
     const merged = { ...remote, targets, webhooks, receipts, pendingPosts: { ...local.pendingPosts, ...remote.pendingPosts } };
     if (local.preferences || remote.preferences) merged.preferences = { ...local.preferences, ...remote.preferences };
+    // An explicit, newly unlocked pairing takes precedence over an older
+    // "locked" preference. Ordinary refreshes still follow the synced grant.
+    if (local.preferences?.qqShare) merged.preferences.qqShare = local.preferences.qqShare;
     if (local.marked && !remote.marked) merged.marked = linkMarkedTargets(local.marked, targets);
     if (local.deleteProtection && !remote.deleteProtection) merged.deleteProtection = local.deleteProtection;
     return merged;
@@ -142,10 +144,10 @@ export function createCloudConfiguration({ request, storage, keyPrefix, fetchFil
         }
     }
 
-    async function fetchVault(fresh = false) {
+    async function legacyVault() {
         const uncachedPath = () => `${remotePath}?bai=${encodeURIComponent(pack(random(8)))}`;
         try {
-            return await fetchRecord(fresh ? uncachedPath() : remotePath, 8_000);
+            return await fetchRecord(uncachedPath(), 8_000);
         } catch (failure) {
             if (failure.code !== 'sync-invalid' && !failure.retryable) throw failure;
             // Some proxies hold on to the response for the original file URL.
@@ -155,6 +157,69 @@ export function createCloudConfiguration({ request, storage, keyPrefix, fetchFil
         }
     }
 
+    const managedKey = keyPrefix + '/vault-v1';
+    const pendingMigration = new WeakSet();
+    function rememberManaged() {
+        try { storage.setItem(managedKey, '1'); }
+        catch { throw error('已连接私有存储，但本机未能保存状态，请检查存储权限。', 'sync-local-storage'); }
+    }
+    async function api(path, data) {
+        try {
+            const body = await request('/api/plugins/bai-discord/sync/' + path, {
+                method: data === undefined ? 'GET' : 'POST', data, redirect: 'error', signal: AbortSignal.timeout(12_000),
+            });
+            if (body?.version !== 1) throw error('同步存储返回了不兼容的数据，请更新服务端插件。', 'sync-invalid');
+            return body;
+        } catch (e) {
+            if (e.status === 423) throw error('服务端版本过旧，请更新图库投递服务端到 2.12.1 后重试。', 'sync-unavailable');
+            if (e.code?.startsWith?.('sync-')) throw e;
+            if (e.status === 409) throw error('同步配置刚刚变更，请刷新后再试。', 'sync-conflict');
+            if ([401, 403].includes(e.status)) throw error('酒馆拒绝访问同步配置，请检查登录账号和权限。', 'sync-forbidden');
+            if ([404, 405].includes(e.status)) throw error('跨设备同步需要图库投递服务端 2.12.1 或更高版本，请安装并重启酒馆。', 'sync-unavailable');
+            if (e.status === 200) throw error('同步接口返回的不是有效配置，请检查酒馆登录状态。', 'sync-invalid');
+            throw Object.assign(error('暂时无法连接私有同步存储，请稍后再试。', 'sync-offline'), { timeout: e.name === 'TimeoutError' });
+        }
+    }
+    async function readPrivate(path) {
+        const { record } = await api(path);
+        if (record === null) return null;
+        let valid = false;
+        try { valid = validRecord(record); } catch {}
+        if (!valid) throw error('私有同步档案格式无效，请联系管理员。', 'sync-invalid');
+        return record;
+    }
+    async function fetchVault() {
+        let record;
+        try { record = await readPrivate('vault'); }
+        catch (failure) {
+            if (failure.code !== 'sync-invalid' && !failure.timeout) throw failure;
+            record = await readPrivate('vault?bai=' + encodeURIComponent(pack(random(8))));
+            if (!record) throw failure;
+        }
+        if (record) {
+            rememberManaged();
+            return record;
+        }
+        // Only an explicit, successful "no record" may consult the old file. The
+        // client never writes to the user files API, even when the new API is down.
+        if (storage.getItem(managedKey)) throw error('服务端缺少已迁移的同步档案。请联系管理员恢复，避免旧数据覆盖。', 'sync-invalid');
+        const old = await legacyVault();
+        if (old) pendingMigration.add(old);
+        return old;
+    }
+    async function saveVault(record, expected) {
+        try {
+            const result = await api('vault', { expected, record });
+            if (result.revision !== record.revision) throw error('服务端未确认保存的同步版本。', 'sync-offline');
+        } catch (e) {
+            // A lost acknowledgement is not permission to overwrite another writer.
+            if (e.code !== 'sync-offline') throw e;
+            const confirmed = await readPrivate('vault?bai=' + encodeURIComponent(pack(random(8))));
+            if (confirmed?.revision !== record.revision) throw e;
+        }
+        rememberManaged();
+        return record;
+    }
     async function decrypt(record, key) {
         try {
             const plain = await protect('decrypt', key, unpack(record.iv), documentHeader(record), unpack(record.data), subtle);
@@ -171,23 +236,7 @@ export function createCloudConfiguration({ request, storage, keyPrefix, fetchFil
         record.data = pack(await protect('encrypt', key, unpack(record.iv), documentHeader(record), encoder.encode(JSON.stringify(state)), subtle));
         const raw = JSON.stringify(record);
         if (raw.length > MAX_FILE_LENGTH) throw error('同步文件已达到大小上限，请整理配置后重试。', 'sync-too-large');
-        const current = await fetchVault();
-        if (current?.revision !== previous?.revision) {
-            throw error('另一台设备刚更新了配置。请刷新图库，再重试这项操作。', 'sync-conflict');
-        }
-        try {
-            const result = await request('/api/files/upload', {
-                method: 'POST', data: { name: filename, data: pack(encoder.encode(raw)) }, signal: AbortSignal.timeout(12_000),
-            });
-            if (result?.path?.replace(/^\//, '') !== remotePath.slice(1)) throw new Error();
-        } catch {
-            const confirmed = await fetchVault(true).catch(() => null);
-            if (confirmed?.revision !== record.revision) throw error('酒馆未确认本次同步保存，请刷新后核对。', 'sync-offline');
-            return record;
-        }
-        const confirmed = await fetchVault(true);
-        if (confirmed?.revision !== record.revision) throw error('另一台设备同时写入了配置，请刷新图库后核对。', 'sync-conflict');
-        return record;
+        return saveVault(record, previous?.revision ?? null);
     }
 
     return {
@@ -198,7 +247,7 @@ export function createCloudConfiguration({ request, storage, keyPrefix, fetchFil
                 const record = await fetchVault();
                 return { exists: Boolean(record), connected: Boolean(record && device?.salt === record.salt), paired: Boolean(device) };
             } catch (error) {
-                return { issue: error.message, paired: Boolean(device) };
+                return { issue: error.message, code: error.code, paired: Boolean(device) };
             }
         },
         async connect(password, local, setup) {
@@ -210,6 +259,7 @@ export function createCloudConfiguration({ request, storage, keyPrefix, fetchFil
             const salt = remote?.salt || pack(random(16));
             const key = await deriveKey(password, unpack(salt), subtle);
             const saved = remote ? await decrypt(remote, key) : null;
+            if (pendingMigration.has(remote)) await saveVault(remote, null);
             const hasLocalData = local.targets.length || Object.keys(local.webhooks).length
                 || Object.keys(local.receipts).length || Object.keys(local.pendingPosts ?? {}).length
                 || local.preferences || local.marked;
@@ -231,6 +281,7 @@ export function createCloudConfiguration({ request, storage, keyPrefix, fetchFil
             let record = await fetchVault();
             if (!record || device.salt !== record.salt) throw error('本机的同步凭据需要更新，请重新打开「跨设备同步」并解锁。', 'sync-locked');
             const state = await decrypt(record, device.key);
+            if (pendingMigration.has(record)) await saveVault(record, null);
             return {
                 state,
                 async save(value) {
@@ -239,4 +290,52 @@ export function createCloudConfiguration({ request, storage, keyPrefix, fetchFil
             };
         },
     };
+}
+
+// Independent, authenticated file format. The sync key is never accepted or reused here.
+export const maxBackupBytes = 1024 * 1024;
+const backupType = 'bai-discord-settings';
+const backupAAD = salt => encoder.encode(backupType + ':1:' + salt);
+function verifyPassword(password) {
+    if (typeof password !== 'string' || password.trim().length < 10 || password.length > 256) {
+        throw error('请使用 10–256 位的独立备份密码。', 'backup-password');
+    }
+}
+export async function sealBackup(settings, password, subtle = globalThis.crypto.subtle) {
+    verifyPassword(password);
+    const bytes = encoder.encode(JSON.stringify(settings));
+    const salt = random(16);
+    const iv = random(12);
+    const key = await deriveKey(password, salt, subtle);
+    const data = await protect('encrypt', key, iv, backupAAD(pack(salt)), bytes, subtle);
+    const text = JSON.stringify({ type: backupType, version: 1, salt: pack(salt), iv: pack(iv), data: pack(data) });
+    if (text.length > maxBackupBytes) throw error('设置备份不能超过 1 MiB。', 'backup-size');
+    return text;
+}
+export async function openBackup(text, password, subtle = globalThis.crypto.subtle) {
+    verifyPassword(password);
+    if (typeof text !== 'string' || text.length > maxBackupBytes || encoder.encode(text).length > maxBackupBytes) {
+        throw error('请选择不超过 1 MiB 的设置备份。', 'backup-size');
+    }
+    let salt, iv, data;
+    try {
+        const envelope = JSON.parse(text);
+        if (envelope.type !== backupType || envelope.version !== 1 || Object.keys(envelope).length !== 5) throw new Error();
+        [salt, iv, data] = [envelope.salt, envelope.iv, envelope.data].map(value => {
+            if (typeof value !== 'string') throw new Error();
+            const decoded = unpack(value);
+            if (pack(decoded) !== value) throw new Error();
+            return decoded;
+        });
+        if (salt.length !== 16 || iv.length !== 12 || data.length < 16) throw new Error();
+    } catch {
+        throw error('文件不是受支持的图库设置备份，或格式已损坏。', 'backup-invalid');
+    }
+    try {
+        const key = await deriveKey(password, salt, subtle);
+        const bytes = await protect('decrypt', key, iv, backupAAD(pack(salt)), data, subtle);
+        return JSON.parse(decoder.decode(bytes));
+    } catch {
+        throw error('备份密码不正确，或文件已被修改。', 'backup-decrypt');
+    }
 }

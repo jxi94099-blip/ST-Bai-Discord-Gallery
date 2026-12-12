@@ -15,7 +15,8 @@ const channel = '222222222222222222';
 const empty = () => ({ targets: [], webhooks: {}, receipts: {} });
 
 function localStore() {
-    const entries = new Map();
+    // These sync fixtures represent users who already unlocked QQ sharing.
+    const entries = new Map([['bai-discord/browser-v2/test/qq-share', qqShareKeyHash]]);
     return {
         getItem: key => entries.get(key) ?? null,
         setItem: (key, value) => entries.set(key, value),
@@ -35,14 +36,18 @@ function sharedAccount() {
             assert.equal(url.split('?')[0], path);
             assert.equal(options.credentials, 'same-origin');
             if (offline) throw new TypeError('fixture offline');
-            if (invalid && (invalid === 'all' || !url.includes('?'))) return new Response('<html>fixture proxy response</html>');
-            return file ? new Response(file) : new Response('', { status: 404 });
+            return new Response('', { status: 404 }); // No v2.15.1 file in this fixture.
         },
-        async request(url, { data }) {
-            assert.equal(url, '/api/files/upload');
-            assert.equal(data.name, path.split('/').at(-1));
-            file = Buffer.from(data.data, 'base64').toString();
-            return { path: path.slice(1) };
+        async request(url, { method, data }) {
+            assert.equal(url.split('?')[0], '/api/plugins/bai-discord/sync/vault');
+            if (offline) throw new TypeError('fixture offline');
+            if (invalid && (invalid === 'all' || !url.includes('?'))) return { version: 0 };
+            const record = file ? JSON.parse(file) : null;
+            if (method === 'GET') return { version: 1, record };
+            assert.equal(method, 'POST');
+            if ((record?.revision ?? null) !== data.expected) throw Object.assign(new Error('fixture stale'), { status: 409 });
+            file = JSON.stringify(data.record);
+            return { version: 1, revision: data.record.revision };
         },
     };
 }
@@ -80,7 +85,7 @@ test('old local settings migrate to the same account and a new device can edit t
     assert.equal((await desktop.getSettings()).targets.length, 2);
 });
 
-test('an already paired old address restores all portable settings and queues at a new address', async () => {
+test('an already paired old address restores all portable settings and queues at a new address', async t => {
     const cloud = sharedAccount();
     const oldStorage = localStore();
     const newStorage = localStore();
@@ -134,6 +139,15 @@ test('an already paired old address restores all portable settings and queues at
     assert.equal(fresh.readMarkedQueues()[0].enabled, false);
     await old.getSettings();
     assert.equal(old.readMarkedQueues()[0].enabled, true);
+    await assert.rejects(old.takeOverMarkedQueues(), { code: 'feature-locked' });
+    oldStorage.setItem(key + '/qq-share', qqShareKeyHash);
+    // The encrypted grant has also been re-locked by the other device.
+    await assert.rejects(old.takeOverMarkedQueues(), { code: 'feature-locked' });
+    const digest = crypto.subtle.digest.bind(crypto.subtle);
+    const mock = t.mock.method(crypto.subtle, 'digest', (alg, bytes) => new TextDecoder().decode(bytes) === 'fixture-access'
+        ? Buffer.from(qqShareKeyHash, 'hex') : digest(alg, bytes));
+    await old.unlockFeatures('fixture-access');
+    mock.mock.restore();
     await old.takeOverMarkedQueues();
     await old.withMarkedQueues(async (queues, save, excluded, protectedPaths) => {
         excluded.delete(image.src);
@@ -181,15 +195,16 @@ test('marked queue settings recover through an uncached read and confirm a dropp
     const desktop = createBrowserDelivery({
         account: 'test', storage, locks: null,
         async syncRequest(url, options) {
+            if (options.method === 'GET') {
+                if (intermittent && !url.includes('?')) throw new DOMException('fixture timed out', 'TimeoutError');
+                return cloud.request(url, options);
+            }
             saves++;
             const result = await cloud.request(url, options);
             if (dropSaveResponse) throw new TypeError('fixture response lost after save');
             return result;
         },
-        async syncFetch(url, options) {
-            if (intermittent && !url.includes('?')) throw new DOMException('fixture timed out', 'TimeoutError');
-            return cloud.fetchFile(url, options);
-        },
+        syncFetch: cloud.fetchFile,
     });
     await desktop.connectSync({ password, setup: true });
     const mobile = createBrowserDelivery({ account: 'test', storage: localStore(), syncRequest: cloud.request, syncFetch: cloud.fetchFile });
@@ -247,6 +262,8 @@ test('local reset clears corrupt browser data and disconnects only this device f
     assert.equal(cloud.file, remote);
     assert.deepEqual((await secondDevice.getSettings()).targets, [target]);
     assert.deepEqual(await connect(storage).getSettings(), { targets: [], webhooks: [] });
+    await assert.rejects(delivery.syncStatus(), { code: 'feature-locked' });
+    storage.setItem(key + '/qq-share', qqShareKeyHash);
     const status = await delivery.syncStatus();
     assert.equal(status.exists, true);
     assert.equal(status.connected, false);
@@ -370,10 +387,10 @@ test('an upload survives sync failure between loading the profile and saving its
     let readsBeforeFailure = Infinity;
     let posts = 0;
     const open = storage => createBrowserDelivery({
-        account: 'test', storage, syncRequest: cloud.request, fetchGallery: async () => new Response(png),
-        async syncFetch(url, options) {
-            if (readsBeforeFailure-- <= 0) return new Response('<html>temporary error</html>');
-            return cloud.fetchFile(url, options);
+        account: 'test', storage, syncFetch: cloud.fetchFile, fetchGallery: async () => new Response(png),
+        async syncRequest(url, options) {
+            if (readsBeforeFailure-- <= 0) return { version: 0 };
+            return cloud.request(url, options);
         },
         async fetchDiscord() {
             posts++;

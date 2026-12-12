@@ -76,7 +76,7 @@
         <button type="button" class="bd-text" data-action="manage-posts" disabled>管理帖子</button>
         <button type="button" class="bd-text" data-action="webhooks" disabled>管理 Webhook</button>
         <button type="button" class="bd-text" data-action="import" disabled>批量添加帖子</button>
-        <button type="button" class="bd-text" data-action="sync" disabled>跨设备同步</button>
+        <button type="button" class="bd-text" data-action="backup" disabled>设置备份</button>
         <button type="button" class="bd-text" data-action="network" disabled>发送网络</button>
       </div>
       <div class="bd-target">
@@ -132,6 +132,11 @@
 
 <dialog class="bd bd-modal" data-dialog="marked" aria-labelledby="bd-marked-title">
   <header class="bd-modal-header"><h2 id="bd-marked-title">待发标记</h2><form method="dialog"><button class="bd-icon" aria-label="关闭待发标记"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></form></header>
+  <div class="bd-marked-sync">
+    <p class="bd-muted" data-ref="markedSyncHelp" id="bd-marked-sync-help"></p>
+    <button type="button" class="bd-button bd-subtle" data-action="reconnect-marked" aria-describedby="bd-marked-sync-help" aria-haspopup="dialog">恢复同步连接</button>
+  </div>
+  <p class="bd-notice" data-ref="markedNotice" role="status" hidden></p>
   <form class="bd-form" data-ref="markedForm">
     <ul class="bd-marked-list" data-ref="markedOverview" aria-label="各帖子的待发队列" hidden></ul>
     <label class="bd-field">目标帖子<select name="targetId" required></select></label>
@@ -159,8 +164,6 @@
       <button type="button" class="bd-button bd-subtle" data-action="clear-marked">清空待发标记</button>
       <button type="button" class="bd-button bd-subtle" data-action="remove-marked-queue">清空标记并停止追踪</button>
     </div>
-    <p class="bd-notice" data-ref="markedNotice" role="status" hidden></p>
-    <button type="button" class="bd-button bd-subtle" data-action="reconnect-marked" hidden>重新连接同步</button>
   </form>
 </dialog>
 
@@ -246,6 +249,36 @@
   </form>
 </dialog>
 
+<dialog class="bd bd-modal" data-dialog="backup" aria-labelledby="bd-backup-title">
+  <header class="bd-modal-header"><h2 id="bd-backup-title">设置备份</h2><button type="button" class="bd-icon" data-action="close-backup" aria-label="关闭设置备份"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></header>
+  <form class="bd-form bd-backup" data-ref="backupForm" autocomplete="off">
+    <div class="bd-choice-buttons" role="group" aria-label="操作">
+      <button type="button" class="bd-button bd-subtle" data-action="backup-out" aria-pressed="true">保存与导出</button>
+      <button type="button" class="bd-button bd-subtle" data-action="backup-in" aria-pressed="false">导入与恢复</button>
+    </div>
+    <p class="bd-muted">仅包含本机的个人帖子、角色绑定、Webhook 和主题。使用独立密码加密，不含同步凭据、功能密钥、解锁状态、发送记录和队列。密码无法找回。</p>
+    <label class="bd-field">备份密码<input type="password" name="secret" minlength="10" maxlength="256" placeholder="至少 10 位，请勿复用同步口令" autocomplete="new-password"></label>
+    <section class="bd-backup-group" data-ref="backupOut">
+      <label class="bd-field">确认密码<input type="password" name="repeat" maxlength="256" autocomplete="new-password"></label>
+      <p class="bd-muted" data-ref="savedStatus"></p>
+      <div class="bd-choice-buttons">
+        <button type="button" class="bd-button bd-subtle" data-action="save-backup">保存到本机</button>
+        <button type="button" class="bd-button bd-primary" data-action="export-backup">导出加密文件</button>
+      </div>
+    </section>
+    <section class="bd-backup-group" data-ref="backupIn" hidden>
+      <p class="bd-muted">只导入你自己的备份。先暂停本机同步和自动发送，并使用浏览器直连。预览不会修改设置。</p>
+      <label class="bd-field">备份文件（最多 1 MiB）<input type="file" name="backupFile" accept=".json,application/json"></label>
+      <div class="bd-choice-buttons">
+        <button type="button" class="bd-button bd-subtle" data-action="load-backup">预览本机备份</button>
+        <button type="button" class="bd-button bd-subtle" data-action="preview-backup">预览导入文件</button>
+      </div>
+    </section>
+    <p class="bd-notice" data-ref="backupStatus" role="status" hidden></p>
+    <button type="button" class="bd-button bd-primary" data-action="apply-backup" hidden>确认替换本机设置</button>
+  </form>
+</dialog>
+
 <dialog class="bd bd-modal" data-dialog="sync" aria-labelledby="bd-sync-title">
   <header class="bd-modal-header"><h2 id="bd-sync-title">跨设备同步</h2><button type="button" class="bd-icon" data-action="close-sync" aria-label="关闭同步设置"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></header>
   <p class="bd-muted" data-ref="syncIntro"></p>
@@ -255,7 +288,7 @@
     <div class="bd-form-actions"><button type="submit" class="bd-button bd-primary" data-ref="syncSubmit">开启同步</button></div>
   </form>
   <p class="bd-notice" data-ref="syncStatus" role="status" hidden></p>
-  <button type="button" class="bd-button bd-subtle bd-sync-pause" data-action="retry-sync" hidden>重新连接同步</button>
+  <button type="button" class="bd-button bd-subtle bd-sync-pause" data-action="retry-sync" hidden>恢复同步连接</button>
   <button type="button" class="bd-button bd-subtle" data-ref="syncTakeOver" hidden>在此设备自动发送</button>
   <button type="button" class="bd-text bd-sync-pause" data-ref="syncPause" hidden>暂停此设备的同步</button>
 </dialog>
@@ -283,12 +316,22 @@
 
 <dialog class="bd bd-modal" data-dialog="feature-unlock" aria-labelledby="bd-feature-unlock-title">
   <header class="bd-modal-header"><h2 id="bd-feature-unlock-title">功能解锁</h2><button type="button" class="bd-icon" data-action="close-feature-unlock" aria-label="关闭功能解锁"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></header>
-  <form class="bd-form" data-ref="shareUnlockForm">
-    <label class="bd-field">功能密钥<input name="accessKey" type="password" maxlength="128" required autocomplete="off" spellcheck="false" autocapitalize="off" autofocus></label>
-    <div class="bd-form-actions"><button type="submit" class="bd-button bd-primary">解锁</button></div>
-  </form>
-  <button type="button" class="bd-button bd-subtle" data-action="lock-qq-share" hidden>重新锁定</button>
-  <p class="bd-notice" data-ref="shareUnlockStatus" role="status" hidden></p>
+  <section class="bd-feature">
+    <h3>跨设备同步 · 分享到 QQ</h3>
+    <p class="bd-muted">两项功能共用原 QQ 分享密钥。同步档案仍用你自己设置的同步口令加密，请勿混用。</p>
+    <form class="bd-form" data-ref="shareUnlockForm">
+      <label class="bd-field">功能密钥<input name="accessKey" type="password" maxlength="128" required autocomplete="off" spellcheck="false" autocapitalize="off"></label>
+      <div class="bd-form-actions"><button type="submit" class="bd-button bd-primary">同时解锁两项功能</button></div>
+    </form>
+    <p class="bd-notice" data-ref="shareUnlockStatus" role="status" hidden></p>
+    <p class="bd-muted" data-ref="featureLockHint" hidden>退出后再打开同步设置或分享图片，需重新输入功能密钥。已配对的同步不会停止，其他已配对设备也会同步此状态。</p>
+    <div class="bd-choice-buttons">
+      <button type="button" class="bd-button bd-primary" data-action="sync" hidden disabled>跨设备同步</button>
+      <button type="button" class="bd-button bd-subtle" data-action="lock-qq-share" hidden>退出功能解锁</button>
+      <button type="button" class="bd-button bd-subtle" data-action="pause-locked-sync" hidden>暂停此设备的同步</button>
+    </div>
+  </section>
+  <p class="bd-muted" data-ref="syncCapability" role="status"></p>
 </dialog>
 
 <dialog class="bd bd-modal" data-dialog="qq-share" aria-labelledby="bd-qq-share-title">
@@ -312,7 +355,7 @@
 <dialog class="bd bd-modal" data-dialog="reset-local" aria-labelledby="bd-reset-local-title" aria-describedby="bd-reset-local-description">
   <header class="bd-modal-header"><h2 id="bd-reset-local-title">清除本机数据</h2><button type="button" class="bd-icon" data-action="close-reset-local" aria-label="关闭清除本机数据"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></header>
   <form class="bd-form" data-ref="resetLocalForm">
-    <p id="bd-reset-local-description">清除当前浏览器中此酒馆账号的帖子、Webhook、上传记录和待发标记，退出本机同步，并将发送方式和主题恢复默认。</p>
+    <p id="bd-reset-local-description">清除当前浏览器中此酒馆账号的帖子、Webhook、设置备份、上传记录和待发标记，退出本机同步，并将发送方式和主题恢复默认。</p>
     <p class="bd-muted">酒馆原图、服务端设置和云端同步备份会保留。重新发图前，请先到 Discord 帖子核对已发过的图片。</p>
     <label class="bd-privacy"><input type="checkbox" name="acknowledge" required><span>我确认清除这台浏览器里的配置和发送记录</span></label>
     <label class="bd-field">输入「清除」<input type="text" name="phrase" maxlength="8" required autocomplete="off" spellcheck="false"></label>

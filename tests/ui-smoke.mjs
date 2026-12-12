@@ -1,0 +1,185 @@
+// Optional offline DOM integration test: install jsdom@26 in a test-only directory and
+// point NODE_PATH at that directory's node_modules. No runtime dependency or network.
+import { qqShareKeyHash } from '../qq-share-key.js';
+import { createRequire } from 'node:module';
+import { readFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
+import assert from 'node:assert/strict';
+const { JSDOM } = createRequire(import.meta.url)('jsdom');
+const { window } = new JSDOM('<body><div id="extensionsMenu"></div></body>', { url: 'https://tavern.example/', pretendToBeVisual: true });
+const { document, localStorage } = window;
+for (const id of ['window','document','location','localStorage','Event','Node','Option','MutationObserver','HTMLInputElement',
+    'HTMLSelectElement','Element','HTMLElement','FormData','requestAnimationFrame','cancelAnimationFrame','getComputedStyle']) {
+    globalThis[id] = window[id];
+}
+window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+window.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new Event('close')); };
+const nativeInterval = globalThis.setInterval;
+globalThis.setInterval = (...args) => nativeInterval(...args).unref();
+globalThis.SillyTavern = { getContext: () => ({ getRequestHeaders: () => ({}), chat: [] }) };
+const key = 'bai-discord/browser-v2/alice';
+const password = 'backup-for-offline-fixture';
+const endpoint = '/api/plugins/bai-discord/sync/';
+let record = null, writes = 0, unavailable = false;
+const unknown = [];
+globalThis.fetch = async (url, options = {}) => {
+    if (url instanceof URL && url.pathname.endsWith('/panel.html')) return new Response(await readFile(url));
+    if (url === '/api/users/me') return Response.json({ handle: 'alice' });
+    if (url === '/api/images/folders' || url === '/api/extensions/discover') return Response.json([]);
+    if (url === '/api/plugins/bai-discord/settings' || ['/api/plugins/bai-discord/library', '/api/plugins/bai-discord/library/refresh'].includes(url)
+        || String(url).startsWith('/user/files/bai-discord-sync-v1.txt')) return new Response('', { status: 404 });
+    if (url === endpoint + 'vault') {
+        if (unavailable) return Response.json({ error: 'unavailable' }, { status: 503 });
+        if (options.method === 'GET') return Response.json({ version: 1, record });
+        const data = JSON.parse(options.body);
+        assert.equal(data.expected, record?.revision ?? null);
+        writes++;
+        record = data.record;
+        return Response.json({ version: 1, revision: record.revision });
+    }
+    unknown.push(String(url));
+    throw new Error('unexpected fetch');
+};
+const action = selector => document.querySelector('[data-action="' + selector + '"]');
+const ref = selector => document.querySelector('[data-ref="' + selector + '"]');
+const dialog = selector => document.querySelector('[data-dialog="' + selector + '"]');
+async function until(condition, label) {
+    for (let i = 0; i < 150; i++) { if (condition()) return; await delay(20); }
+    throw new Error(label + ': ' + [...document.querySelectorAll('.bd-notice:not([hidden])')].map(node => node.textContent).join(','));
+}
+await import('../index.js');
+await until(() => document.querySelector('.bd-launch'), 'mounted');
+document.querySelector('.bd-launch').click();
+await until(() => !action('network').disabled, 'initial load');
+action('network').click();
+action('open-feature-unlock').click();
+await until(() => ref('syncCapability').textContent.includes('尚未配对'), 'sync capability');
+assert.equal(action('list-sync'), null);
+assert.equal(ref('shareUnlockForm').hidden, false);
+assert.equal(action('sync').hidden, true);
+assert.equal(action('open-qq-share').hidden, true);
+action('sync').click(); // A stale shortcut must not bypass the locked dialog.
+assert.equal(dialog('sync').open, false);
+const unlock = ref('shareUnlockForm');
+unlock.elements.accessKey.value = 'incorrect-fixture';
+unlock.dispatchEvent(new Event('submit', { cancelable: true }));
+await until(() => ref('shareUnlockStatus').textContent.includes('不正确'), 'wrong key');
+assert.equal(unlock.elements.accessKey.value, '');
+assert.equal(action('sync').hidden, true);
+assert.equal(action('open-qq-share').hidden, true);
+const fixtureKey = 'ui-fixture-key';
+const digest = crypto.subtle.digest;
+const fixtureDigest = async function (algorithm, bytes) {
+    return new TextDecoder().decode(bytes) === fixtureKey ? Buffer.from(qqShareKeyHash, 'hex') : digest.call(this, algorithm, bytes);
+};
+crypto.subtle.digest = fixtureDigest;
+unlock.elements.accessKey.value = fixtureKey;
+unlock.dispatchEvent(new Event('submit', { cancelable: true }));
+await until(() => !action('sync').hidden && !action('open-qq-share').hidden, 'shared unlock');
+crypto.subtle.digest = digest;
+assert.equal(unlock.elements.accessKey.value, '');
+assert.equal(localStorage.getItem(key + '/qq-share'), qqShareKeyHash);
+assert.equal(action('list-sync'), null);
+action('sync').click();
+await until(() => !ref('syncForm').hidden, 'sync dialog via shared QQ grant');
+assert.equal(ref('syncForm').elements.password.value, '');
+action('close-sync').click();
+action('lock-qq-share').click();
+await until(() => action('sync').hidden && action('open-qq-share').hidden, 'shared re-lock');
+assert.equal(localStorage.getItem(key + '/qq-share'), null);
+assert.equal(unlock.hidden, false);
+action('close-feature-unlock').click();
+action('close-network').click();
+action('backup').click();
+assert.equal(dialog('backup').open, true);
+const fields = ref('backupForm').elements;
+fields.secret.value = password;
+fields.repeat.value = password;
+action('save-backup').click();
+await until(() => localStorage.getItem(key + '/settings-backup'), 'saved encrypted snapshot');
+assert.equal(fields.secret.value, '');
+action('backup-in').click();
+fields.secret.value = password;
+action('load-backup').click();
+await until(() => !action('apply-backup').hidden, 'preview');
+assert.equal(localStorage.getItem(key), null);
+assert.equal(fields.secret.value, '');
+action('apply-backup').click();
+await until(() => !dialog('backup').open && !action('backup').disabled, 'apply');
+assert.deepEqual(JSON.parse(localStorage.getItem(key)), { targets: [], webhooks: {}, receipts: {} });
+// A brand-new browser with no saved posts can still start a connection.
+// The entry must not behave like the queue submission button.
+assert.equal(action('marked-queues').disabled, false);
+action('marked-queues').click();
+const entry = action('reconnect-marked');
+assert.equal(dialog('marked').open, true);
+assert.equal(ref('markedForm').hidden, true);
+assert.equal(entry.closest('[hidden]'), null);
+assert.equal(entry.type, 'button');
+assert.equal(entry.textContent, '恢复同步连接');
+assert.equal(entry.form, null);
+entry.click();
+assert.equal(dialog('feature-unlock').open, true);
+assert.equal(dialog('sync').open, false);
+assert.equal(document.activeElement, unlock.elements.accessKey);
+action('close-feature-unlock').click();
+assert.equal(document.activeElement, entry);
+entry.click();
+unavailable = true;
+crypto.subtle.digest = fixtureDigest;
+unlock.elements.accessKey.value = fixtureKey;
+unlock.dispatchEvent(new Event('submit', { cancelable: true }));
+await until(() => dialog('sync').open && !action('retry-sync').hidden && !action('retry-sync').disabled, 'offline reconnect');
+crypto.subtle.digest = digest;
+assert.equal(dialog('feature-unlock').open, false);
+assert.equal(entry.textContent, '恢复同步连接');
+assert.equal(writes, 0);
+action('close-sync').click();
+assert.equal(document.activeElement, entry);
+unavailable = false;
+entry.click();
+await until(() => !ref('syncForm').hidden, 'pair from marked queues');
+assert.equal(document.activeElement, ref('syncForm').elements.password);
+assert.equal(entry.textContent, '恢复同步连接');
+assert.equal(writes, 0);
+ref('syncForm').elements.password.value = 'fixture-private-pairing';
+ref('syncForm').elements.confirm.value = 'fixture-private-pairing';
+ref('syncForm').dispatchEvent(new Event('submit', { cancelable: true }));
+await until(() => !dialog('sync').open && localStorage.getItem(key + '/sync'), 'paired');
+assert.equal(writes, 1);
+assert.equal(entry.textContent, '恢复同步连接');
+assert.equal(dialog('marked').open, true);
+entry.click();
+await until(() => ref('syncIntro').textContent.includes('已连接同步'), 'paired reconnect');
+assert.equal(ref('syncForm').hidden, true);
+assert.equal(writes, 1);
+ref('syncPause').click();
+await until(() => !dialog('sync').open && !localStorage.getItem(key + '/sync'), 'paused');
+assert.equal(entry.textContent, '恢复同步连接');
+assert.equal(dialog('marked').open, true);
+assert.equal(localStorage.getItem(key + '/marked-queues'), null);
+assert.equal(dialog('sync-admin'), null);
+dialog('marked').close();
+const seeded = JSON.parse(localStorage.getItem(key));
+seeded.targets = [{id:'existing',label:'Example',folder:'',guildId:'111111111111111111',threadId:'222222222222222222',webhookId:''}];
+localStorage.setItem(key, JSON.stringify(seeded));
+action('refresh').click();
+await until(() => !action('marked-queues').disabled && !!ref('targets').querySelector('option[value="existing"]'), 'saved target');
+action('marked-queues').click();
+assert.equal(ref('markedForm').hidden, false);
+assert.equal(entry.textContent, '恢复同步连接');
+entry.click();
+await until(() => !ref('syncForm').hidden, 'existing unpaired reconnect');
+assert.equal(ref('syncConfirmField').hidden, true);
+assert.equal(writes, 1);
+// Recover a paused pairing end to end, with its original password.
+const rejoin = ref('syncForm').elements;
+rejoin.password.value = 'fixture-private-pairing';
+ref('syncForm').dispatchEvent(new Event('submit', { cancelable: true }));
+await until(() => !dialog('sync').open && localStorage.getItem(key + '/sync'), 'restored paused connection');
+assert.equal(dialog('marked').open, true);
+assert.equal(ref('markedForm').elements.enabled.checked, false);
+assert.equal(localStorage.getItem(key + '/marked-queues'), null);
+assert.deepEqual(unknown, []);
+console.log('UI smoke passed: shared QQ/sync feature, private backup/restore, direct browser with and without posts, unlock, error, pairing, reconnect and pause. No Discord requests.');
+window.close();

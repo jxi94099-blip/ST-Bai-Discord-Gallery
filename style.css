@@ -491,3 +491,15 @@
 @media (prefers-reduced-motion: reduce) {
     .bd *, .bd *::before, .bd *::after { transition: none !important; scroll-behavior: auto !important; }
 }
+
+.bd-feature, .bd-backup-group { display: grid; gap: 10px; min-width: 0; }
+.bd-feature { padding-bottom: 16px; margin-bottom: 16px; border-bottom: 1px solid var(--bd-line); }
+.bd-choice-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.bd-choice-buttons .bd-button { flex: 1 1 140px; min-height: 44px; }
+.bd-backup [aria-pressed='true'] { color: var(--bd-accent); border-color: var(--bd-accent); background: var(--bd-raised); }
+.bd-backup, .bd-backup .bd-field { grid-template-columns: minmax(0, 1fr); }
+.bd-backup input[type='file'] { min-width: 0; width: 100%; padding: 8px 0; font-size: 13px; }
+.bd-feature .bd-muted { min-width: 0; overflow-wrap: anywhere; }
+.bd-marked-sync { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 12px; }
+.bd-marked-sync .bd-muted { flex: 1 1 180px; margin: 0; }
+.bd-marked-sync .bd-button { flex: 0 0 auto; min-height: 44px; }
