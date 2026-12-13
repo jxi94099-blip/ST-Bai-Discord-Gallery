@@ -21,6 +21,8 @@ export function createIntake({ request, account, onChange, onError, origin = loc
     let reading;
     let serial = Promise.resolve();
     let reportedArchive;
+    let requestedArchive;
+    let interruptRetry;
     const locked = action => {
         const next = serial.then(action);
         serial = next.catch(() => {});
@@ -107,13 +109,43 @@ export function createIntake({ request, account, onChange, onError, origin = loc
 
     function archive(references, chatId) {
         const records = references.map(image => ({ ...image, chatId, source: 'starmap', sourceLabel: imageSourceLabel('starmap'), kind: 'generated' }));
-        const signature = JSON.stringify([chatId, records.map(image => image.src)]);
-        if (!server || signature === reportedArchive || records.length > 5000) return Promise.resolve();
+        const signature = JSON.stringify([chatId, records.map(image => [image.src, image.role])]);
+        if (!server || records.length > 5000) return Promise.resolve();
+        requestedArchive = signature;
+        interruptRetry?.();
         return locked(async () => {
+            // Compare only after older reports complete: A → B → A can be
+            // queued while the server is still showing A.
             if (signature === reportedArchive) return;
-            const result = await call('/archive', { chatId, images: records });
-            if (!server || result.revision >= server.revision) server = result;
-            reportedArchive = signature;
+            reportedArchive = undefined;
+            const delays = [300, 800, 1600, 3200, 5000];
+            for (let attempt = 0; ; attempt++) {
+                let result;
+                try { result = await call('/archive', { chatId, images: records }); }
+                catch (error) {
+                    if (error.status !== 409 || error.code !== 'relay-not-sent' || attempt === delays.length) throw error;
+                    await new Promise(resolve => setTimeout(resolve, delays[attempt]));
+                    continue;
+                }
+                if (!server || result.revision >= server.revision) server = result;
+                // StarMap can signal completion just before the file is readable.
+                // A successful request does not mean all paths were accepted.
+                const paths = new Set(result.images.filter(image => image.source === 'starmap' && image.chatId === chatId)
+                    .map(image => image.src));
+                const missing = records.filter(image => !paths.has(image.src)).length;
+                if (!missing) { reportedArchive = signature; return; }
+                if (requestedArchive !== signature || result.mode === 'browser') return;
+                if (attempt >= 3) {
+                    onError?.(new Error('有 ' + missing + ' 张星绘原图暂未被服务器收录，请确认文件可读后刷新画廊。'));
+                    return;
+                }
+                await new Promise(resolve => {
+                    const timer = setTimeout(resolve, delays[attempt]);
+                    interruptRetry = () => { clearTimeout(timer); resolve(); };
+                });
+                interruptRetry = undefined;
+                if (requestedArchive !== signature) return;
+            }
         });
     }
 
@@ -154,5 +186,5 @@ export function createIntake({ request, account, onChange, onError, origin = loc
     const listen = event => void generated(event.detail).catch(onError);
     window.addEventListener(generatedEvent, listen);
     return { read, state, add, removeMissing, folder, manual, upload, archive, forgetLocal() { localStorage.removeItem(key); },
-        close() { events?.close(); window.removeEventListener(generatedEvent, listen); } };
+        close() { requestedArchive = undefined; interruptRetry?.(); events?.close(); window.removeEventListener(generatedEvent, listen); } };
 }

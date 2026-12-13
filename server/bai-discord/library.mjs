@@ -8,11 +8,13 @@ import {
     readyForCleanup, rememberSentForCleanup, roleDistributionTarget,
 } from './marked-queues.mjs';
 
+import { applyRouteConsent, boundArchiveThread, changedArchiveRoutes, archiveEligible, archiveView, baselineArchive, bindArchiveMarks, inCurrentArchive, updateArchiveVisibility } from './archive-marks.mjs';
+
 const localOrigin = 'http://gallery.internal';
 const idOf = user => createHash('sha256').update(user.directories.root).digest('hex');
 const limit = 10;
 
-export function createLibrary({ storageDirectory, active, database, validateFile, deliver, failure, onError = () => {} }) {
+export function createLibrary({ storageDirectory, active, database, validateFile, readOriginalHash, deliver, failure, onError = () => {} }) {
     const directory = join(storageDirectory, 'library');
     const watches = new Map();
     const timers = new Map();
@@ -67,8 +69,42 @@ export function createLibrary({ storageDirectory, active, database, validateFile
     }
 
     function view(state) {
-        return { images: state.images, folders: state.folders.map(({ known, ...folder }) => folder), queues: state.queues, excluded: state.excluded,
+        return { archiveChecks: true, archiveRoutes: true, images: state.images, folders: state.folders.map(({ known, ...folder }) => folder), queues: state.queues, excluded: state.excluded,
             protected: state.protected, mode: state.mode, status: state.status ?? '', revision: state.revision, queueRevision: state.queueRevision };
+    }
+
+    const currentArchive = state => archiveView(state.archiveChatId, state.images);
+    async function originalHash(user, image) {
+        if (readOriginalHash) return readOriginalHash(user, image);
+        const { bytes } = await validateFile(user.directories.userImages, image);
+        return createHash('sha256').update(bytes).digest('hex');
+    }
+
+    // Runtime writes originate from a client. Only the server's previous queue
+    // can vouch for a mark once its original chat is no longer visible.
+    function restoreArchiveMarks(previous, queues, fromBrowser) {
+        const key = (queue, image) => JSON.stringify([queue.targetId, queue.threadId, image.src]);
+        const trusted = new Map();
+        for (const queue of previous) for (const image of queue.images) {
+            if (image?.archiveMark || image?.archiveConstraint || image?.markedRoute) trusted.set(key(queue, image), image);
+        }
+        for (const queue of queues) for (const image of queue.images) {
+            if (!image || typeof image !== 'object') throw failure(400, '待发图片无效。');
+            const saved = trusted.get(key(queue, image));
+            const constraint = fromBrowser ? image.archiveMark ?? image.archiveConstraint : saved?.archiveConstraint;
+            delete image.archiveMark;
+            delete image.archiveConstraint;
+            delete image.expectedRawHash;
+            if (!fromBrowser && saved?.archiveMark) image.archiveMark = saved.archiveMark;
+            else if (constraint) {
+                // Cross-mode input may restrict what we sign, never authorize it.
+                // A mismatched or malformed proof must not become an unbound mark.
+                image.archiveConstraint = boundArchiveThread(image, constraint)
+                    ? {scope: constraint.scope, rawHash: constraint.rawHash, priorThreads: constraint.priorThreads}
+                    : { invalid: true };
+            }
+            if (!fromBrowser && saved?.markedRoute) image.markedRoute = saved.markedRoute;
+        }
     }
 
     async function resolvePath(user, reference) {
@@ -94,7 +130,10 @@ export function createLibrary({ storageDirectory, active, database, validateFile
         const result = [];
         for (const record of records) {
             try { await validateFile(user.directories.userImages, record); result.push(record); }
-            catch (error) { if (![400, 404, 413, 415].includes(error.status)) throw error; }
+            catch (error) {
+                if (![400, 404, 413, 415].includes(error.status)
+                    && !['ENOENT','EACCES','EPERM','ELOOP','ESTALE','ENOTDIR'].includes(error.code)) throw error;
+            }
         }
         return result;
     }
@@ -131,7 +170,8 @@ export function createLibrary({ storageDirectory, active, database, validateFile
         }
         if (missing.size) {
             state.images = state.images.filter(image => !missing.has(image.src));
-            for (const queue of state.queues) queue.images = queue.images.filter(image => !missing.has(image.src));
+            for (const queue of state.queues) queue.images = queue.images.filter(image => isStarMapSource(image.source) || !missing.has(image.src));
+            updateArchiveVisibility(state.queues, currentArchive(state));
             forgetCleanup(state.queues, missing);
             state.revision++;
             state.queueRevision++;
@@ -154,12 +194,29 @@ export function createLibrary({ storageDirectory, active, database, validateFile
         const incoming = [];
         for (const record of records) {
             const existing = byPath.get(record.src);
-            if (existing?.chatId === record.chatId) incoming.push(existing);
+            if (existing?.chatId === record.chatId && existing.role === record.role) incoming.push(existing);
             else incoming.push(...await verified(user, [record]));
         }
         const images = mergeImages(state.images.filter(image => !isStarMapSource(image.source)), incoming).images;
-        if (JSON.stringify(images) !== JSON.stringify(state.images)) {
+        if (state.archiveChatId !== request.chatId || JSON.stringify(images) !== JSON.stringify(state.images)) {
+            state.archiveChatId = request.chatId;
             state.images = images;
+            const archive = currentArchive(state);
+            // Even unreadable entries are old history on the first view. They
+            // may become readable later but are never implicitly new marks.
+            let changed = baselineArchive(state.queues, archiveView(request.chatId, records));
+            if (updateArchiveVisibility(state.queues, archive)) changed = true;
+            if (state.mode !== 'browser') {
+                // Capture newly tracked pictures while this is the current
+                // gallery, even if the next switch beats the queue timer.
+                const excluded = new Set(state.excluded);
+                const activeQueues = state.queues.filter(queue => queue.enabled);
+                for (const queue of activeQueues) {
+                    if (collectTrackedMarks(queue, [...archive.byPath.values()], excluded)) changed = true;
+                }
+                if (await stampCurrent(state, activeQueues, archive, excluded)) changed = true;
+            }
+            if (changed) state.queueRevision++;
             state.revision++;
             await save(state);
             schedule(user);
@@ -197,16 +254,62 @@ export function createLibrary({ storageDirectory, active, database, validateFile
         return view(state);
     }
 
+    async function stampCurrent(state, queues, archive, excluded) {
+        let destinations = state.targets;
+        if (state.mode === 'managed' && queues.some(queue => queue.targetId === roleDistributionTarget.id
+            && queue.images.some(image => image.source === 'starmap' && !image.archiveMark))) {
+            destinations = (await deliver(state))?.targets ?? [];
+        }
+        return bindArchiveMarks(queues, archive, destinations, excluded, image => originalHash(state.user, image));
+    }
+
     async function syncRuntime(user, input) {
         const mode = ['browser', 'vps', 'managed'].includes(input?.mode) ? input.mode : null;
+        if (input?.routeConsent !== undefined) {
+            // A confirmed route change is NOT a replacement runtime. Re-derive
+            // the exact plan from persisted state inside the account write lock.
+            const state = await load(user);
+            const stale = () => failure(409, '角色、目标帖或待发图片已变化，请刷新后重新确认改投。', 'sync-queue-conflict');
+            if (mode !== state.mode || mode !== 'vps' || state.queueRevision !== input.queueRevision) throw stale();
+            const processor = await deliver(state);
+            if (!processor) throw stale();
+            const result = await applyRouteConsent(state.queues, processor.targets, currentArchive(state),
+                new Set(state.excluded), input.routeConsent, async (image, target, prior) => {
+                    if (target.webhookId === '') return { unreadable: true };
+                    const check = await processor.receipt(target, image);
+                    if (!check || check.unreadable || check.pending || check.uploaded || check.blocked) return check;
+                    for (const threadId of prior) {
+                        const old = await processor.receipt({ threadId }, image);
+                        if (!old || old.unreadable || old.rawHash !== check.rawHash) return { unreadable: true };
+                        if (old.pending || old.uploaded || old.blocked) return { ...check, blocked: true };
+                    }
+                    return check;
+                });
+            if (!result) throw stale();
+            if (result.moved) {
+                state.queueRevision++;
+                state.revision++;
+                state.status = '';
+                await save(state);
+                schedule(user);
+            }
+            return { ...view(state), routeResult: result };
+        }
         if (!mode || !Array.isArray(input?.queues) || input.queues.length > 100
             || !Array.isArray(input.excluded) || !Array.isArray(input.protected)) throw failure(400, '后台队列配置无效。');
         const state = await load(user);
         if (input.queueRevision !== state.queueRevision) throw failure(409, '待发队列已更新，请刷新后重试。', 'sync-queue-conflict');
+        // Managed and personal receipts are intentionally different ledgers.
+        // Never carry pending marks or cleanup into a lane without their history.
+        if ((state.mode === 'managed') !== (mode === 'managed')
+            && [...state.queues, ...input.queues].some(q => q?.images?.length || q?.cleanup?.length)) {
+            throw failure(409, '管理员转发与个人模式的回执独立。请先在原模式核对并处理待发图片和清理任务，未切换发送网络。');
+        }
         if (!input.settingsOnly) {
             if (input.queues.some(queue => !queue || typeof queue.targetId !== 'string' || typeof queue.threadId !== 'string' ||
                 !Array.isArray(queue.images) || queue.images.length > 2000 || !Array.isArray(queue.rules) || queue.rules.length > 100 ||
                 queue.rules.some(rule => !rule || typeof rule.source !== 'string' || !Array.isArray(rule.seen)))) throw failure(400, '后台规则无效。');
+            restoreArchiveMarks(state.queues, input.queues, state.mode === 'browser' && mode !== 'browser');
             state.queues = input.queues;
             state.excluded = input.excluded;
             state.protected = input.protected;
@@ -217,6 +320,12 @@ export function createLibrary({ storageDirectory, active, database, validateFile
         state.mode = mode;
         state.targets = input.targets ?? [];
         state.webhooks = input.webhooks ?? {};
+        if (!input.settingsOnly && mode !== 'browser') {
+            baselineArchive(state.queues, currentArchive(state));
+            // Persist provenance before responding: a chat change can arrive
+            // before the first background timer, even for a paused 1–9 queue.
+            await stampCurrent(state, state.queues, currentArchive(state), new Set(state.excluded));
+        }
         state.status = '';
         state.revision++;
         await save(state);
@@ -261,12 +370,13 @@ export function createLibrary({ storageDirectory, active, database, validateFile
     async function cleanConfirmed(state, target, queue, context) {
         const exclusions = new Set([...state.excluded, ...state.protected]);
         const cleaned = new Set();
+        const archive = currentArchive(state);
         const receipts = [];
         for (const image of readyForCleanup(queue, state.queues, target)) {
-            if (exclusions.has(image.src) || !image.confirmedId || (isStarMapSource(image.source)
-                && !state.images.some(item => item.source === 'starmap' && item.src === image.src))) continue;
+            if (exclusions.has(image.src) || !image.confirmedId || !inCurrentArchive(image, archive)) continue;
             const current = await context.receipt(target, image);
-            if (current.messageId !== image.confirmedId || current.pending) continue;
+            if (current.messageId !== image.confirmedId || current.pending
+                || (image.archiveMark && current.rawHash !== image.archiveMark.rawHash)) continue;
             const absolute = await resolvePath(state.user, image);
             await rm(absolute);
             cleaned.add(image.src);
@@ -287,14 +397,15 @@ export function createLibrary({ storageDirectory, active, database, validateFile
         const processor = await deliver(state);
         if (!processor) return;
         const excluded = new Set(state.excluded);
-        const archivePaths = new Set(state.images.filter(image => image.source === "starmap").map(image => image.src));
+        const archive = currentArchive(state);
         let changed = false;
         const commit = async () => { state.revision++; state.queueRevision++; await save(state); };
         const key = idOf(state.user);
         const previous = trackedByAccount.get(key);
         const tracked = new Map();
         const generated = state.images.filter(image => {
-            if (image.kind === 'manual' || image.source === 'starmap-illust') return false;
+            if (image.kind === 'manual' || image.source === 'starmap-illust'
+                || (image.source === 'starmap' && !inCurrentArchive(image, archive))) return false;
             const signature = JSON.stringify([image.source, image.role]);
             tracked.set(image.src, signature);
             return previous?.queueRevision !== state.queueRevision || previous.images.get(image.src) !== signature;
@@ -302,29 +413,41 @@ export function createLibrary({ storageDirectory, active, database, validateFile
         if (generated.length) {
             for (const queue of state.queues) if (queue.enabled && collectTrackedMarks(queue, generated, excluded)) changed = true;
         }
-        if (changed) await commit();
         const activeQueues = state.queues.filter(queue => queue.enabled);
+        if (await bindArchiveMarks(activeQueues, archive, processor.targets, excluded, image => originalHash(state.user, image))) changed = true;
+        if (changed) await commit();
         const waiting = [];
+        for (const queue of activeQueues) {
+            const changed = changedArchiveRoutes(queue, processor.targets).length;
+            if (changed) waiting.push(changed + ' 张星绘图的目标帖已变更，请回原存档点「恢复待发队列」确认改投');
+        }
         for (const { queue, target, routePaths } of markedDispatches(activeQueues, processor.targets)) {
+            // A prior destination in this same role queue may just have paused it.
+            if (!queue.enabled) continue;
+            if (target.webhookId === '') {
+                waiting.push(target.label + '：待绑定 Webhook');
+                continue;
+            }
             const completed = new Set();
             const candidates = [];
             let pending = 0;
             let unavailable = 0;
             for (const image of queue.images) {
                 if (excluded.has(image.src) || (routePaths && !routePaths.has(image.src))) continue;
-                if (isStarMapSource(image.source) && !archivePaths.has(image.src)) {
+                if (!archiveEligible(image, archive, target)) {
                     unavailable++;
                     continue;
                 }
                 const receipt = await processor.receipt(target, image);
-                if (receipt.pending) pending++;
+                if (image.archiveMark && image.archiveMark.rawHash !== receipt.rawHash) unavailable++;
+                else if (receipt.pending || receipt.blocked) pending++;
                 else if (receipt.unreadable) unavailable++;
                 else if (receipt.uploaded) completed.add(image.src);
                 else candidates.push(image);
             }
             if (completed.size) { queue.images = queue.images.filter(image => !completed.has(image.src)); await commit(); }
             if (candidates.length < limit && candidates.length + pending + unavailable >= limit) {
-                const details = [pending && pending + ' 张待核对', unavailable && unavailable + ' 张原图不可用或不在当前画廊'].filter(Boolean);
+                const details = [pending && pending + ' 张待核对', unavailable && unavailable + ' 张原图不可用、已变化或需回原存档核对'].filter(Boolean);
                 waiting.push(target.label + '可发送 ' + candidates.length + '/' + limit + ' 张（' + details.join('，') + '）');
             }
             if (candidates.length >= limit) {
@@ -364,10 +487,18 @@ export function createLibrary({ storageDirectory, active, database, validateFile
         if (closed) return;
         const id = idOf(user);
         const current = timers.get(id);
+        // A normal wake joins the first deadline instead of sliding it. Only
+        // an actual retry can increase the backoff; it never loses a dirty scan.
+        if (current && current.attempt >= attempt) {
+            current.checkFolders ||= checkFolders;
+            return;
+        }
         if (current) clearTimeout(current.timer);
-        const requested = checkFolders || current?.checkFolders;
+        const pending = { checkFolders: checkFolders || Boolean(current?.checkFolders), attempt };
         const timer = setTimeout(async () => {
+            if (closed || timers.get(id) !== pending) return;
             timers.delete(id);
+            const requested = pending.checkFolders;
             if (active.has(id) || running.has(id)) return schedule(user, requested, attempt);
             active.add(id);
             const job = (async () => {
@@ -386,7 +517,8 @@ export function createLibrary({ storageDirectory, active, database, validateFile
             finally { running.delete(id); active.delete(id); }
         }, attempt ? 1800 * attempt : 550);
         timer.unref?.();
-        timers.set(id, { timer, checkFolders: requested });
+        pending.timer = timer;
+        timers.set(id, pending);
     }
 
     async function bind(state) {

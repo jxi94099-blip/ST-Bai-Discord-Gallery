@@ -132,9 +132,9 @@
 
 <dialog class="bd bd-modal" data-dialog="marked" aria-labelledby="bd-marked-title">
   <header class="bd-modal-header"><h2 id="bd-marked-title">待发标记</h2><form method="dialog"><button class="bd-icon" aria-label="关闭待发标记"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></form></header>
-  <div class="bd-marked-sync">
+  <div class="bd-marked-sync" data-ref="markedSync" hidden>
     <p class="bd-muted" data-ref="markedSyncHelp" id="bd-marked-sync-help"></p>
-    <button type="button" class="bd-button bd-subtle" data-action="reconnect-marked" aria-describedby="bd-marked-sync-help" aria-haspopup="dialog">恢复同步连接</button>
+    <button type="button" class="bd-button bd-subtle" data-action="reconnect-marked" hidden disabled aria-describedby="bd-marked-sync-help" aria-haspopup="dialog">恢复同步连接</button>
   </div>
   <p class="bd-notice" data-ref="markedNotice" role="status" hidden></p>
   <form class="bd-form" data-ref="markedForm">
@@ -158,7 +158,12 @@
     <p class="bd-muted" data-ref="markedTracking"></p>
     <ul class="bd-marked-list" data-ref="markedRules" aria-label="当前帖子的追踪规则" hidden></ul>
     <p class="bd-muted" data-ref="markedDeleteHelp" hidden>自动删除只处理 Discord 已确认收到的酒馆原图。删除后，聊天里引用的原图可能无法显示。</p>
-    <label class="bd-privacy"><input type="checkbox" name="enabled"><span><span data-ref="markedEnableLabel">满 10 张自动发送</span><span class="bd-muted" data-ref="markedNetworkHelp"></span><span class="bd-muted">每条评论最多 10 张，追踪角色只加入规则建立后的新图。</span></span></label>
+    <div class="bd-marked-actions" role="group" aria-label="满 10 张自动发送">
+      <button type="button" class="bd-button bd-subtle" data-action="resume-marked" disabled>恢复待发队列</button>
+      <button type="button" class="bd-button bd-subtle" data-action="pause-marked" disabled>暂停待发队列</button>
+    </div>
+    <p class="bd-muted" data-ref="markedNetworkHelp"></p>
+    <p class="bd-muted">同一帖子满 10 张可发图片自动发送，每条最多 10 张。追踪只加入规则建立后的新图。</p>
     <div class="bd-marked-actions">
       <button type="button" class="bd-button bd-primary" data-action="send-marked">现在发送（最多 10 张）</button>
       <button type="button" class="bd-button bd-subtle" data-action="clear-marked">清空待发标记</button>

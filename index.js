@@ -2,7 +2,8 @@ import { maxBackupBytes } from './cloud-configuration.js';
 import { connectBrowserDelivery, galleryImagePath, galleryThemeKey, maxShareImages, unboundWebhook } from './browser-delivery.js';
 import { attachedRole, explicitRoleTarget, galleryRoles, gallerySource, isBaiFolder, matchingRole, matchingRoleTarget, matchingTarget, roleName } from './role-routing.js';
 import { createIntake } from './intake-browser.js';
-import { isStarMapSource, mergeImages } from './intake.js';
+import { mergeImages } from './intake.js';
+import { changedArchiveRoutes, visibleRouteChanges, routeConsent, archiveEligible, archiveView, baselineArchive, bindArchiveMarks, inCurrentArchive, updateArchiveVisibility } from './archive-marks.js';
 import { isSameStarMapChat, isStarPortNotice, starMapImageEvent, starMapChatIdentity, starMapReadNotice, starmapChatGallery } from './starmap-gallery.js';
 import { openQQSharePage } from './qq-share-bridge.js';
 import { imageSourceLabel, installedImageSourceOptions } from './image-sources.js';
@@ -306,7 +307,10 @@ function showMessage(element, message = '', tone = '') {
     element.hidden = !message;
 }
 
+const isSyncError = error => typeof error?.code === 'string' && error.code.startsWith('sync-');
+
 function niceError(error) {
+    if (error.name === 'QuotaExceededError') return '浏览器本机存储空间不足，未能保存。请先整理空间后重试。';
     if (error.name === 'TimeoutError' || error instanceof TypeError) return '网络请求未完成，请检查酒馆连接后重试。';
     return error.message;
 }
@@ -450,7 +454,44 @@ export async function mount() {
     let deliveryConnection;
     let settingsRequest;
     let starMapStatus;
+    let archiveChatId = '';
+    let archiveEpoch = 0;
+    const observedArchives = new Map();
+    let archiveReading = false;
+    function currentArchive() {
+        const view = archiveView(archiveChatId, archiveImages);
+        const epoch = archiveEpoch;
+        view.isCurrent = () => {
+            if (!view.chatId || !starMapStatus?.available || archiveReading
+                || epoch !== archiveEpoch) return false;
+            const context = globalThis.SillyTavern.getContext();
+            const chat = starMapChatIdentity(context);
+            return (typeof chat === 'string' || typeof chat === 'number')
+                && view.chatId === JSON.stringify([context.groupId || '', context.characterId ?? '', chat]);
+        };
+        if (!view.isCurrent()) {
+            view.chatId = '';
+            view.byPath.clear();
+        }
+        return view;
+    }
+
+    // Remember same-chat removals even if the gallery is open, the queue is
+    // paused or a send is busy. These observations never enqueue new images.
+    async function flushArchiveVisibility(queues, save) {
+        const pending = [...observedArchives.values()];
+        let changed = false;
+        for (const archive of pending) {
+            if (baselineArchive(queues, archive.initial)) changed = true;
+            if (updateArchiveVisibility(queues, archive)) changed = true;
+        }
+        if (changed) await save(queues);
+        for (const archive of pending) {
+            if (observedArchives.get(archive.chatId) === archive) observedArchives.delete(archive.chatId);
+        }
+    }
     let backgroundQueue;
+    let backgroundDone;
     let previewImages = [];
     let previewIndex = -1;
     let previewExclusions = new Set();
@@ -473,7 +514,7 @@ export async function mount() {
     let loadedLegacy = false;
     let sourceOptions = [];
     let queueTimer;
-    let archiveTimer;
+    let queueWakePending = false;
     let archiveRevision = 0;
     let renderedStarMapContext;
 
@@ -533,20 +574,27 @@ export async function mount() {
     }
 
     function kickQueue() {
-        clearTimeout(queueTimer);
-        queueTimer = setTimeout(() => void processMarkedQueues(), 350);
+        // Coalesce bursts without postponing a ready batch indefinitely.
+        if (queueTimer !== undefined) return;
+        queueTimer = setTimeout(() => {
+            queueTimer = undefined;
+            if (backgroundQueue) queueWakePending = true;
+            else void processMarkedQueues();
+        }, 350);
     }
 
     async function updateArchive() {
         const context = globalThis.SillyTavern.getContext();
         const revision = ++archiveRevision;
+        archiveReading = true;
         const chat = starMapChatIdentity(context);
         const hasId = typeof chat === 'string' || typeof chat === 'number';
         const chatId = hasId ? JSON.stringify([context.groupId || '', context.characterId ?? '', chat]) : '';
         let status;
         const pictures = await starmapChatGallery({ context, onRead: result => { status = result; } });
         const latest = globalThis.SillyTavern.getContext();
-        if (revision !== archiveRevision || !isSameStarMapChat(context, latest)) return;
+        if (revision !== archiveRevision || (hasId && chat !== starMapChatIdentity(latest)) || !isSameStarMapChat(context, latest)) return;
+        archiveReading = false;
         const sameChat = isSameStarMapChat(renderedStarMapContext, context);
         renderedStarMapContext = context;
         starMapStatus = status;
@@ -554,15 +602,34 @@ export async function mount() {
         const role = context.groupId ? String(context.groupId) : currentChatRole();
         const available = new Set(pictures.map(image => image.src));
         for (const [src, selected] of state.selected) {
-            if (selected.source === 'starmap' && !available.has(src)) state.selected.delete(src);
+            if (selected.source === 'starmap' && (selected.chatId !== chatId || !available.has(src))) state.selected.delete(src);
         }
+        const nextId = status.available ? chatId : '';
+        // Appending a new picture or replaying the same event must not
+        // invalidate an unchanged in-flight batch. Removal and switching must.
+        if (archiveChatId !== nextId || archiveImages.some(image => !available.has(image.src))) {
+            archiveEpoch++;
+        }
+        archiveChatId = nextId;
         archiveImages = pictures.map(image => ({ ...image, role: role || roleName(image.folder, 'starmap'),
             source: 'starmap', sourceLabel: imageSourceLabel('starmap'), kind: 'generated', chatId }));
         redrawIntake();
 
         const recorded = archiveImages;
-        void prepareIntake().then(source => {
-            if (revision === archiveRevision && status.available && chatId) return source.archive(recorded, chatId);
+        if (archiveChatId) {
+            const view = archiveView(archiveChatId, recorded);
+            view.initial = observedArchives.get(archiveChatId)?.initial ?? archiveView(archiveChatId, recorded);
+            observedArchives.set(archiveChatId, view);
+        }
+        // The initial gallery can finish before the delivery account opens.
+        // Keep that snapshot, including an empty one, until the queue lock is held.
+        void prepareIntake().then(async source => {
+            if (delivery.getNetworkMode() === 'browser') {
+                if (!state.queueBusy && !backgroundQueue && observedArchives.size) {
+                    await delivery.withMarkedQueues(flushArchiveVisibility, { automatic: true });
+                }
+            } else observedArchives.clear();
+            if (status.available && chatId) return source.archive(recorded, chatId);
         }).catch(intakeError);
         kickQueue();
     }
@@ -746,7 +813,7 @@ export async function mount() {
             : state.sending ? '正在发送图片，可以预览图库。'
                 : state.pruning ? '正在后台核对上传记录。'
                     : state.queueBusy ? '正在更新待发标记，可以继续选图。' : ''));
-        actions['open-qq-share'].hidden = !delivery?.isFeatureUnlocked();
+        actions['open-qq-share'].hidden = !renderSyncEntry();
         actions['open-qq-share'].disabled = selectionDisabled || !state.selected.size;
         actions['manage-posts'].disabled = inactive || !delivery || Boolean(state.settingsIssue);
         actions['prune-receipts'].disabled = state.pruning || inactive || !delivery;
@@ -1280,6 +1347,12 @@ export async function mount() {
             applySettings({ ...result, selectedId: refs.folders.value === role ? target?.id ?? '' : selectedId });
             renderSelection();
             dialogs['role-default'].close();
+            const changed = changedArchiveRoutes(markedQueue(readMarkedQueues(), roleDistributionTarget),
+                availableMarkedTargets()).filter(row => row.image.role === role);
+            if (changed.length) {
+                showMessage(refs.notice, '已保存。' + changed.length + ' 张待发星绘图的目标帖已变更，未自动改投。请回原存档，在「待发标记 → 按角色分发」点「恢复待发队列」确认。', 'warning');
+                return;
+            }
             showMessage(refs.notice, targetId ? `已保存 ${role} 的默认帖子。` : `已清除 ${role} 的默认帖子。`, 'success');
         });
     }
@@ -1460,14 +1533,23 @@ export async function mount() {
         dialogs.import.showModal();
     }
 
+    function renderSyncEntry() {
+        const unlocked = Boolean(delivery?.isFeatureUnlocked());
+        refs.markedSync.hidden = actions['reconnect-marked'].hidden = !unlocked;
+        actions['reconnect-marked'].disabled = !unlocked || state.queueBusy;
+        refs.markedSyncHelp.textContent = unlocked
+            ? (availableMarkedTargets().length ? '' : '还没有目标帖也可以连接。')
+                + '首次连接、暂停后恢复或掉线重连都点这里。此按钮不会开启自动发送或立即发送图片。'
+            : '';
+        actions.sync.hidden = !unlocked;
+        if (!unlocked && dialogs.sync.open) dialogs.sync.close();
+        return unlocked;
+    }
+
     async function openSync() {
         const retry = actions['retry-sync'];
         if (state.loading || state.sending || state.checking || state.queueBusy || retry.disabled || !delivery) return;
-        if (!delivery.isFeatureUnlocked()) {
-            if (dialogs.sync.open) dialogs.sync.close();
-            openFeatureUnlock();
-            return;
-        }
+        if (!renderSyncEntry()) return;
         retry.disabled = true;
         refs.syncForm.reset();
         refs.syncForm.hidden = true;
@@ -1478,7 +1560,7 @@ export async function mount() {
         if (!dialogs.sync.open) dialogs.sync.showModal();
         try {
             const status = await delivery.syncStatus();
-            if (!dialogs.sync.open) return;
+            if (!dialogs.sync.open || !renderSyncEntry()) return;
             refs.syncPause.hidden = !status.paired;
             if (status.issue) {
                 state.markedSyncIssue = status.issue;
@@ -1495,10 +1577,9 @@ export async function mount() {
             if (status.connected) {
                 const result = await delivery.getSettings();
                 if (!dialogs.sync.open) return;
-                if (!delivery.isFeatureUnlocked()) {
-                    dialogs.sync.close();
+                if (!renderSyncEntry()) {
                     renderSelection();
-                    openFeatureUnlock();
+                    if (dialogs.marked.open) renderMarkedForm();
                     return;
                 }
                 if (result.syncWarning) {
@@ -1550,7 +1631,7 @@ export async function mount() {
         renderSelection();
         if (dialogs.marked.open) {
             setMarkedTargets(markedFields.targetId.value);
-            renderMarkedForm('同步已连接。自动发送状态请查看队列开关。');
+            renderMarkedForm('同步已连接。自动发送状态请查看当前队列。');
         }
     }
 
@@ -1658,11 +1739,10 @@ export async function mount() {
     }
 
     function renderFeatureAccess(localOnly = false) {
-        const unlocked = delivery.isFeatureUnlocked();
+        const unlocked = renderSyncEntry();
         refs.shareUnlockForm.reset();
         refs.shareUnlockForm.hidden = unlocked;
         refs.featureLockHint.hidden = !unlocked;
-        actions.sync.hidden = !unlocked;
         actions['lock-qq-share'].hidden = !unlocked;
         actions['pause-locked-sync'].hidden = unlocked || !delivery.isSyncPaired();
         const updated = unlocked ? '跨设备同步和 QQ 分享已解锁。' : '下次使用这两项功能时需重新输入密钥。';
@@ -1686,12 +1766,8 @@ export async function mount() {
             const grant = await delivery.unlockFeatures(value);
             renderSelection();
             renderFeatureAccess(grant.localOnly);
-            if (dialogs.marked.open && dialogs['feature-unlock'].open) {
-                dialogs['feature-unlock'].close();
-                await openSync();
-            } else {
-                actions.sync.focus();
-            }
+            if (dialogs.marked.open) renderMarkedForm();
+            actions.sync.focus();
         });
     }
 
@@ -1701,6 +1777,7 @@ export async function mount() {
             const grant = await delivery.lockFeatures();
             renderSelection();
             renderFeatureAccess(grant.localOnly);
+            if (dialogs.marked.open) renderMarkedForm();
             refs.shareUnlockForm.elements.accessKey.focus();
         } catch (error) {
             showMessage(refs.shareUnlockStatus, niceError(error), 'warning');
@@ -1848,6 +1925,7 @@ export async function mount() {
 
     function submitSync(event) {
         event.preventDefault();
+        if (!dialogs.sync.open || !renderSyncEntry()) return;
         const password = syncFields.password.value;
         const setup = !refs.syncConfirmField.hidden;
         if (setup && password !== syncFields.confirm.value) {
@@ -1866,6 +1944,7 @@ export async function mount() {
     }
 
     async function takeOverSyncQueue() {
+        if (!dialogs.sync.open || !renderSyncEntry() || refs.syncTakeOver.hidden) return;
         refs.syncTakeOver.disabled = true;
         try {
             await delivery.takeOverMarkedQueues();
@@ -1881,6 +1960,7 @@ export async function mount() {
 
     async function pauseSync() {
         const fromFeature = !dialogs.sync.open;
+        if (!delivery?.isSyncPaired() || (fromFeature && (!dialogs['feature-unlock'].open || actions['pause-locked-sync'].hidden))) return;
         refs.syncPause.disabled = actions['pause-locked-sync'].disabled = true;
         try {
             applySettings(await delivery.disconnectSync());
@@ -2138,7 +2218,7 @@ export async function mount() {
         renderResults();
     }
 
-    async function upload({ items, retry, stripMetadata, together, automatic = false, scheduled = false }) {
+    async function upload({ items, retry, stripMetadata, together, automatic = false, scheduled = false, archiveCurrent }) {
         if (state.sending || state.checking) return;
         if (!retry && !automatic) state.results = [];
         setSending(true, automatic);
@@ -2160,10 +2240,14 @@ export async function mount() {
                 const { target } = batch[0];
                 const range = batch.length === 1 ? `${completed + 1}` : `${completed + 1}–${completed + batch.length}`;
                 showMessage(refs.notice, `正在处理 ${range} / ${items.length} · ${target.label}`);
-                const images = batch.map(({ image }) => ({ folder: image.folder, fileName: image.fileName }));
+                const images = batch.map(({ image }) => ({ folder: image.folder, fileName: image.fileName,
+                    ...(image.archiveMark && { expectedRawHash: image.archiveMark.rawHash,
+                        ...(image.archiveMark.priorThreads && { priorThreads: image.archiveMark.priorThreads }) }) }));
                 const destination = { targetId: target.id, threadId: target.threadId, retryPending: retry,
                     stripMetadata: retry ? (batch[0].stripMetadata ?? stripMetadata) : stripMetadata,
-                    resendUploaded: batch[0].resendUploaded === true, scheduled };
+                    resendUploaded: batch[0].resendUploaded === true, scheduled,
+                    ...(archiveCurrent && images.some(image => image.expectedRawHash)
+                        && delivery.getNetworkMode() === 'browser' && { archiveCurrent }) };
                 let results;
                 try {
                     if (batch.length === 1) {
@@ -2179,13 +2263,13 @@ export async function mount() {
                         index--;
                         continue;
                     }
-                    if (error.code?.startsWith('sync-')) {
+                    if (isSyncError(error)) {
                         stopped = true;
                         syncIssue = niceError(error);
                         break;
                     }
                     results = batch.map(() => ({ error: niceError(error), code: error.code, httpStatus: error.status }));
-                    stopped = error.name === 'TimeoutError' || error instanceof TypeError || error.code === 'relay-inspection-failed';
+                    stopped = error.code === 'archive-changed' || error.name === 'TimeoutError' || error instanceof TypeError || error.code === 'relay-inspection-failed';
                 }
                 const recent = results.map((result, position) => {
                     const item = batch[position];
@@ -2316,15 +2400,21 @@ export async function mount() {
             ? [...routes].map(([post, images]) => post ? `${post.label} ${images.length} / ${maxAttachments} 张${hasTargetWebhook(post) ? '' : ' · 待绑定 Webhook'}` : `${images.length} 张待分配帖子`).join(' · ')
             : byRole ? '0 张待发' : `${count} / ${maxAttachments} 张待发${target && !hasTargetWebhook(target) ? ' · 待绑定 Webhook' : ''}`;
         const otherDevice = !delivery.canRunMarkedQueues();
-        refs.markedTracking.textContent = progress + (awaitingCleanup ? ` · ${awaitingCleanup} 张待清理` : '')
-            + (otherDevice ? ' · 由另一台设备自动发送，可在「跨设备同步」中切换' : '');
+        const unlocked = renderSyncEntry();
+        const mode = !queue ? (rows.length ? '请选择上方已有队列，或先标记图片' : '先标记图片或添加追踪规则') : queue.enabled ? '自动发送已开启' : '自动发送已暂停';
+        refs.markedTracking.textContent = progress + ' · ' + mode + (awaitingCleanup ? ` · ${awaitingCleanup} 张待清理` : '')
+            + (otherDevice ? (unlocked ? ' · 由另一台设备自动发送，可在「跨设备同步」中切换' : ' · 非本机执行') : '');
         refs.markedRoutingHelp.hidden = !byRole;
         refs.markedNetworkHelp.textContent = delivery.serverRunsMarked()
             ? '由 VPS 检查队列，关闭页面后也会继续。'
             : '关闭图库窗口后，保持酒馆页面在前台，浏览器才会检查队列。';
-        markedFields.enabled.checked = queue?.enabled === true;
-        refs.markedEnableLabel.textContent = queue && !queue.enabled ? '恢复满 10 张自动发送' : '满 10 张自动发送';
-        for (const field of [markedFields.targetId, markedFields.source, markedFields.enabled]) field.disabled = state.queueBusy;
+        const changed = changedArchiveRoutes(queue, visibleTargets).length;
+        if (changed) {
+            refs.markedTracking.textContent += ' · ' + changed + ' 张星绘图的目标帖已变更，未自动改投。请回原存档点「恢复待发队列」确认。';
+        }
+        actions['resume-marked'].disabled = state.queueBusy || !queue || (queue.enabled === true && !changed);
+        actions['pause-marked'].disabled = state.queueBusy || !queue?.enabled;
+        for (const field of [markedFields.targetId, markedFields.source]) field.disabled = state.queueBusy;
         dropdownPickers.get(markedFields.targetId)?.sync();
         dropdownPickers.get(markedFields.source)?.sync();
         markedRolePicker.setDisabled(state.queueBusy);
@@ -2338,10 +2428,8 @@ export async function mount() {
         // New devices can have no local posts yet. Keep the sync action
         // outside the form so that reconnecting never submits a queue action.
         refs.markedForm.hidden = !visibleTargets.length;
-        refs.markedSyncHelp.textContent = (visibleTargets.length ? '' : '还没有目标帖也可以连接。')
-            + '首次连接、暂停后恢复或掉线重连都点这里。此按钮不会开启自动发送开关或立即发送图片。';
-        actions['reconnect-marked'].disabled = state.queueBusy;
-        showMessage(refs.markedNotice, message ?? (state.markedSyncIssue || queue?.issue || delivery.markedRuntimeIssue()), message ? '' : 'warning');
+        const issue = state.markedSyncIssue ? (unlocked ? state.markedSyncIssue : '队列连接暂不可用，请稍后重试。') : '';
+        showMessage(refs.markedNotice, message ?? (issue || queue?.issue || delivery.markedRuntimeIssue()), message ? '' : 'warning');
     }
 
     function setMarkedTargets(preferred) {
@@ -2378,14 +2466,77 @@ export async function mount() {
         const roleOption = markedFields.role.value;
         const role = roleOption === allTrackedRoles ? '' : roleOption.slice('role:'.length);
         const source = markedFields.source.value;
-        const enabled = markedFields.enabled.checked;
         state.queueBusy = true;
         renderMarkedForm();
         let message;
+        let failed = false;
         try {
+            // Opening the gallery aborts the same tab's receipt scan. Let its
+            // queue lock go before applying a pause, even if reads are slow.
+            if (backgroundQueue?.signal.aborted) await backgroundDone;
             await delivery.withMarkedQueues(async (queues, save, excluded) => {
                 let queue = markedQueue(queues, target);
-                if (action === 'remove-queue') {
+                if (action === 'pause' || action === 'resume') {
+                    // Use the locked, freshly read queue, not a possibly stale dialog.
+                    state.marked = queues;
+                    if (!queue) throw new Error('这条待发队列已移除，请重新选择。');
+                    const resume = action === 'resume';
+                    const targets = availableMarkedTargets();
+                    const changed = resume && changedArchiveRoutes(queue, targets).length;
+                    if (changed) {
+                        const archive = currentArchive();
+                        const candidates = visibleRouteChanges(queue, targets, archive, excluded);
+                        if (candidates.length) {
+                            if (!delivery.canRunMarkedQueues()) throw new Error('请在负责自动发送的设备上确认改投。');
+                            // Do not add a permanent control: the existing Resume
+                            // button offers a scoped confirmation only on demand.
+                            const groups = new Map();
+                            for (const {image, from, to} of candidates) {
+                                const prior = targets.find(item => item.threadId === from);
+                                const route = image.role + '：' + (prior?.label || '原帖') + ' (' + from + ') → ' + to.label + ' (' + to.threadId + ')';
+                                groups.set(route, (groups.get(route) ?? 0) + 1);
+                            }
+                            const details = [...groups].map(([route, count]) => route + '，' + count + ' 张').join('\n');
+                            const consent = routeConsent(queue, candidates);
+                            const cleanup = queue.cleanup?.length || queue.rules.some(rule => rule.deleteAfterSend);
+                            const question = '目标帖已变更。确认将「按角色分发」中当前存档的以下星绘图改投新帖' + (queue.enabled ? '？' : '并恢复待发队列？')
+                                + '\n' + details + '\n只改投核实原图未变、原帖及新帖都没有已发或待核对记录的图片。其余标记不改投。'
+                                + '\n同帖满 ' + maxAttachments + ' 张可发图片后可能立即发送。' + (cleanup ? '已开启的自动删图规则也会继续执行。' : '')
+                                + (queue.issue ? '\n上次提示：' + queue.issue : '');
+                            if (!window.confirm(question)) return;
+                            const result = await save(queues, { archive, consent });
+                            state.marked = queues;
+                            state.markedSyncIssue = '';
+                            message = [result.moved ? '已改投 ' + result.moved + ' 张，待发队列已开启' : '未改投，队列状态不变',
+                                result.receipts && result.receipts + ' 张在原帖或新帖有已发或待确认记录，请先核对',
+                                result.unavailable && result.unavailable + ' 张原图已变化、不可读或未绑定 Webhook',
+                                changed > candidates.length && (changed - candidates.length) + ' 张需回原存档核对'].filter(Boolean).join(' · ');
+                            if (result.moved) { kickQueue(); return; }
+                            // A failed retarget is not permission to resume. Re-read the
+                            // queue (the relay returns new objects) and separately offer
+                            // normal resume for unaffected pictures or active tracking.
+                            queue = markedQueue(queues, target);
+                            if (!queue || queue.enabled || (queue.images.length <= candidates.length
+                                && !queue.rules.length && !queue.cleanup?.length)) return;
+                        }
+                        if (queue.enabled) {
+                            message = '目标帖已变更。请回到对应的原存档，确认原图可见后再点「恢复待发队列」。';
+                            return;
+                        }
+                    }
+                    if (Boolean(queue.enabled) === resume) return;
+                    if (resume && (changed || queue.images.length >= maxAttachments || queue.rules.length || queue.cleanup?.length)) {
+                        const cleanup = queue.cleanup?.length || queue.rules.some(rule => rule.deleteAfterSend);
+                        const note = cleanup ? '已开启的自动删图规则也会继续执行。' : '';
+                        const issue = queue.issue ? '上次提示：' + queue.issue + '\n' : '';
+                        const question = `恢复「${target.label}」的待发队列？当前有 ${queue.images.length} 张待发。\n${issue}恢复后会继续追踪，同一帖子满 ${maxAttachments} 张可发图片时可能立即分批发送。${note}`;
+                        const reason = message ? message + '。\n仅恢复其他可发送的图片和规则。\n' : '';
+                        if (!window.confirm(reason + question + (changed ? '\n目标帖已变更的图片本次不改投，请回原存档另行确认。' : ''))) return;
+                    }
+                    queue.enabled = resume;
+                    if (resume) queue.issue = '';
+                    message = resume ? (message ? '已恢复待发队列，未改投受阻图片。' : '已恢复待发队列。') : '已暂停待发队列，图片和追踪规则均已保留。';
+                } else if (action === 'remove-queue') {
                     if (queue) queues.splice(queues.indexOf(queue), 1);
                     message = '已清空当前队列的待发标记并停止追踪。';
                 } else if (action === 'clear') {
@@ -2410,7 +2561,8 @@ export async function mount() {
                         if (!roleOption) throw new Error('请选择追踪角色。');
                         const { images, failed } = await fetchGallery(role ? new Set([role]) : undefined);
                         if (failed) throw new Error('角色图库尚未完整读取，请稍后重新开启追踪。');
-                        message = trackRole(queue, role, source, images) ? `已开始追踪${role || '全部角色'}的新图。` : '这个角色范围和图片来源已在追踪。';
+                        message = trackRole(queue, role, source, [...images, ...archiveImages]) ? `已开始追踪${role || '全部角色'}的新图。` : '这个角色范围和图片来源已在追踪。';
+                        baselineArchive([queue], currentArchive());
                     } else if (action === 'remove-rule') {
                         removeTrackedRule(queue, changedRule);
                         message = '已移除追踪规则，已经标记的图片仍在队列里。';
@@ -2426,23 +2578,27 @@ export async function mount() {
                             rule.clearReceiptAfterDelete = rule.deleteAfterSend && changedRule.clearReceiptAfterDelete;
                             message = rule.clearReceiptAfterDelete ? '这条规则会在自动删图后清理上传记录。' : '已关闭这条规则的上传记录清理。';
                         }
-                    } else {
-                        queue.enabled = enabled;
-                        queue.issue = '';
-                        message = enabled ? '已开启满 10 张自动发送。' : '已暂停自动发送，待发标记仍保留。';
-                    }
+                    } else throw new Error('未知的队列操作。');
+                }
+                if (queue && ['selected', 'resume'].includes(action) && delivery.getNetworkMode() === 'browser') {
+                    await flushArchiveVisibility(queues, save);
+                    await bindArchiveMarks([queue], currentArchive(), availableMarkedTargets(), excluded, delivery.hashArchiveOriginal);
                 }
                 await save(queues);
                 state.marked = queues;
                 state.markedSyncIssue = '';
+                if (queue?.enabled) kickQueue();
             });
         } catch (error) {
-            if (error.code?.startsWith('sync-')) state.markedSyncIssue = niceError(error);
-            else message = niceError(error);
+            failed = true;
+            state.marked = readMarkedQueues();
+            message = niceError(error);
+            if (isSyncError(error)) state.markedSyncIssue = message;
         } finally {
             state.queueBusy = false;
             renderSelection();
             renderMarkedForm(message);
+            if (failed) showMessage(refs.markedNotice, message, 'warning');
         }
     }
 
@@ -2454,7 +2610,7 @@ export async function mount() {
         let deleteMediaFromServer;
         for (const { target, queue } of active) {
             if (interrupted()) break;
-            const candidates = readyForCleanup(queue, queues, target).filter(image => !isStarMapSource(image.source) || currentStarMap.has(image.src));
+            const candidates = readyForCleanup(queue, queues, target).filter(image => inCurrentArchive(image, currentStarMap));
             if (!candidates.length) continue;
             const includeKeys = candidates.some(image => clearsReceiptAfterDelete(queue, image));
             const checked = await delivery.findUploaded(candidates.map(image => ({ image, target })), includeKeys);
@@ -2465,7 +2621,7 @@ export async function mount() {
             try {
                 for (const image of candidates) {
                     if (interrupted()) break;
-                    if (removed.has(image.src) || unverified.has(image.src)) continue;
+                    if (removed.has(image.src) || unverified.has(image.src) || (image.archiveMark && !currentStarMap.isCurrent())) continue;
                     if (uploaded.has(image.src)) {
                         deleteMediaFromServer ??= (await import('/scripts/chats.js')).deleteMediaFromServer;
                         if (interrupted()) break;
@@ -2485,6 +2641,7 @@ export async function mount() {
                             await save(queues);
                             if (interrupted() || !await delivery.mayDeleteMarkedImage(image.src)) break;
                         }
+                        if (image.archiveMark && !currentStarMap.isCurrent()) break;
                         const path = galleryImagePath(image.folder, image.fileName, false);
                         if (!await deleteMediaFromServer(path, true)) throw new Error('已发送到 Discord，删除原图失败。请核对图库后恢复队列。');
                         removed.add(image.src);
@@ -2496,7 +2653,7 @@ export async function mount() {
                     await save(queues);
                 }
             } catch (error) {
-                if (error.code?.startsWith('sync-')) {
+                if (isSyncError(error)) {
                     issue = state.markedSyncIssue = niceError(error);
                     break;
                 }
@@ -2506,11 +2663,12 @@ export async function mount() {
                 await save(queues);
             }
         }
-        const ids = [...new Set(queues.flatMap(queue => queue.receiptCleanup?.[ledger] ?? []))];
+        const enabledQueues = queues.filter(queue => queue.enabled);
+        const ids = [...new Set(enabledQueues.flatMap(queue => queue.receiptCleanup?.[ledger] ?? []))];
         if (ids.length && !interrupted()) {
             try {
                 for (let offset = 0; offset < ids.length; offset += 5_000) await delivery.pruneMissingReceipts(ids.slice(offset, offset + 5_000));
-                for (const queue of queues) {
+                for (const queue of enabledQueues) {
                     if (queue.receiptCleanup) delete queue.receiptCleanup[ledger];
                 }
                 await save(queues);
@@ -2535,21 +2693,28 @@ export async function mount() {
     async function processMarkedQueues(manualTarget, scanBai = false) {
         if (!manualTarget && backgroundQueue) return;
         const controller = manualTarget ? null : new AbortController();
-        const interrupted = () => controller?.signal.aborted || Object.values(dialogs).some(dialog => dialog.open)
+        const startedWithArchive = archiveEpoch;
+        const interrupted = () => controller?.signal.aborted || archiveEpoch !== startedWithArchive || Object.values(dialogs).some(dialog => dialog.open)
             || (!manualTarget && (main.open || document.hidden || (!navigator.locks && !document.hasFocus())));
         const occupied = () => state.queueBusy || state.loading || state.sending || state.checking;
         if (occupied() || interrupted()) return;
-        if (controller) backgroundQueue = controller;
+        let release;
+        if (controller) {
+            backgroundQueue = controller;
+            backgroundDone = new Promise(resolve => { release = resolve; });
+        }
         try {
             if (!delivery) {
                 try { await connectedDelivery(); } catch { return; }
             }
             if (occupied() || interrupted()) return;
             if (!manualTarget && delivery.serverRunsMarked()) return;
-            const snapshot = readMarkedQueues();
-            const ledger = delivery.getNetworkMode() === 'managed' ? 'managed' : 'personal';
-            if (!manualTarget && !snapshot.some(queue => queue.receiptCleanup?.[ledger]?.length
-                || (queue.enabled && (queue.rules.length || queue.images.length >= maxAttachments || queue.cleanup?.length)))) return;
+            const needsCheck = queue => queue.enabled && (queue.rules.length || queue.images.length >= maxAttachments
+                || (archiveChatId && queue.images.some(image => image.source === 'starmap' && !image.archiveMark && image.chatId === archiveChatId))
+                || queue.cleanup?.length || queue.receiptCleanup?.[delivery.getNetworkMode() === 'managed' ? 'managed' : 'personal']?.length);
+            // On the periodic pass, a paired sender must see queues resumed on
+            // another device even if its last local snapshot showed no work.
+            if (!manualTarget && !(scanBai && delivery.isSyncPaired()) && !readMarkedQueues().some(needsCheck)) return;
             const settings = await getSettings();
             if (occupied() || interrupted() || (!manualTarget && delivery.serverRunsMarked())) return;
             if (settings?.syncWarning) {
@@ -2557,6 +2722,8 @@ export async function mount() {
                 showMessage(refs.notice, state.markedSyncIssue, 'warning');
                 return;
             }
+            const snapshot = readMarkedQueues();
+            if (!manualTarget && !snapshot.some(needsCheck)) return;
             const targets = availableMarkedTargets(settings?.targets);
             const activeQueues = queues => [roleDistributionTarget, ...targets].map(target => markedQueue(queues, target)).filter(Boolean);
 
@@ -2584,33 +2751,62 @@ export async function mount() {
                 if (interrupted()) return;
                 state.markedSyncIssue = '';
                 const active = activeQueues(queues);
-                const currentStarMap = new Set(gallery.images.filter(image => image.source === 'starmap').map(image => image.src));
+                const currentStarMap = currentArchive();
+                if (delivery.getNetworkMode() === 'browser') await flushArchiveVisibility(queues, save);
                 for (const queue of active) {
-                    if (!manualTarget && queue.enabled && collectTrackedMarks(queue, gallery.images.filter(image => ['generated', 'folder'].includes(image.kind) || ['bai', 'starmap'].includes(image.source)), excluded)) await save(queues);
+                    if (!manualTarget && queue.enabled && collectTrackedMarks(queue, gallery.images.filter(image => image.source === 'starmap'
+                        ? inCurrentArchive(image, currentStarMap) : ['generated', 'folder'].includes(image.kind) || image.source === 'bai'), excluded)) await save(queues);
+                }
+                if (delivery.getNetworkMode() === 'browser') {
+                    const eligible = active.filter(queue => manualTarget ? queue.targetId === manualTarget.id : queue.enabled);
+                    if (await bindArchiveMarks(eligible, currentStarMap, targets, excluded, delivery.hashArchiveOriginal, controller?.signal)) {
+                        await save(queues);
+                    }
                 }
                 const dispatches = markedDispatches(active, targets).filter(({ target }) => hasTargetWebhook(target));
+                const waiting = new Map();
+                const waitFor = (queue, detail) => {
+                    if (!waiting.has(queue)) waiting.set(queue, []);
+                    waiting.get(queue).push(detail);
+                };
                 for (const { target, queue, routePaths } of dispatches) {
                     if (interrupted()) break;
                     if (manualTarget && queue.targetId !== manualTarget.id) continue;
                     if (!manualTarget && !queue.enabled) continue;
                     try {
                         do {
-                            const allowed = new Set(queue.images.filter(image => (!routePaths || routePaths.has(image.src))
-                                && (image.source !== 'starmap' || currentStarMap.has(image.src))).map(image => image.src));
-                            const { items, blocked } = await planMarkedBatch(queue, target, delivery, maxAttachments, Boolean(manualTarget), allowed);
+                            const route = queue.images.filter(image => !routePaths || routePaths.has(image.src));
+                            const allowed = new Set(route.filter(image => !excluded.has(image.src)
+                                && archiveEligible(image, currentStarMap, target, delivery.supportsArchiveChecks())));
+                            const before = queue.images.length;
+                            let plan;
+                            try {
+                                plan = await planMarkedBatch(queue, target, delivery, maxAttachments, Boolean(manualTarget), image => allowed.has(image), controller?.signal);
+                            } catch (error) {
+                                // No upload was attempted. A temporary read timeout is not
+                                // an ambiguous send; keep other destinations independent.
+                                if (manualTarget || error.name !== 'TimeoutError') throw error;
+                                waitFor(queue, target.label + '：核对超时，稍后再查');
+                                break;
+                            }
                             if (interrupted()) break;
+                            const { items, blocked } = plan;
                             if (!items.length) {
-                                if (blocked) {
-                                    queue.enabled = false;
-                                    queue.issue = `${blocked} 张待确认或无法读取，自动发送已暂停。`;
-                                    showMessage(refs.notice, queue.issue, 'warning');
+                                const changed = routePaths ? changedArchiveRoutes({ ...queue, images:route }, targets).length : 0;
+                                const unavailable = route.length - allowed.size - changed;
+                                if (blocked || unavailable || changed) {
+                                    const held = [changed && (changed + ' 张目标帖已变更，回原存档点「恢复待发队列」确认'), blocked && `${blocked} 张待核对或无法读取`, unavailable && `${unavailable} 张已跳过或需回原存档核对`].filter(Boolean);
+                                    const detail = target.label + '：' + held.join('，');
+                                    if (!manualTarget) waitFor(queue, detail);
+                                    showMessage(refs.notice, detail, 'warning');
                                 }
-                                await save(queues);
+                                if (queue.images.length !== before) await save(queues);
                                 break;
                             }
                             if (routePaths) pinMarkedRoutes(items);
                             await save(queues);
-                            const outcome = await upload({ items, retry: false, stripMetadata: true, together: true, automatic: true, scheduled: true });
+                            if (interrupted() || (!manualTarget && occupied())) break;
+                            const outcome = await upload({ items, retry: false, stripMetadata: true, together: true, automatic: true, scheduled: true, archiveCurrent: currentStarMap.isCurrent });
                             if (outcome.syncIssue) {
                                 state.markedSyncIssue = outcome.syncIssue;
                                 return;
@@ -2618,6 +2814,11 @@ export async function mount() {
                             if (!manualTarget) rememberSentForCleanup(queue, outcome.results);
                             const finished = new Set(outcome.results.filter(result => result.status).map(result => result.image.src));
                             queue.images = queue.images.filter(image => !finished.has(image.src));
+                            if (outcome.failed && outcome.results.length && outcome.results.every(result => result.code === 'archive-changed')) {
+                                waitFor(queue, target.label + '：原图已变化，待重新核对');
+                                await save(queues);
+                                break; // Wait for a real event or the periodic pass; do not spin on flapping originals.
+                            }
                             queue.issue = outcome.failed ? outcome.summary || '队列有图片未完成，请核对发送记录。' : '';
                             if (outcome.failed) queue.enabled = false;
                             await save(queues);
@@ -2625,12 +2826,27 @@ export async function mount() {
                         } while (!manualTarget && !interrupted() && queue.images.length >= maxAttachments);
                     } catch (error) {
                         if (interrupted()) break;
-                        if (error.code?.startsWith('sync-')) throw error;
+                        if (isSyncError(error)) throw error;
                         queue.enabled = false;
                         queue.issue = niceError(error);
                         showMessage(refs.notice, queue.issue, 'warning');
                         await save(queues);
                     }
+                }
+                if (!manualTarget && !interrupted()) {
+                    // A held image is not a delivery failure. Keep it marked and
+                    // let other ready posts run; never auto-resume a failed queue.
+                    let changed = false;
+                    for (const queue of active) {
+                        if (!queue.enabled) continue;
+                        const held = waiting.get(queue);
+                        const issue = held ? '等待补齐可发图片：' + held.join(' · ') : '';
+                        if (queue.issue !== issue && (held || queue.issue?.startsWith('等待补齐可发图片：'))) {
+                            queue.issue = issue;
+                            changed = true;
+                        }
+                    }
+                    if (changed) await save(queues);
                 }
                 if (!manualTarget && !interrupted() && !scanFailed) {
                     const cleanup = markedDispatches(active, targets).filter(({ target }) => hasTargetWebhook(target));
@@ -2639,12 +2855,19 @@ export async function mount() {
             }, { automatic: true });
         } catch (error) {
             if (!interrupted()) {
-                if (error.code?.startsWith('sync-')) state.markedSyncIssue = niceError(error);
+                if (isSyncError(error)) state.markedSyncIssue = niceError(error);
                 showMessage(refs.notice, niceError(error), 'warning');
             }
         } finally {
             if (manualTarget) state.queueBusy = false;
-            if (controller) backgroundQueue = null;
+            if (controller) {
+                backgroundQueue = null;
+                release();
+                if (queueWakePending) {
+                    queueWakePending = false;
+                    kickQueue();
+                }
+            }
             state.marked = readMarkedQueues();
             renderSelection();
             if (refreshAfterQueue && !state.queueBusy && !state.sending) {
@@ -2663,7 +2886,8 @@ export async function mount() {
     markedFields.targetId.addEventListener('change', () => renderMarkedForm());
     markedFields.source.addEventListener('change', () => renderMarkedForm());
     markedFields.role.addEventListener('change', () => renderMarkedForm());
-    markedFields.enabled.addEventListener('change', () => void changeMarkedQueue('enabled'));
+    actions['resume-marked'].addEventListener('click', () => void changeMarkedQueue('resume'));
+    actions['pause-marked'].addEventListener('click', () => void changeMarkedQueue('pause'));
     actions['mark-selected'].addEventListener('click', () => void changeMarkedQueue('selected'));
     actions['mark-role'].addEventListener('click', () => void changeMarkedQueue('role'));
     actions['clear-marked'].addEventListener('click', () => void changeMarkedQueue('clear'));
@@ -2698,16 +2922,20 @@ export async function mount() {
         return count ? '已收录 ' + count + ' 张图片。' : '选中的图片已在图库中。';
     });
     const context = globalThis.SillyTavern.getContext();
-    const archiveChanged = () => {
-        clearTimeout(archiveTimer);
-        archiveTimer = setTimeout(() => void updateArchive().catch(intakeError), 300);
-    };
+    // Snapshot immediately: a swipe followed by a quick chat switch must
+    // invalidate outstanding reads and retain the old chat's hidden marks.
+    // kickQueue still coalesces the (potentially expensive) upload pass.
+    const archiveChanged = () => { void updateArchive().catch(intakeError); };
     for (const name of ['APP_READY', 'EXTENSION_SETTINGS_LOADED', 'CHAT_CHANGED', 'MESSAGE_EDITED', 'MESSAGE_UPDATED', 'MESSAGE_SWIPED', 'IMAGE_SWIPED', 'CHARACTER_MESSAGE_RENDERED']) {
         if (context.eventTypes?.[name]) context.eventSource?.on(context.eventTypes[name], archiveChanged);
     }
     window.addEventListener(starMapImageEvent, event => { if (isStarPortNotice(event.detail)) archiveChanged(); });
     document.addEventListener('visibilitychange', () => { if (!document.hidden) { archiveChanged(); kickQueue(); } });
     main.addEventListener('close', kickQueue);
+    for (const dialog of Object.values(dialogs)) dialog.addEventListener('close', () => {
+        if (!main.open) kickQueue();
+    });
+    window.addEventListener('focus', kickQueue);
     // Older 柏宝绘 builds do not emit a saved-image event.
     setInterval(() => void processMarkedQueues(undefined, true), 30_000);
     void updateArchive().catch(intakeError);
@@ -2737,6 +2965,12 @@ export async function mount() {
     refs.backupForm.addEventListener('input', discardPreview);
     refs.backupForm.elements.backupFile.addEventListener('change', discardPreview);
     dialogs.backup.addEventListener('close', () => { refs.backupForm.reset(); discardPreview(); });
+    window.addEventListener('storage', event => {
+        if (!delivery || (event.key && !event.key.endsWith('/qq-share'))) return;
+        renderSelection();
+        if (dialogs.marked.open) renderMarkedForm();
+        if (dialogs['feature-unlock'].open) renderFeatureAccess();
+    });
     actions.sync.addEventListener('click', openSync);
     actions['reconnect-marked'].addEventListener('click', openSync);
     actions['retry-sync'].addEventListener('click', openSync);
@@ -2747,7 +2981,7 @@ export async function mount() {
     refs.shareUnlockForm.addEventListener('submit', unlockFeatures);
     dialogs['feature-unlock'].addEventListener('close', () => {
         refs.shareUnlockForm.reset();
-        if (dialogs.marked.open && !dialogs.sync.open) actions['reconnect-marked'].focus();
+        if (dialogs.marked.open && !dialogs.sync.open && renderSyncEntry()) actions['reconnect-marked'].focus();
     });
     actions['open-qq-share'].addEventListener('click', openQQShare);
     actions['share-with-system'].addEventListener('click', shareWithSystem);
@@ -2794,7 +3028,7 @@ export async function mount() {
     dialogs.sync.addEventListener('close', () => {
         refs.syncForm.reset();
         if (dialogs['feature-unlock'].open) renderFeatureAccess();
-        else if (dialogs.marked.open) actions['reconnect-marked'].focus();
+        else if (dialogs.marked.open && renderSyncEntry()) actions['reconnect-marked'].focus();
     });
     refs.newPostForm.addEventListener('submit', submitNewPost);
     newPostFields.webhookId.addEventListener('change', syncNewPostChannel);

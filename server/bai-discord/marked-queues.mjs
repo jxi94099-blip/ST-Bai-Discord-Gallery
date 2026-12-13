@@ -103,15 +103,31 @@ export function clearMarks(queue) {
     queue.issue = '';
 }
 
-export async function planMarkedBatch(queue, target, delivery, limit, sendRemainder, routePaths) {
-    const images = routePaths ? queue.images.filter(image => routePaths.has(image.src)) : queue.images;
+export async function planMarkedBatch(queue, target, delivery, limit, sendRemainder, routePaths, signal) {
+    const images = typeof routePaths === 'function' ? queue.images.filter(routePaths)
+        : routePaths ? queue.images.filter(image => routePaths.has(image.src)) : queue.images;
     if (!images.length || (!sendRemainder && images.length < limit)) return { items: [], blocked: 0 };
-    const items = images.map(image => ({ image, target }));
-    const { uploaded, unverified } = await delivery.findUploaded(items);
-    queue.images = queue.images.filter(image => !uploaded.has(image.src));
-    const verified = items.filter(({ image }) => !uploaded.has(image.src) && !unverified.has(image.src));
+    // Bound the receipt/hash check to one batch per request. A long tail must not
+    // consume the timeout before the first ten can be sent. Keep scanning past
+    // unresolved items, but never treat an uninspected image as eligible.
+    const verified = [];
+    const completed = new Set();
+    let blocked = 0;
+    for (let offset = 0; offset < images.length && verified.length < limit; offset += limit) {
+        if (signal?.aborted) throw signal.reason;
+        const page = images.slice(offset, offset + limit).map(image => ({ image, target }));
+        const { uploaded, unverified } = await delivery.findUploaded(page, false, { verifyReadable: !sendRemainder, signal });
+        if (signal?.aborted) throw signal.reason;
+        for (const item of page) {
+            const src = item.image.src;
+            if (unverified.has(src)) blocked++;
+            else if (uploaded.has(src)) completed.add(src);
+            else verified.push(item);
+        }
+    }
+    if (completed.size) queue.images = queue.images.filter(image => !completed.has(image.src));
     const batch = verified.length >= limit || sendRemainder ? verified.slice(0, limit) : [];
-    return { items: batch, blocked: unverified.size };
+    return { items: batch, blocked };
 }
 export const roleDistributionTarget = Object.freeze({ id: '@auto', threadId: '', label: '按角色分发' });
 

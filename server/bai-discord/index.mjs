@@ -8,13 +8,14 @@ import { stripStealthPng } from './stealth-png.mjs';
 import nacl from './tweetnacl.cjs';
 import { registerSyncVault } from './sync-vault.mjs';
 import { createLibrary } from './library.mjs';
+import { priorReceiptBlocked } from './archive-marks.mjs';
 import { openGalleryDatabase, jsonReceipts } from './gallery-database.mjs';
 import { imagePath } from './intake.mjs';
 import { createReceiptInventory } from './receipt-inventory.mjs';
 
 export const info = {
     id: 'bai-discord',
-    version: '2.12.1',
+    version: '2.12.3',
     name: '图库投递',
     description: '将图库中选中的图片发到指定的 Discord 帖子。',
 };
@@ -408,32 +409,54 @@ export async function init(router, {
         const webhooks = {};
         if (body.mode === 'vps') {
             for (const target of body.targets) {
-                if (typeof target.id !== 'string' || target.id.length > 120 || !idPattern.test(target.threadId) || !idPattern.test(target.guildId)) continue;
+                if (typeof target?.id !== 'string' || target.id.length > 128 || !idPattern.test(target.threadId) || !idPattern.test(target.guildId)) {
+                    throw new RequestError(400, '存在无效的帖子配置，请核对后再保存。');
+                }
                 const hook = Object.hasOwn(body.webhooks, target.webhookId) ? body.webhooks[target.webhookId] : null;
-                if (!hook || !idPattern.test(hook.id) || typeof hook.token !== 'string' || !/^[\w-]{30,150}$/.test(hook.token)) continue;
-                targets.push({ id: target.id, guildId: target.guildId, threadId: target.threadId, webhookId: hook.id,
+                // A detached explicit role binding must still win over folder
+                // and label fallback. Keep it as a non-deliverable placeholder.
+                const bound = hook && hook.id === target.webhookId && idPattern.test(hook.id)
+                    && typeof hook.token === 'string' && /^[\w-]{30,150}$/.test(hook.token);
+                if (target.roleNames !== undefined && (!Array.isArray(target.roleNames) || target.roleNames.length > 5000
+                    || target.roleNames.some(role => typeof role !== 'string' || role.length > 255))) {
+                    throw new RequestError(400, '角色绑定无效或超过上限，未更新发送设置。');
+                }
+                targets.push({ id: target.id, guildId: target.guildId, threadId: target.threadId, webhookId: bound ? hook.id : '',
                     label: String(target.label || '').slice(0, 100), folder: String(target.folder || '').slice(0, 255),
-                    roleNames: Array.isArray(target.roleNames) ? target.roleNames.filter(role => typeof role === 'string' && role.length <= 255).slice(0, 100) : [] });
-                webhooks[hook.id] = { id: hook.id, token: hook.token };
+                    roleNames: target.roleNames ?? [] });
+                if (bound) webhooks[hook.id] = { id: hook.id, token: hook.token };
             }
         }
 
-        if (body.mode === 'vps' && body.receipts && typeof body.receipts === 'object' && !Array.isArray(body.receipts)) {
-            const ledger = await personalContext(request);
-            let changed = false;
-            for (const [id, incoming] of Object.entries(body.receipts).slice(-2500)) {
-                if (!receiptIdPattern.test(id) || ledger.receipts.get(id) || !incoming || typeof incoming !== 'object') continue;
-                const messageId = typeof incoming.messageId === 'string' && idPattern.test(incoming.messageId) ? incoming.messageId : undefined;
-                const pending = incoming.pending === true || undefined;
-                const reviewed = incoming.reviewed === 'uploaded' ? 'uploaded' : undefined;
-                if (!messageId && !pending && !reviewed) continue;
-                ledger.receipts.set(id, { messageId, pending, reviewed });
-                changed = true;
-            }
-            if (changed) await ledger.save();
-        }
+        if (body.mode === 'vps' && body.receipts) await mergePersonalReceipts({ request });
         return library.syncRuntime(request.user, { ...body, targets, webhooks });
+    }
 
+    // A large import is staged in conservative, idempotent pages before
+    // activating the new sender. Never drop the oldest receipt to fit a page.
+    async function mergePersonalReceipts({ request }) {
+        const { receipts } = request.body ?? {};
+        if (!receipts || typeof receipts !== 'object' || Array.isArray(receipts) || Object.keys(receipts).length > 2500) {
+            throw new RequestError(400, '回执页无效或过大，未切换发送网络。');
+        }
+        const ledger = await personalContext(request);
+        for (const [id, incoming] of Object.entries(receipts)) {
+            if (!receiptIdPattern.test(id) || !incoming || typeof incoming !== 'object') continue;
+            const current = ledger.receipts.get(id);
+            if (current?.pending || isRecordedUpload(current)) continue;
+            const messageId = typeof incoming.messageId === 'string' && idPattern.test(incoming.messageId) ? incoming.messageId : undefined;
+            const pending = incoming.pending === true || undefined;
+            const reviewed = incoming.reviewed === 'uploaded' ? 'uploaded' : undefined;
+            if (messageId || pending || reviewed) ledger.receipts.set(id, { messageId, pending, reviewed });
+        }
+        await ledger.save();
+        return { imported: Object.keys(receipts).length };
+    }
+
+    async function changeRoutes({ request }) {
+        if (!request.body?.routeConsent) throw new RequestError(400, '请先确认目标帖。');
+        return library.syncRuntime(request.user, { mode:request.body.mode, routeConsent:request.body.routeConsent,
+            queueRevision:request.body.queueRevision });
     }
 
     async function personalContext(request) {
@@ -448,6 +471,7 @@ export async function init(router, {
         active, storageDirectory, database,
         failure: (status, message, code) => new RequestError(status, message, code),
         validateFile: (root, reference) => readGalleryImage(root, reference.folder, reference.fileName),
+        readOriginalHash: async (user, image) => (await receiptInventory.inspect(user, image)).values[0],
         async deliver(runtime) {
             const request = { user: runtime.user };
             const context = runtime.mode === 'managed' ? await managedContext(request) : await personalContext(request);
@@ -456,10 +480,14 @@ export async function init(router, {
                 async receipt(target, reference) {
                     let values;
                     try { ({ values } = await receiptInventory.inspect(request.user, reference)); }
-                    catch (error) { if (error instanceof RequestError || error.code === 'ENOENT') return { unreadable: true }; throw error; }
+                    catch (error) {
+                        if (error instanceof RequestError || ['ENOENT','ENOTDIR','EACCES','ELOOP','EPERM','ESTALE'].includes(error.code)) return { unreadable: true };
+                        throw error;
+                    }
                     const ids = values.map(hash => target.threadId + ':' + hash);
                     const records = ids.map(id => context.receipts.get(id));
-                    return { ids, pending: records.some(item => item?.pending), uploaded: records.some(isRecordedUpload),
+                    const blocked = priorReceiptBlocked(reference.archiveMark?.priorThreads, values, id => context.receipts.get(id));
+                    return { ids, rawHash: values[0], blocked, pending: records.some(item => item?.pending), uploaded: records.some(isRecordedUpload),
                         messageId: records.find(isRecordedUpload)?.messageId };
                 },
                 async send(target, images) {
@@ -494,6 +522,8 @@ export async function init(router, {
     route('post', '/library/intake', ({ request }) => library.add(request.user, request.body), true);
     route('post', '/library/folder', ({ request }) => library.setFolder(request.user, request.body?.action, request.body?.folder), true);
     route('post', '/library/runtime', setLibraryRuntime, true);
+    route('post', '/library/retarget', changeRoutes, true);
+    route('post', '/library/receipts', mergePersonalReceipts, true);
     route('get', '/personal/receipts', async ({ request }) => Object.fromEntries((await personalContext(request)).receipts.entries()), true);
     route('post', '/personal/send', async ({ request }) => sendOne(await personalContext(request)), true);
     route('post', '/personal/send-batch', async ({ request }) => sendBatch(await personalContext(request)), true);
@@ -577,6 +607,8 @@ export async function init(router, {
         usedEnvelopes.set(replayId, expires);
         const context = { request: { user: request.user, body: data } };
         if (data?.operation === 'library-runtime') return setLibraryRuntime(context);
+        if (data?.operation === 'library-retarget') return changeRoutes(context);
+        if (data?.operation === 'library-receipts') return mergePersonalReceipts(context);
         if (data?.operation === 'inspect') return inspectRelayImages(context);
         return relayWebhook(context, fetchDiscord);
     }, true);
@@ -620,7 +652,7 @@ export async function init(router, {
     }, true);
 
     async function checkReceipts({ request, state, receipts }) {
-        const { images, includeKeys, pendingOnly } = request.body ?? {};
+        const { images, includeKeys, pendingOnly, verifyReadable } = request.body ?? {};
         if (!Array.isArray(images) || images.length > 40) throw new RequestError(400, '每次最多核对 40 张图片。');
         const threads = new Map(state.targets.map(target => [target.id, target.threadId]));
         const checkThread = pendingOnly ? receipts.hasPending : receipts.hasThread;
@@ -631,11 +663,13 @@ export async function init(router, {
             const threadId = threads.get(reference?.targetId);
             let result = threadId ? 'new' : 'unavailable';
             let keys = [];
-            if (recorded.has(threadId)) {
+            if (threadId && (recorded.has(threadId) || verifyReadable === true || reference.expectedRawHash !== undefined)) {
                 try {
                     const { values } = await receiptInventory.inspect(request.user, reference);
                     const ids = [...new Set(values)].map(hash => threadId + ':' + hash);
-                    if (ids.some(id => receipts.get(id)?.pending)) result = 'pending';
+                    if (reference.expectedRawHash !== undefined && values[0] !== reference.expectedRawHash) result = 'unreadable';
+                    else if (priorReceiptBlocked(reference.priorThreads, values, id => receipts.get(id))) result = 'unavailable';
+                    else if (ids.some(id => receipts.get(id)?.pending)) result = 'pending';
                     else if (!pendingOnly) {
                         keys = ids.filter(id => isRecordedUpload(receipts.get(id)));
                         if (keys.length) result = 'sent';
@@ -779,9 +813,23 @@ export async function init(router, {
             try {
                 image = await prepareImage(request.user.directories.userImages, reference, stripMetadata !== false);
             } catch (error) {
+                if ((reference?.archiveMark?.rawHash ?? reference?.expectedRawHash) !== undefined) {
+                    throw new RequestError(409, '星绘原图不可读，已保留待发标记。', 'archive-changed');
+                }
                 if (!(error instanceof RequestError)) throw error;
                 results[index] = failedImage(error);
                 continue;
+            }
+            // Compare the actual original used for this attachment, not a
+            // previous stat/cache entry or its metadata-stripped derivative.
+            const expected = reference.archiveMark?.rawHash ?? reference.expectedRawHash;
+            if (expected !== undefined && createHash('sha256').update(image.rawBytes).digest('hex') !== expected) {
+                throw new RequestError(409, '星绘原图已变化，已保留待发标记。', 'archive-changed');
+            }
+            const prior = reference.archiveMark?.priorThreads ?? reference.priorThreads;
+            if (prior && priorReceiptBlocked(prior, [image.rawBytes, image.cleanBytes].map(bytes =>
+                createHash('sha256').update(bytes).digest('hex')), id => receipts.get(id))) {
+                throw new RequestError(409, '原帖有已发送或待确认记录，已保留待发标记。', 'archive-changed');
             }
             const key = receiptKey(useUploadScope ? image.cleanBytes : image.bytes);
             const receipt = receipts.get(key);
