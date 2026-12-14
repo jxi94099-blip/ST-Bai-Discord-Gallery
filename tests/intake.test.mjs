@@ -1,6 +1,7 @@
 
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, stat, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdtemp, mkdir, rm, stat, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -47,16 +48,19 @@ test('server watches a configured output folder without a browser and only sends
         return createLibrary({
             active, storageDirectory,
             failure: (status, message, code) => Object.assign(new Error(message), { status, code }),
-            validateFile: (dir, ref) => stat(join(dir, ref.folder, ref.fileName))
+            validateFile: (dir, ref) => readFile(join(dir, ref.folder, ref.fileName)).then(bytes => ({ bytes }))
                 .catch(error => { throw Object.assign(error, { status: 404 }); }),
             deliver: async () => ({
                 targets: [target],
                 async receipt(post, shot) {
                     const messageId = confirmations.get(shot.src);
-                    return { uploaded: Boolean(messageId), messageId, ids: [] };
+                    const bytes = await readFile(join(results, shot.fileName));
+                    const rawHash = createHash('sha256').update(bytes).digest('hex');
+                    return { uploaded: Boolean(messageId), messageId, ids: [], rawHash };
                 },
                 async send(post, shots) {
                     const id = '120000000000000002';
+                    for (const shot of shots) assert.match(shot.expectedRawHash, /^[a-f0-9]{64}$/);
                     sends.push(shots.map(shot => shot.src));
                     for (const shot of shots) confirmations.set(shot.src, id);
                     return shots.map(() => ({ status: 'sent', link: 'https://discord.com/channels/example/' + id }));
@@ -168,4 +172,34 @@ test('archive replacement keeps manual and generated sources apart and removes t
     await gallery.replaceArchive(user, { chatId: 'archive-1', images: [image(2)] });
     const next = await gallery.replaceArchive(user, { chatId: 'archive-2', images: [image(3)] });
     assert.deepEqual(next.images.map(shot => [shot.src, shot.source]), [[image(1).src, 'fixture'], [image(3).src, 'starmap']]);
+});
+test('an original changed during dispatch pauses the queue and preserves all ten marks', async t => {
+    const root = await mkdtemp(join(tmpdir(), 'bai-content-change-'));
+    const user = { directories: { root, userImages: root } };
+    const target = { id: 'post', threadId: '120000000000000001', label: 'test' };
+    const images = Array.from({length:10}, (_, i)=>image(i));
+    let attempts = 0;
+    const gallery = createLibrary({
+        storageDirectory:root, active:new Set(), validateFile:async()=>{},
+        failure:(status,message,code)=>Object.assign(new Error(message),{status,code}),
+        deliver:async()=>({
+            targets:[target], receipt:async()=>({rawHash:'a'.repeat(64)}),
+            async send(post, batch){
+                attempts++;
+                assert.ok(batch.every(row=>row.expectedRawHash==='a'.repeat(64)));
+                throw Object.assign(new Error('changed'),{status:409,code:'archive-changed'});
+            }
+        })
+    });
+    t.after(async()=>{await gallery.close();await rm(root,{recursive:true,force:true});});
+    const queue={targetId:target.id,threadId:target.threadId,enabled:true,images,rules:[]};
+    await gallery.syncRuntime(user,{mode:'vps',queues:[queue],excluded:[],protected:[],queueRevision:0});
+    for(let i=0;i<40 && (await gallery.load(user)).queues[0].enabled;i++) await delay(100);
+    const stored=(await gallery.load(user)).queues[0];
+    assert.equal(stored.enabled,false);
+    assert.equal(stored.images.length,10);
+    assert.equal(stored.issue,'changed');
+    gallery.schedule(user);
+    await delay(500);
+    assert.equal(attempts,1);
 });

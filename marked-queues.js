@@ -1,5 +1,5 @@
 import { isStarMapSource } from './intake.js';
-import { matchingTarget } from './role-routing.js';
+import { batchMatcher, matchingTarget } from './role-routing.js';
 
 export function marksFor(images, source, role) {
     return images.filter(image => (source === 'all' || image.source === source || (isStarMapSource(source) && isStarMapSource(image.source))) && (!role || image.role === role));
@@ -35,20 +35,37 @@ export const clearsReceiptAfterDelete = (queue, image) => queue.rules.some(rule 
     rule.deleteAfterSend === true && rule.clearReceiptAfterDelete === true && image.trackedBy?.includes(ruleKey(rule)));
 
 export function collectTrackedMarks(queue, images, excluded) {
-    let changed = false;
-    for (const rule of queue.rules) {
-        const seen = new Set(rule.seen);
-        const fresh = marksFor(images, rule.source, rule.role).filter(image => !seen.has(image.src) && !excluded?.has(image.src));
-        if (!fresh.length) continue;
-        const paths = new Set(fresh.map(image => image.src));
-        rule.seen.push(...paths);
-        addMarks(queue, fresh);
-        const key = ruleKey(rule);
-        queue.images = queue.images.map(image => paths.has(image.src)
-            ? { ...image, trackedBy: [...new Set([...(image.trackedBy ?? []), key])] } : image);
-        changed = true;
+    if (!queue.rules.length || !images.length) return false;
+    const byRole = new Map();
+    for (const image of images) {
+        if (excluded?.has(image.src)) continue;
+        if (!byRole.has(image.role)) byRole.set(image.role, []);
+        byRole.get(image.role).push(image);
     }
-    return changed;
+    // Preserve rule order and the first image for each path, including overlapping rules.
+    const additions = new Map();
+    for (const rule of queue.rules) {
+        const candidates = rule.role ? byRole.get(rule.role) : images;
+        if (!candidates?.length) continue;
+        const seen = new Set(rule.seen);
+        const key = ruleKey(rule);
+        for (const image of candidates) {
+            if (seen.has(image.src) || excluded?.has(image.src)) continue;
+            if (rule.source !== 'all' && rule.source !== image.source &&
+                !(isStarMapSource(rule.source) && isStarMapSource(image.source))) continue;
+            seen.add(image.src);
+            rule.seen.push(image.src);
+            if (!additions.has(image.src)) additions.set(image.src, { image, keys: new Set() });
+            additions.get(image.src).keys.add(key);
+        }
+    }
+    if (!additions.size) return false;
+    addMarks(queue, Array.from(additions.values(), entry => entry.image));
+    queue.images = queue.images.map(image => {
+        const entry = additions.get(image.src);
+        return entry ? { ...image, trackedBy: [...new Set([...(image.trackedBy ?? []), ...entry.keys])] } : image;
+    });
+    return true;
 }
 
 export function rememberSentForCleanup(queue, results) {
@@ -140,8 +157,9 @@ export function markedDestination(targets, image) {
 
 export function groupMarkedDestinations(targets, images) {
     const groups = new Map();
+    const match = batchMatcher(targets);
     for (const image of images) {
-        const target = markedDestination(targets, image);
+        const target = image.markedRoute ? markedDestination(targets, image) : match(image);
         if (!groups.has(target)) groups.set(target, []);
         groups.get(target).push(image);
     }

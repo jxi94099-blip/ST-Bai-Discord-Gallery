@@ -64,7 +64,8 @@ export async function starmapChatGallery({
     let sources;
     if (typeof bridge?.getChatGalleryImages === 'function') {
         try {
-            const archive = await bridge.getChatGalleryImages();
+            const result = bridge.getChatGalleryImages();
+            const archive = Array.isArray(result) ? result : await result;
             if (Array.isArray(archive)) sources = [...archive].reverse();
         } catch { /* Try the public per-message reader or an older installed gallery. */ }
     }

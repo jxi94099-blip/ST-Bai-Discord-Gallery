@@ -15,7 +15,7 @@ import { createReceiptInventory } from './receipt-inventory.mjs';
 
 export const info = {
     id: 'bai-discord',
-    version: '2.12.3',
+    version: '2.12.6',
     name: '图库投递',
     description: '将图库中选中的图片发到指定的 Discord 帖子。',
 };
@@ -814,7 +814,7 @@ export async function init(router, {
                 image = await prepareImage(request.user.directories.userImages, reference, stripMetadata !== false);
             } catch (error) {
                 if ((reference?.archiveMark?.rawHash ?? reference?.expectedRawHash) !== undefined) {
-                    throw new RequestError(409, '星绘原图不可读，已保留待发标记。', 'archive-changed');
+                    throw new RequestError(409, '原图不可读，已保留待发标记。', 'archive-changed');
                 }
                 if (!(error instanceof RequestError)) throw error;
                 results[index] = failedImage(error);
@@ -824,7 +824,7 @@ export async function init(router, {
             // previous stat/cache entry or its metadata-stripped derivative.
             const expected = reference.archiveMark?.rawHash ?? reference.expectedRawHash;
             if (expected !== undefined && createHash('sha256').update(image.rawBytes).digest('hex') !== expected) {
-                throw new RequestError(409, '星绘原图已变化，已保留待发标记。', 'archive-changed');
+                throw new RequestError(409, '原图已变化，已保留待发标记。', 'archive-changed');
             }
             const prior = reference.archiveMark?.priorThreads ?? reference.priorThreads;
             if (prior && priorReceiptBlocked(prior, [image.rawBytes, image.cleanBytes].map(bytes =>

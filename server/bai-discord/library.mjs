@@ -1,10 +1,11 @@
 import { watch } from 'node:fs';
+import { isBaiFolder, roleName, gallerySource } from './role-routing.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join, relative, sep } from 'node:path';
 import { imagePath, imageReference, isStarMapSource, mergeImages, normalizeImage, normalizedFolder } from './intake.mjs';
 import {
-    collectTrackedMarks, clearsReceiptAfterDelete, forgetCleanup, markedDispatches, pinMarkedRoutes,
+    collectTrackedMarks, clearsReceiptAfterDelete, forgetCleanup, markedDispatches, marksFor, pinMarkedRoutes,
     readyForCleanup, rememberSentForCleanup, roleDistributionTarget,
 } from './marked-queues.mjs';
 
@@ -14,10 +15,32 @@ const localOrigin = 'http://gallery.internal';
 const idOf = user => createHash('sha256').update(user.directories.root).digest('hex');
 const limit = 10;
 
+// Preserve input order without unbounded stat/readFile fan-out. Every task
+// in a wave settles before releasing the account lock, even on a read error.
+async function waveMap(rows, width, read) {
+    const results = [];
+    for (let i = 0; i < rows.length; i += width) {
+        const group = await Promise.allSettled(rows.slice(i, i + width).map(read));
+        for (const item of group) {
+            if (item.status === 'rejected') throw item.reason;
+            results.push(item.value);
+        }
+    }
+    return results;
+}
+
 export function createLibrary({ storageDirectory, active, database, validateFile, readOriginalHash, deliver, failure, onError = () => {} }) {
     const directory = join(storageDirectory, 'library');
     const watches = new Map();
     const timers = new Map();
+    const polling = new Map();
+    const staleBindings = new Set();
+    // fs.watch may be unavailable on container volumes. Refresh also
+    // discovers folders created after the all-roles rule was enabled.
+    const heartbeat = setInterval(() => {
+        for (const user of polling.values()) schedule(user, true);
+    }, 6_000);
+    heartbeat.unref?.();
     const subscribers = new Map();
     const running = new Map();
     const trackedByAccount = new Map();
@@ -127,15 +150,15 @@ export function createLibrary({ storageDirectory, active, database, validateFile
     }
 
     async function verified(user, records) {
-        const result = [];
-        for (const record of records) {
-            try { await validateFile(user.directories.userImages, record); result.push(record); }
+        const verified = await waveMap(records, 3, async record => {
+            try { await validateFile(user.directories.userImages, record); return record; }
             catch (error) {
                 if (![400, 404, 413, 415].includes(error.status)
                     && !['ENOENT','EACCES','EPERM','ELOOP','ESTALE','ENOTDIR'].includes(error.code)) throw error;
+                return null;
             }
-        }
-        return result;
+        });
+        return verified.filter(Boolean);
     }
 
     async function add(user, request) {
@@ -163,11 +186,10 @@ export function createLibrary({ storageDirectory, active, database, validateFile
         const requested = new Set(paths);
         const state = await load(user);
         const missing = new Set();
-        for (const image of state.images) {
-            if (!requested.has(image.src)) continue;
+        await waveMap(state.images.filter(image => requested.has(image.src)), 8, async image => {
             try { await resolvePath(user, image); }
             catch (error) { if (error.code === 'ENOENT') missing.add(image.src); }
-        }
+        });
         if (missing.size) {
             state.images = state.images.filter(image => !missing.has(image.src));
             for (const queue of state.queues) queue.images = queue.images.filter(image => isStarMapSource(image.source) || !missing.has(image.src));
@@ -191,12 +213,12 @@ export function createLibrary({ storageDirectory, active, database, validateFile
         const state = await load(user);
         const previous = state.images.filter(image => image.source === 'starmap');
         const byPath = new Map(previous.map(image => [image.src, image]));
-        const incoming = [];
-        for (const record of records) {
+        const entries = await waveMap(records, 3, async record => {
             const existing = byPath.get(record.src);
-            if (existing?.chatId === record.chatId && existing.role === record.role) incoming.push(existing);
-            else incoming.push(...await verified(user, [record]));
-        }
+            if (existing?.chatId === record.chatId && existing.role === record.role) return existing;
+            return (await verified(user, [record]))[0];
+        });
+        const incoming = entries.filter(Boolean);
         const images = mergeImages(state.images.filter(image => !isStarMapSource(image.source)), incoming).images;
         if (state.archiveChatId !== request.chatId || JSON.stringify(images) !== JSON.stringify(state.images)) {
             state.archiveChatId = request.chatId;
@@ -224,10 +246,11 @@ export function createLibrary({ storageDirectory, active, database, validateFile
         return view(state);
     }
 
-    async function folderList(user, folder) {
+    async function folderList(user, { known, ...folder }) {
         const resolved = await resolveFolder(user, folder.folder);
         const entries = await readdir(resolved, { withFileTypes: true });
-        return entries.filter(entry => entry.isFile()).flatMap(entry => {
+        return entries.filter(entry => entry.isFile()
+            && (folder.source !== 'bai' || gallerySource(folder.folder, entry.name) === 'bai')).flatMap(entry => {
             try {
                 return [{ ...folder, fileName: entry.name, src: imagePath(folder.folder, entry.name), kind: 'folder' }];
             } catch { return []; }
@@ -245,6 +268,20 @@ export function createLibrary({ storageDirectory, active, database, validateFile
             const existing = await folderList(user, folder);
             state.folders.push({ ...folder, known: existing.map(item => item.fileName) });
         } else {
+            const removed = state.folders.find(entry => entry.folder === folder.folder);
+            const rules = baiRules(state, true).filter(rule => !rule.role || rule.role === roleName(folder.folder));
+            if (removed && rules.length && /^柏宝绘_[^/]+$/.test(folder.folder) && isBaiFolder(folder.folder)) {
+                // A registered alias wins over discovery. Removing it must
+                // not reclassify its old files as newly generated Bai output.
+                const visible = await folderList(user, { ...folder, source: 'bai' }).catch(error => {
+                    if (error.code === 'ENOENT') return [];
+                    throw failure(409, '暂时无法核对柏宝绘目录，请恢复访问后再停止监听，避免误标旧图。');
+                });
+                const indexed = new Set(state.images.map(image => image.src));
+                const previous = visible.filter(image => !indexed.has(image.src)).map(image => image.src);
+                for (const rule of rules) rule.seen = [...new Set([...rule.seen, ...previous])];
+                state.queueRevision++;
+            }
             state.folders = state.folders.filter(entry => entry.folder !== folder.folder);
         }
         state.revision++;
@@ -309,6 +346,25 @@ export function createLibrary({ storageDirectory, active, database, validateFile
             if (input.queues.some(queue => !queue || typeof queue.targetId !== 'string' || typeof queue.threadId !== 'string' ||
                 !Array.isArray(queue.images) || queue.images.length > 2000 || !Array.isArray(queue.rules) || queue.rules.length > 100 ||
                 queue.rules.some(rule => !rule || typeof rule.source !== 'string' || !Array.isArray(rule.seen)))) throw failure(400, '后台规则无效。');
+            // A new rule is prospective. Include any generated intake that
+            // arrived before the save, even if the client had an older view.
+            // Never absorb unread deltas into the baseline of an existing rule.
+            if (mode !== 'browser') {
+                for (const queue of input.queues) {
+                    const prior = state.mode === mode && state.queues.find(old =>
+                        old.targetId === queue.targetId && old.threadId === queue.threadId);
+                    for (const rule of queue.rules) {
+                        const previous = prior && prior.rules.find(old => old.source === rule.source && old.role === rule.role);
+                        if (!previous) {
+                            const indexed = state.images.filter(image => image.kind !== 'manual' && !isStarMapSource(image.source));
+                            rule.seen = [...new Set([...rule.seen, ...marksFor(indexed, rule.source, rule.role).map(image => image.src)])];
+                        }
+                        // Only a previous, server-observed inventory is proof.
+                        if (previous?.baiReady) rule.baiReady = true;
+                        else delete rule.baiReady;
+                    }
+                }
+            }
             restoreArchiveMarks(state.queues, input.queues, state.mode === 'browser' && mode !== 'browser');
             state.queues = input.queues;
             state.excluded = input.excluded;
@@ -322,6 +378,7 @@ export function createLibrary({ storageDirectory, active, database, validateFile
         state.webhooks = input.webhooks ?? {};
         if (!input.settingsOnly && mode !== 'browser') {
             baselineArchive(state.queues, currentArchive(state));
+            await baiInventory(state, true);
             // Persist provenance before responding: a chat change can arrive
             // before the first background timer, even for a paused 1–9 queue.
             await stampCurrent(state, state.queues, currentArchive(state), new Set(state.excluded));
@@ -329,40 +386,98 @@ export function createLibrary({ storageDirectory, active, database, validateFile
         state.status = '';
         state.revision++;
         await save(state);
-        schedule(user);
+        if (!input.settingsOnly) await bind(state);
+        schedule(user, !input.settingsOnly);
         return view(state);
     }
 
+    function baiRules(state, includePaused = false) {
+        if (state.mode === 'browser') return [];
+        return state.queues.filter(queue => includePaused || queue.enabled)
+            .flatMap(queue => queue.rules.filter(rule => rule.source === 'all' || rule.source === 'bai'));
+    }
+
+    async function baiFolders(state, rules) {
+        if (!rules.length) return [];
+        const explicit = new Set(state.folders.map(item => item.folder));
+        const folders = await readdir(state.user.directories.userImages, { withFileTypes: true });
+        return folders.filter(item => item.isDirectory() && isBaiFolder(item.name)
+            && !explicit.has(item.name) && rules.some(rule => !rule.role || rule.role === roleName(item.name)))
+            .map(({ name }) => ({ folder: name, source: 'bai', sourceLabel: '柏宝绘', role: roleName(name) }));
+    }
+
+    // Bai doesn't always emit saved-image events. Discover only normal role
+    // output directories, never arbitrary folders, previews or StarMap files.
+    // Prime before activating a new/migrated rule. On an unreadable listing
+    // that rule must wait for a complete baseline, not upload a whole folder.
+    async function baiInventory(state, primeOnly = false) {
+        const rules = baiRules(state, primeOnly);
+        const pending = rules.filter(rule => !rule.baiReady);
+        if (!rules.length || (primeOnly && !pending.length)) return { batches: [] };
+        const folders = await baiFolders(state, rules).catch(() => null);
+        if (!folders) return { batches: [], partial: true };
+        const indexed = new Set(state.images.map(image => image.src));
+        const failures = new Set();
+        const batches = [];
+        const base = new Map(pending.map(rule => [rule, new Set(rule.seen)]));
+        const seen = new Map(rules.map(rule => [rule, new Set(rule.seen)]));
+        for (const folder of folders) {
+            const applicable = rules.filter(rule => !rule.role || rule.role === folder.role);
+            if (primeOnly && !applicable.some(rule => base.has(rule))) continue;
+            const listed = await folderList(state.user, folder).catch(() => null);
+            if (!listed) { for (const rule of applicable) failures.add(rule); continue; }
+            for (const rule of applicable) if (base.has(rule)) {
+                for (const image of listed) if (!indexed.has(image.src)) base.get(rule).add(image.src);
+            }
+            if (!primeOnly) batches.push(listed.filter(image => !indexed.has(image.src)
+                && applicable.some(rule => rule.baiReady && !seen.get(rule).has(image.src))));
+        }
+        let primed = false;
+        for (const [rule, paths] of base) {
+            if (failures.has(rule)) continue;
+            rule.seen = [...paths];
+            rule.baiReady = true;
+            primed = true;
+        }
+        return { batches, primed, partial: failures.size > 0 };
+    }
+
     async function scan(state) {
-        let changed = false;
+        const { batches, primed, partial } = await baiInventory(state);
+        let changed = Boolean(primed);
+        if (primed) state.queueRevision++;
         let retry = false;
+        let incomplete = Boolean(partial);
         for (const folder of state.folders) {
             const listed = await folderList(state.user, folder).catch(() => null);
-            if (!listed) continue;
+            if (!listed) { incomplete = true; continue; }
             const known = new Set(folder.known);
             const current = new Set(listed.map(image => image.fileName));
             for (const name of known) if (!current.has(name)) { known.delete(name); changed = true; }
             const fresh = listed.filter(image => !known.has(image.fileName));
-            const sizes = new Map();
-            for (const image of fresh) {
-                const file = await resolvePath(state.user, image).then(stat).catch(() => null);
-                if (file?.isFile()) sizes.set(image, file);
-            }
-            if (sizes.size) await new Promise(resolve => setTimeout(resolve, 175));
-            const stable = [];
-            for (const [image, before] of sizes) {
-                const after = await resolvePath(state.user, image).then(stat).catch(() => null);
-                if (after?.size === before.size && after.mtimeMs === before.mtimeMs) stable.push(image);
-            }
+            batches.push(fresh);
+            folder.known = [...known];
+        }
+        const explicit = new Map(state.folders.map(folder => [folder.folder, folder]));
+        // One stabilization delay per scan rather than one per role.
+        const fresh = batches.flat();
+        if (fresh.length) {
+            const fingerprint = image => resolvePath(state.user, image).then(file =>
+                stat(file, { bigint: true })).catch(() => null);
+            const before = await waveMap(fresh, 8, fingerprint);
+            if (before.some(file => file?.isFile())) await new Promise(resolve => setTimeout(resolve, 175));
+            const after = await waveMap(fresh, 8, fingerprint);
+            const stable = fresh.filter((_, i) => before[i]?.isFile() && after[i]?.isFile()
+                && ['dev','ino','size','mtimeNs','ctimeNs'].every(field => before[i][field] === after[i][field]));
             const valid = await verified(state.user, stable);
             if (fresh.length !== valid.length) retry = true;
-            for (const image of valid) known.add(image.fileName);
+            for (const image of valid) explicit.get(image.folder)?.known.push(image.fileName);
             if (valid.length) {
                 state.images = mergeImages(state.images, valid).images;
                 changed = true;
             }
-            folder.known = [...known];
         }
+        if (Boolean(state.scanIncomplete) !== incomplete) { state.scanIncomplete = incomplete; changed = true; }
         if (changed) { state.revision++; await save(state); }
         return retry;
     }
@@ -375,9 +490,15 @@ export function createLibrary({ storageDirectory, active, database, validateFile
         for (const image of readyForCleanup(queue, state.queues, target)) {
             if (exclusions.has(image.src) || !image.confirmedId || !inCurrentArchive(image, archive)) continue;
             const current = await context.receipt(target, image);
-            if (current.messageId !== image.confirmedId || current.pending
+            if (current.messageId !== image.confirmedId || current.pending || current.blocked
+                || (image.confirmedHash && current.rawHash !== image.confirmedHash)
                 || (image.archiveMark && current.rawHash !== image.archiveMark.rawHash)) continue;
             const absolute = await resolvePath(state.user, image);
+            // Re-read the bytes before deletion instead of trusting the inventory cache.
+            const expected = image.confirmedHash ?? image.archiveMark?.rawHash;
+            if (!expected) continue;
+            const { bytes } = await validateFile(state.user.directories.userImages, image);
+            if (createHash('sha256').update(bytes).digest('hex') !== expected) continue;
             await rm(absolute);
             cleaned.add(image.src);
             if (clearsReceiptAfterDelete(queue, image)) receipts.push(...current.ids);
@@ -416,7 +537,7 @@ export function createLibrary({ storageDirectory, active, database, validateFile
         const activeQueues = state.queues.filter(queue => queue.enabled);
         if (await bindArchiveMarks(activeQueues, archive, processor.targets, excluded, image => originalHash(state.user, image))) changed = true;
         if (changed) await commit();
-        const waiting = [];
+        const waiting = state.scanIncomplete ? ['部分目录暂时不可读，已暂停自动清理原图'] : [];
         for (const queue of activeQueues) {
             const changed = changedArchiveRoutes(queue, processor.targets).length;
             if (changed) waiting.push(changed + ' 张星绘图的目标帖已变更，请回原存档点「恢复待发队列」确认改投');
@@ -432,8 +553,11 @@ export function createLibrary({ storageDirectory, active, database, validateFile
             const candidates = [];
             let pending = 0;
             let unavailable = 0;
+            let uninspected = false;
+            const originals = new Map();
             for (const image of queue.images) {
                 if (excluded.has(image.src) || (routePaths && !routePaths.has(image.src))) continue;
+                if (candidates.length >= limit) { uninspected = true; break; }
                 if (!archiveEligible(image, archive, target)) {
                     unavailable++;
                     continue;
@@ -443,7 +567,10 @@ export function createLibrary({ storageDirectory, active, database, validateFile
                 else if (receipt.pending || receipt.blocked) pending++;
                 else if (receipt.unreadable) unavailable++;
                 else if (receipt.uploaded) completed.add(image.src);
-                else candidates.push(image);
+                else {
+                    originals.set(image.src, receipt.rawHash);
+                    candidates.push(image);
+                }
             }
             if (completed.size) { queue.images = queue.images.filter(image => !completed.has(image.src)); await commit(); }
             if (candidates.length < limit && candidates.length + pending + unavailable >= limit) {
@@ -454,25 +581,35 @@ export function createLibrary({ storageDirectory, active, database, validateFile
                 const images = candidates.slice(0, limit);
                 if (queue.targetId === roleDistributionTarget.id) pinMarkedRoutes(images.map(image => ({ image, target })));
                 await commit();
-                const results = await processor.send(target, images);
+                const verified = images.map(image => ({ ...image, expectedRawHash: originals.get(image.src) }));
+                let results;
+                try {
+                    results = await processor.send(target, verified);
+                } catch (error) {
+                    if (error.code !== 'archive-changed') throw error;
+                    queue.enabled = false;
+                    queue.issue = error.message;
+                    await commit();
+                    continue;
+                }
                 const finished = new Set();
                 for (const [index, result] of results.entries()) {
                     if (!result.status) continue;
                     const image = images[index];
                     finished.add(image.src);
                     if (result.status === 'sent') {
-                        rememberSentForCleanup(queue, [{ ...result, image: { ...image, confirmedId: result.link?.split('/').at(-1) } }]);
+                        rememberSentForCleanup(queue, [{ ...result, image: { ...image, confirmedId: result.link?.split('/').at(-1), confirmedHash:originals.get(image.src) } }]);
                     }
                 }
                 queue.images = queue.images.filter(image => !finished.has(image.src));
                 queue.issue = results.find(result => result.error)?.error ?? '';
                 if (queue.issue) queue.enabled = false;
                 await commit();
-                if (queue.enabled && candidates.length > limit) schedule(state.user);
+                if (queue.enabled && finished.size && uninspected) schedule(state.user);
             }
         }
         for (const { target, queue } of markedDispatches(activeQueues, processor.targets)) {
-            await cleanConfirmed(state, target, queue, processor);
+            if (!state.scanIncomplete) await cleanConfirmed(state, target, queue, processor);
         }
         const status = waiting.join(' · ');
         if ((state.status ?? '') !== status) {
@@ -503,6 +640,7 @@ export function createLibrary({ storageDirectory, active, database, validateFile
             active.add(id);
             const job = (async () => {
                 const state = await load(user);
+                if (staleBindings.delete(id)) await bind(state);
                 if (requested && await scan(state) && attempt < 2) schedule(user, true, attempt + 1);
                 try { await run(state); }
                 catch (error) {
@@ -515,7 +653,7 @@ export function createLibrary({ storageDirectory, active, database, validateFile
             running.set(id, job);
             try { await job; } catch { onError(); }
             finally { running.delete(id); active.delete(id); }
-        }, attempt ? 1800 * attempt : 550);
+        }, attempt ? (checkFolders ? 650 : 1800) * attempt : 32);
         timer.unref?.();
         pending.timer = timer;
         timers.set(id, pending);
@@ -525,7 +663,23 @@ export function createLibrary({ storageDirectory, active, database, validateFile
         const id = idOf(state.user);
         for (const watcher of watches.get(id) ?? []) watcher.close();
         const entries = [];
-        for (const folder of state.folders) {
+        const rules = baiRules(state);
+        if (rules.length || state.folders.length) polling.set(id, state.user);
+        else polling.delete(id);
+        const folders = await baiFolders(state, rules).catch(() => []);
+        if (rules.length) {
+            try {
+                const rootWatch = watch(state.user.directories.userImages, { persistent: false }, (_, name) => {
+                    if (!name || isBaiFolder(name)) {
+                        staleBindings.add(id);
+                        schedule(state.user, true);
+                    }
+                });
+                rootWatch.on('error', () => rootWatch.close());
+                entries.push(rootWatch);
+            } catch { /* Periodic fallback handles missed notifications. */ }
+        }
+        for (const folder of [...state.folders, ...folders]) {
             const resolved = await resolveFolder(state.user, folder.folder).catch(() => null);
             if (!resolved) continue;
             try {
@@ -577,6 +731,9 @@ export function createLibrary({ storageDirectory, active, database, validateFile
 
     async function close() {
         closed = true;
+        clearInterval(heartbeat);
+        polling.clear();
+        staleBindings.clear();
         for (const { timer } of timers.values()) clearTimeout(timer);
         timers.clear();
         for (const entries of watches.values()) for (const watcher of entries) watcher.close();

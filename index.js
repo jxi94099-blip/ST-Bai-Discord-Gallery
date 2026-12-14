@@ -1,6 +1,7 @@
 import { maxBackupBytes } from './cloud-configuration.js';
 import { connectBrowserDelivery, galleryImagePath, galleryThemeKey, maxShareImages, unboundWebhook } from './browser-delivery.js';
-import { attachedRole, explicitRoleTarget, galleryRoles, gallerySource, isBaiFolder, matchingRole, matchingRoleTarget, matchingTarget, roleName } from './role-routing.js';
+import { attachedRole, explicitRoleTarget, galleryRoles, gallerySource, isBaiFolder, matchingRole, matchingRoleTarget, batchMatcher, roleName } from './role-routing.js';
+import { baiHint, galleryWatcher, listBaiFolders, scanBai } from './gallery-live.js';
 import { createIntake } from './intake-browser.js';
 import { mergeImages } from './intake.js';
 import { changedArchiveRoutes, visibleRouteChanges, routeConsent, archiveEligible, archiveView, baselineArchive, bindArchiveMarks, inCurrentArchive, updateArchiveVisibility } from './archive-marks.js';
@@ -135,6 +136,9 @@ function icon(name) {
 }
 
 function setOptions(select, options, value) {
+    // Keep existing pickers, keyboard focus and search intact if unchanged.
+    if (select.value === value && select.options.length === options.length
+        && options.every(([key, title], i) => select.options[i].value === key && select.options[i].text === title)) return;
     select.replaceChildren(...options.map(([key, title]) => new Option(title, key)));
     if (options.some(([key]) => key === value)) select.value = value;
 }
@@ -315,44 +319,15 @@ function niceError(error) {
     return error.message;
 }
 
-async function fetchGallery(onlyRoles, signal) {
-    // TavernHelper exposes chat data but has no user-image listing interface.
-    const timeout = ms => signal && typeof AbortSignal.any === 'function'
-        ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : signal ?? AbortSignal.timeout(ms);
-    const folders = await request('/api/images/folders', { method: 'POST', data: {}, signal: timeout(65_000) });
-    if (!Array.isArray(folders)) throw new Error('酒馆返回了无法读取的图库目录。');
-    const roleFolders = folders.filter(folder => isBaiFolder(folder)
-        && (!onlyRoles || onlyRoles.has(folder) || onlyRoles.has(roleName(folder))))
-        .sort((first, second) => first.localeCompare(second, 'zh-CN'));
-    const images = [];
-    let failed = 0;
-    for (let offset = 0; offset < roleFolders.length; offset += 5) {
-        if (signal?.aborted) throw signal.reason;
-        const batch = roleFolders.slice(offset, offset + 5);
-        const entries = await Promise.allSettled(batch.map(folder => request('/api/images/list', {
-            method: 'POST', data: { folder, sortField: 'date', sortOrder: 'desc' }, signal: timeout(65_000),
-        })));
-        entries.forEach((entry, index) => {
-            if (entry.status !== 'fulfilled' || !Array.isArray(entry.value)) {
-                failed++;
-                return;
-            }
-            const folder = batch[index];
-            for (const fileName of entry.value) {
-                if (typeof fileName !== 'string' || !/\.(png|jpe?g|webp|gif)$/i.test(fileName)) continue;
-                const source = gallerySource(folder, fileName);
-                if (source !== 'bai') continue;
-                let src;
-                try {
-                    src = galleryImagePath(folder, fileName);
-                } catch {
-                    continue;
-                }
-                images.push({ folder, fileName, src, source, role: roleName(folder, source) });
-            }
-        });
-    }
-    return { images, failed };
+async function fetchGallery(onlyRoles, signal, options = {}) {
+    const timer = AbortSignal.timeout(18_000);
+    if (!signal) return scanBai(request, { onlyRoles, signal:timer, ...options });
+    const controller = new AbortController();
+    const cancel = event => controller.abort(event.target.reason);
+    if (signal.aborted) throw signal.reason;
+    for (const token of [signal, timer]) token.addEventListener('abort', cancel, { once:true });
+    try { return await scanBai(request, { onlyRoles, signal:controller.signal, ...options }); }
+    finally { for (const token of [signal, timer]) token.removeEventListener('abort', cancel); }
 }
 
 function groupItems(items, keyFor) {
@@ -381,8 +356,11 @@ function makeBatches(items, together, retry, stripMetadata) {
 export async function mount() {
     const template = await fetch(new URL('./panel.html', import.meta.url), { cache: 'no-store' });
     if (!template.ok) throw new Error('无法加载图库投递界面。');
+    const markup = await template.text();
+    if (document.querySelector('[data-bai-gallery-root]')) return;
     const container = make('div', 'bd-container');
-    container.innerHTML = await template.text();
+    container.dataset.baiGalleryRoot = '';
+    container.innerHTML = markup;
     document.body.append(container);
     const dropdownPickers = enhanceDropdowns(container);
     for (const checkbox of container.querySelectorAll('.bd-privacy input[type="checkbox"]')) {
@@ -505,6 +483,15 @@ export async function mount() {
     let qqShareHandoff;
     let pendingRows = [];
     let tileImages = [];
+    const tiles = new Map();
+    let filterRevision = 0;
+    let lastOpenRole;
+    let loadingRole = '';
+    let displayStarStatus;
+    let visibleCache;
+    let recent = [];
+    let stripSignature;
+    let galleryPaths = new Set();
     let badgeScope = '';
     let badgeTimer;
     let badgeRevision = 0;
@@ -512,6 +499,156 @@ export async function mount() {
     let archiveImages = [];
     let legacyImages = [];
     let loadedLegacy = false;
+    let intakeReady;
+    // Keep failed folders visible, but do not use an incomplete observation
+    // to decide that originals have disappeared, or to build a new rule.
+    let staleBaiFolders = new Set();
+    // Display-only samples never grant permission to mark, send, reroute,
+    // report an archive to the server, or remove a missing file.
+    let browseBai;
+    let browseArchive;
+    let publishedImages = [];
+    let peekingArchive = false;
+    let liveWarning = '';
+    let displayDirectoryError = '';
+    let badgeQueueRevision;
+    const liveFailed = new Set();
+    const canBrowse = () => main.open && !document.hidden && !state.loading && !state.checking
+        && !state.sending && !state.queueBusy && !Object.values(dialogs).some(dialog => dialog.open)
+        && !main.querySelector('details[open]');
+    const watcher = galleryWatcher({
+        request, canRead: canBrowse, activeRole: () => refs.folders.value || currentChatRole(),
+        knownImage: path => galleryPaths.has(path),
+        checkArchive: () => { void peekArchive().catch(() => {}); },
+        onIssue: () => showLiveIssue('自动检查暂不可用，稍后重试'),
+        onRows: (changes, result) => {
+            for (const name of result.completed.keys()) liveFailed.delete(name);
+            for (const name of result.removed ?? []) liveFailed.delete(name);
+            for (const name of result.unavailable) liveFailed.add(name);
+            showLiveIssue(liveFailed.size ? liveFailed.size + ' 个目录待重试' : '');
+            if (!changes.size) return;
+            // Replace only confirmed directories, preserving selection and
+            // unreadable folders even if a different directory timed out.
+            const buckets = new Map(changes);
+            const previous = browseBai ?? legacyImages;
+            const rows = [];
+            for (const image of previous) {
+                if (!changes.has(image.folder)) rows.push(image);
+                else if (buckets.has(image.folder)) {
+                    for (const entry of buckets.get(image.folder)) rows.push(entry);
+                    buckets.delete(image.folder);
+                }
+            }
+            for (const group of buckets.values()) for (const entry of group) rows.push(entry);
+            // A successful listing disproves an old selection in this
+            // directory. Failures and other filters do not clear a selection.
+            if (state.selected.size) {
+                const listed = new Set();
+                for (const entries of changes.values()) for (const entry of entries) listed.add(entry.src);
+                for (const [src, selected] of state.selected) {
+                    if (selected.source === 'bai' && changes.has(selected.folder) && !listed.has(src)) state.selected.delete(src);
+                }
+            }
+            browseBai = rows;
+            redrawIntake(true);
+        },
+    });
+
+    function showLiveIssue(text) {
+        if (liveWarning === text) return;
+        liveWarning = text;
+        if (main.open && !state.loading) renderSummary(visibleImages().length);
+    }
+
+    async function sampleArchive(context) {
+        // A third-party getter may return a promise that never settles. Its
+        // timeout is not an empty archive or proof that an image disappeared.
+        let timer;
+        let status;
+        try {
+            const read = starmapChatGallery({ context, onRead: result => { status = result; } })
+                .then(pictures => ({ pictures, status }));
+            const timeout = new Promise(resolve => {
+                timer = setTimeout(() => resolve({ pictures:[], status:{ available:false, timedOut:true } }), 3_500);
+            });
+            return await Promise.race([read, timeout]);
+        } finally { clearTimeout(timer); }
+    }
+
+    async function peekArchive() {
+        // A UI peek is *not* an archive report. Only authoritative updates
+        // can be used as first observations, marks, and receipt evidence.
+        if (peekingArchive || archiveReading || typeof globalThis.STStarMap?.getChatGalleryImages !== 'function') return;
+        const revision = archiveRevision;
+        const context = globalThis.SillyTavern.getContext();
+        const id = starMapChatIdentity(context);
+        if (typeof id !== 'string' && typeof id !== 'number') return;
+        const chatId = JSON.stringify([context.groupId || '', context.characterId ?? '', id]);
+        const epoch = displayEpoch;
+        let status;
+        peekingArchive = true;
+        let pictures;
+        try { ({ pictures, status } = await sampleArchive(context)); }
+        finally { peekingArchive = false; }
+        const latest = globalThis.SillyTavern.getContext();
+        if (epoch !== displayEpoch || !canBrowse() || revision !== archiveRevision || !status?.available
+            || !isSameStarMapChat(context, latest) || id !== starMapChatIdentity(latest)
+            || (archiveChatId && archiveChatId !== chatId)) return;
+        const role = context.groupId ? String(context.groupId) : currentChatRole();
+        // A recovered read-only peek cannot restore dispatch authority.
+        if (!displayStarStatus?.available) {
+            displayStarStatus = status;
+            renderSummary(visibleImages().length);
+        }
+        const before = browseArchive ?? archiveImages;
+        if (before.length === pictures.length && pictures.every((image, i) => image.src === before[i].src
+            && before[i].chatId === chatId && before[i].role === (role || roleName(image.folder, 'starmap')))) return;
+        const available = new Set(pictures.map(image => image.src));
+        for (const [src, selected] of state.selected) {
+            if (selected.source === 'starmap' && (selected.chatId !== chatId || !available.has(src))) state.selected.delete(src);
+        }
+        browseArchive = pictures.map(image => ({ ...image, role: role || roleName(image.folder, 'starmap'),
+            source:'starmap', sourceLabel:imageSourceLabel('starmap'), kind:'generated', chatId }));
+        redrawIntake(true);
+    }
+
+    let displayEpoch = 0;
+    function stopBrowsing() {
+        displayEpoch++;
+        watcher.stop();
+    }
+    function forgetRemoved(paths) {
+        stopBrowsing();
+        browseBai = browseBai?.filter(image => !paths.has(image.src));
+        browseArchive = browseArchive?.filter(image => !paths.has(image.src));
+        legacyImages = legacyImages.filter(image => !paths.has(image.src));
+        archiveImages = archiveImages.filter(image => !paths.has(image.src));
+    }
+    function applyBaiScan(scan) {
+        const { images, failed, unavailable } = scan;
+        watcher.reset(scan);
+        markFolders = scan.folders;
+        liveFailed.clear();
+        for (const folder of unavailable) liveFailed.add(folder);
+        liveWarning = failed ? failed + ' 个目录待重试，已保留上次结果' : '';
+        displayDirectoryError = '';
+        staleBaiFolders = unavailable;
+        // A failed folder must not keep a *different*, successfully read
+        // folder's missing selection actionable until the next complete scan.
+        if (state.selected.size) {
+            const available = new Set(images.map(image => image.src));
+            for (const [src, image] of state.selected) {
+                if (image.source === 'bai' && isBaiFolder(image.folder)
+                    && !unavailable.has(image.folder) && !available.has(src)) state.selected.delete(src);
+            }
+        }
+        legacyImages = [...images, ...(browseBai ?? legacyImages).filter(image => unavailable.has(image.folder))];
+        const wasLoaded = loadedLegacy || (galleryPaths.size > 0 && Boolean(state.galleryIssue));
+        browseBai = undefined;
+        loadedLegacy = !failed;
+        state.galleryIssue = failed ? failed + ' 个目录读取失败，已保留上次结果' : '';
+        updateSourceOptions(wasLoaded);
+    }
     let sourceOptions = [];
     let queueTimer;
     let queueWakePending = false;
@@ -527,21 +664,41 @@ export async function mount() {
     }
 
 
-    function updateSourceOptions() {
-        const published = intake?.state().images ?? [];
-        state.images = mergeImages(mergeImages(legacyImages, archiveImages).images, published).images;
+    function mergedImages(bai, archive) {
+        if (!publishedImages.length && !archive.length) return bai;
+        return mergeImages(mergeImages(bai, archive).images, publishedImages).images;
+    }
+
+    function updateSourceOptions(promote = false) {
+        const library = intake?.state();
+        const published = publishedImages = library?.images ?? [];
+        state.images = mergedImages(browseBai ?? legacyImages, browseArchive ?? archiveImages);
+        if (promote) {
+            const added = [];
+            for (const image of state.images) {
+                if (!galleryPaths.has(image.src)) added.push(image.src);
+                if (added.length === pageSize) break;
+            }
+            if (added.length) recent = [...new Set([...added, ...recent])].slice(0, pageSize);
+        }
+        galleryPaths = new Set(state.images.map(image => image.src));
         const options = new Map(sourceOptions);
-        if (starMapStatus?.available) options.set('starmap', imageSourceLabel('starmap'));
-        for (const image of [...archiveImages, ...published]) if (image.sourceLabel) options.set(image.source, imageSourceLabel(image.source, image.sourceLabel));
-        for (const folder of intake?.state().folders ?? []) options.set(folder.source, imageSourceLabel(folder.source, folder.sourceLabel));
+        if (displayStarStatus?.available) options.set('starmap', imageSourceLabel('starmap'));
+        for (const image of [...(browseArchive ?? archiveImages), ...published]) if (image.sourceLabel) options.set(image.source, imageSourceLabel(image.source, image.sourceLabel));
+        for (const folder of library?.folders ?? []) options.set(folder.source, imageSourceLabel(folder.source, folder.sourceLabel));
         setOptions(refs.source, [['all', '全部图片'], ...options], refs.source.value);
         setOptions(markedFields.source, [['all', '全部来源'], ...options], markedFields.source.value);
     }
 
-    function redrawIntake() {
-        updateSourceOptions();
+    function redrawIntake(promote = loadedLegacy, chatSwitched = false) {
+        updateSourceOptions(promote);
         if (main.open && !state.loading) {
-            updateRoleOptions();
+            const previous = refs.folders.value;
+            const role = updateRoleOptions(previous, !chatSwitched);
+            if (chatSwitched && role !== previous) {
+                state.anchor = '';
+                renderTargets(role ? matchingRoleTarget(state.targets, state.groups.get(role), role)?.id ?? '' : '');
+            }
             renderGallery();
             renderSelection();
         }
@@ -557,81 +714,219 @@ export async function mount() {
         if (!intake) {
             intake = createIntake({
                 request, account: connection.getAccountId(), onError: intakeError,
-                onChange: ({ available }) => {
+                authorizeRetry: () => connection.assertAccount(),
+                onChange: ({ available, queueRevision }, runtime) => {
+                    const receiptsChanged = queueRevision !== badgeQueueRevision;
+                    badgeQueueRevision = queueRevision;
                     redrawIntake();
+                    // A VPS receipt can arrive without an image/target change.
+                    if (receiptsChanged && main.open && !document.hidden) refreshPendingBadges(true);
                     if (available && connection.getNetworkMode() !== 'browser') {
-                        void connection.refreshRuntime().then(() => {
+                        const updated = connection.adoptRuntime(runtime) ? Promise.resolve() : connection.refreshRuntime();
+                        void updated.then(() => {
                             state.marked = readMarkedQueues();
+                            if (main.open && !state.loading) renderSelection();
                             if (!state.queueBusy && dialogs.marked.open) renderMarkedForm();
                         }).catch(() => {});
                     }
                     kickQueue();
                 },
             });
-            await intake.read().catch(intakeError);
+            intakeReady = intake.read().catch(intakeError);
         }
+        await intakeReady;
         return intake;
     }
 
-    function kickQueue() {
+    let fastDeadline = 0;
+    let lastMarkSweep = 0;
+    let markTurn = 0;
+    let markFolders = [];
+    let lastFolderDiscovery = -Infinity;
+    let flushRunning;
+    const markHints = new Map();
+    const tracksBai = (rule, folder) => (rule.source === 'all' || rule.source === 'bai')
+        && (!rule.role || rule.role === roleName(folder));
+    function kickQueue(delay = 65) {
         // Coalesce bursts without postponing a ready batch indefinitely.
-        if (queueTimer !== undefined) return;
+        const deadline = Date.now() + delay;
+        if (queueTimer !== undefined && deadline >= fastDeadline) return;
+        clearTimeout(queueTimer);
+        fastDeadline = deadline;
         queueTimer = setTimeout(() => {
             queueTimer = undefined;
             if (backgroundQueue) queueWakePending = true;
             else void processMarkedQueues();
-        }, 350);
+        }, delay);
+    }
+    function outputHint(path) {
+        watcher.hint(path);
+        // UI thumbnails, external URLs, and names alone are not evidence.
+        // A hint can only request an independent *authenticated* file-list
+        // check for already configured rules, never grant a mark or a send.
+        if (delivery && delivery.getNetworkMode() !== 'browser') return;
+        const item = baiHint(path, location.origin);
+        if (!item || galleryPaths.has(item.src) || markHints.size >= 16 && !markHints.has(item.folder)) return;
+        if (!markHints.has(item.folder)) markHints.set(item.folder, new Map());
+        const pending = markHints.get(item.folder);
+        if (pending.size < 100 && !pending.has(item.src)) pending.set(item.src, 0);
+        if (!document.hidden) kickQueue(24);
+    }
+    async function verifiedBaiChanges(rules, signal) {
+        if (delivery.getNetworkMode() !== 'browser' || !markHints.size) return [];
+        const pending = new Map();
+        for (const [name, paths] of markHints) {
+            markHints.delete(name);
+            if (!rules.some(rule => tracksBai(rule, name))) continue;
+            pending.set(name, paths);
+            if (pending.size >= 4) break;
+        }
+        if (!pending.size) return [];
+        const epoch = displayEpoch;
+        const part = await fetchGallery(undefined, signal, { subset:[...pending.keys()], timeoutMs:3500 });
+        if (epoch === displayEpoch && !signal.aborted) watcher.offer(part);
+        const candidates = [];
+        for (const [name, requested] of pending) {
+            const rows = part.completed.get(name)?.images ?? [];
+            // An empty hint map is a scheduled scan of a tracked role.
+            if (!requested.size) { candidates.push(...rows); continue; }
+            for (const row of rows) if (requested.delete(row.src)) candidates.push(row);
+            for (const [src, attempts] of requested) {
+                if (attempts >= 2 || markHints.size >= 16) continue;
+                if (!markHints.has(name)) markHints.set(name, new Map());
+                const waiting = markHints.get(name);
+                if (waiting.size < 100) waiting.set(src, attempts + 1);
+            }
+        }
+        if (markHints.size) kickQueue(320);
+        return candidates;
+    }
+    async function pollHotSources() {
+        if (document.hidden || !delivery || state.sending || state.checking || state.loading || state.queueBusy) return;
+        const active = readMarkedQueues().filter(queue => queue.enabled);
+        const rules = active.flatMap(queue => queue.rules);
+        if (!rules.length) return;
+        if (!archiveReading && rules.some(rule => ['all', 'starmap', 'starmap-illust'].includes(rule.source))) {
+            void updateArchive({ poll:true }).catch(intakeError);
+        }
+        if (delivery.getNetworkMode() !== 'browser' || backgroundQueue) return;
+        // One foreground directory per 4s, plus a rotating role. The regular
+        // complete pass still discovers new directories and repairs gaps.
+        if (Date.now() - lastMarkSweep >= 3_800) {
+            lastMarkSweep = Date.now();
+            if (!markFolders.length && Date.now() - lastFolderDiscovery >= 12_000
+                && rules.some(rule => rule.source === 'bai' || rule.source === 'all')) {
+                lastFolderDiscovery = Date.now();
+                const discovered = await listBaiFolders(request, AbortSignal.timeout(3_500));
+                if (!markFolders.length) markFolders = discovered;
+                if (document.hidden || delivery.getNetworkMode() !== 'browser') return;
+            }
+            const folders = markFolders.filter(folder => rules.some(rule => tracksBai(rule, folder)));
+            if (folders.length) {
+                const priority = folders.find(folder => roleName(folder) === currentChatRole());
+                for (const folder of [priority, folders[markTurn++ % folders.length]]) {
+                    if (folder && !markHints.has(folder) && markHints.size < 16) markHints.set(folder, new Map());
+                }
+            }
+        }
+        if (markHints.size || active.some(queue => queue.images.some(image => image.source === 'starmap'
+            && image.chatId === archiveChatId && !image.archiveMark))) kickQueue(24);
     }
 
-    async function updateArchive() {
+    let firstSurvey;
+    async function updateArchive({ poll = false } = {}) {
         const context = globalThis.SillyTavern.getContext();
         const revision = ++archiveRevision;
         archiveReading = true;
         const chat = starMapChatIdentity(context);
         const hasId = typeof chat === 'string' || typeof chat === 'number';
         const chatId = hasId ? JSON.stringify([context.groupId || '', context.characterId ?? '', chat]) : '';
-        let status;
-        const pictures = await starmapChatGallery({ context, onRead: result => { status = result; } });
+        if (firstSurvey?.chatId !== chatId) firstSurvey = { chatId };
+        const survey = firstSurvey;
+        let status, pictures;
+        try {
+            ({ pictures, status } = await sampleArchive(context));
+        } finally {
+            if (revision === archiveRevision) archiveReading = false;
+        }
         const latest = globalThis.SillyTavern.getContext();
-        if (revision !== archiveRevision || (hasId && chat !== starMapChatIdentity(latest)) || !isSameStarMapChat(context, latest)) return;
-        archiveReading = false;
-        const sameChat = isSameStarMapChat(renderedStarMapContext, context);
+        if (survey !== firstSurvey || (hasId && chat !== starMapChatIdentity(latest)) || !isSameStarMapChat(context, latest)) return;
+        if (status.available && chatId && !survey.complete && !survey.initial) {
+            // Several synchronous Tavern events can overlap when the first
+            // picture lands. Preserve an earlier *observed* empty archive.
+            survey.initial = pictures.map(image => ({ ...image, role: context.groupId ? String(context.groupId)
+                : currentChatRole() || roleName(image.folder, 'starmap'), source: 'starmap', kind: 'generated', chatId }));
+        }
+        if (revision !== archiveRevision) return;
+        const sameChat = isSameStarMapChat(renderedStarMapContext, context) && (!archiveChatId || archiveChatId === chatId);
         renderedStarMapContext = context;
-        starMapStatus = status;
-        if (!status.available && sameChat) return;
+        displayStarStatus = starMapStatus = status;
+        if (!status.available && sameChat) {
+            if (main.open && !state.loading && status.timedOut) renderSummary(visibleImages().length);
+            return;
+        }
         const role = context.groupId ? String(context.groupId) : currentChatRole();
         const available = new Set(pictures.map(image => image.src));
         for (const [src, selected] of state.selected) {
             if (selected.source === 'starmap' && (selected.chatId !== chatId || !available.has(src))) state.selected.delete(src);
         }
         const nextId = status.available ? chatId : '';
+        const samePictures = !browseArchive && archiveChatId === nextId && sameChat && pictures.length === archiveImages.length
+            && pictures.every((image, i) => image.src === archiveImages[i].src
+                && archiveImages[i].role === (role || roleName(image.folder, 'starmap')));
+        if (poll && samePictures) {
+            // Failed /archive reports are retryable; successful ones are
+            // deduplicated by intake without repainting the open dialog.
+            if (nextId && intake) void intake.archive(archiveImages, nextId).catch(intakeError);
+            return;
+        }
         // Appending a new picture or replaying the same event must not
         // invalidate an unchanged in-flight batch. Removal and switching must.
         if (archiveChatId !== nextId || archiveImages.some(image => !available.has(image.src))) {
             archiveEpoch++;
         }
+        browseArchive = undefined;
         archiveChatId = nextId;
-        archiveImages = pictures.map(image => ({ ...image, role: role || roleName(image.folder, 'starmap'),
-            source: 'starmap', sourceLabel: imageSourceLabel('starmap'), kind: 'generated', chatId }));
-        redrawIntake();
+        // Repeated render/edit notifications often describe exactly the
+        // same archive. Still report/retry below; don't repaint unchanged rows.
+        if (!samePictures) {
+            archiveImages = pictures.map(image => ({ ...image, role: role || roleName(image.folder, 'starmap'),
+                source: 'starmap', sourceLabel: imageSourceLabel('starmap'), kind: 'generated', chatId }));
+            redrawIntake(sameChat && loadedLegacy, !sameChat);
+        }
 
         const recorded = archiveImages;
+        const first = survey.initial;
         if (archiveChatId) {
+            survey.complete = true;
+            delete survey.initial;
             const view = archiveView(archiveChatId, recorded);
-            view.initial = observedArchives.get(archiveChatId)?.initial ?? archiveView(archiveChatId, recorded);
+            view.initial = observedArchives.get(archiveChatId)?.initial ?? archiveView(archiveChatId, first ?? recorded);
             observedArchives.set(archiveChatId, view);
         }
         // The initial gallery can finish before the delivery account opens.
         // Keep that snapshot, including an empty one, until the queue lock is held.
         void prepareIntake().then(async source => {
             if (delivery.getNetworkMode() === 'browser') {
-                if (!state.queueBusy && !backgroundQueue && observedArchives.size) {
-                    await delivery.withMarkedQueues(flushArchiveVisibility, { automatic: true });
+                if (!poll && !state.queueBusy && !backgroundQueue && observedArchives.size && !flushRunning) {
+                    flushRunning = delivery.withMarkedQueues(flushArchiveVisibility, { automatic: true });
+                    try { await flushRunning; }
+                    finally {
+                        flushRunning = undefined;
+                        if (observedArchives.size) kickQueue();
+                    }
                 }
             } else observedArchives.clear();
-            if (status.available && chatId) return source.archive(recorded, chatId);
+            if (status.available && chatId) {
+                // Only report a prior empty view if it really was observed,
+                // never infer one from the filenames or first seen time.
+                if (first?.length === 0 && recorded.length) {
+                    return Promise.all([source.archive([], chatId), source.archive(recorded, chatId)]);
+                }
+                return source.archive(recorded, chatId);
+            }
         }).catch(intakeError);
-        kickQueue();
+        if (!samePictures || !poll) kickQueue(samePictures ? 65 : 24);
     }
 
     function renderIntake() {
@@ -677,74 +972,121 @@ export async function mount() {
         const role = refs.folders.value;
         const source = refs.source.value;
         const query = refs.search.value.trim().toLowerCase();
-        return state.images.filter(image => (source === 'all' || image.source === source) && (!role || image.role === role)
-            && (!query || `${image.role} ${image.fileName}`.toLowerCase().includes(query)));
+        if (visibleCache?.images === state.images && visibleCache.source === source
+            && visibleCache.role === role && visibleCache.query === query) return visibleCache.rows;
+        const rows = [];
+        // Promote changes to the front of the list for display purposes only.
+        // This order is never used to classify a new generation.
+        const front = new Map(recent.map(path => [path, null]));
+        for (const image of state.images) {
+            if ((source !== 'all' && image.source !== source) || (role && image.role !== role)
+                || (query && !`${image.role} ${image.fileName}`.toLowerCase().includes(query))) continue;
+            if (front.has(image.src)) front.set(image.src, image);
+            else rows.push(image);
+        }
+        if (front.size) rows.unshift(...[...front.values()].filter(Boolean));
+        visibleCache = { images:state.images, source, role, query, rows };
+        return rows;
     }
 
-    function updateRoleOptions(preferred = refs.folders.value) {
+    function updateRoleOptions(preferred = refs.folders.value, keepFilter = false) {
         state.groups = galleryRoles(state.images, refs.source.value);
+        if (keepFilter && preferred && !state.groups.has(preferred)) state.groups.set(preferred, new Map());
         const role = matchingRole(state.groups, preferred);
         setOptions(refs.folders, [['', '全部角色'], ...[...state.groups.keys()].map(name => [name, name])], role);
         galleryRolePicker.sync();
         return role;
     }
 
-    function renderGallery() {
+    function renderGallery({ retryMissing = false } = {}) {
         const filtered = visibleImages();
-        const fragment = document.createDocumentFragment();
-        tileImages = filtered.slice(0, state.limit);
-        for (const image of tileImages) {
-            const card = make('article', 'bd-tile');
-            const choose = make('button', 'bd-choose');
-            choose.type = 'button';
-            choose.dataset.src = image.src;
-            choose.setAttribute('aria-label', `选择 ${image.role} · ${image.fileName}`);
-            choose.addEventListener('click', event => toggleImage(image, event.shiftKey));
-            const thumbnail = make('img');
-            thumbnail.src = image.src;
-            thumbnail.alt = '';
-            thumbnail.loading = 'lazy';
-            thumbnail.decoding = 'async';
-            thumbnail.addEventListener('error', () => card.classList.add('bd-image-missing'), { once: true });
-            const check = make('span', 'bd-check');
-            check.append(icon('check'));
-            const pending = make('span', 'bd-pending-badge', '待核对');
-            pending.hidden = true;
-            choose.append(thumbnail, check, pending);
-            const preview = make('button', 'bd-tile-preview');
-            preview.type = 'button';
-            preview.setAttribute('aria-label', `预览 ${image.fileName}`);
-            preview.title = '预览原图';
-            preview.append(icon('expand'));
-            preview.addEventListener('click', () => openPreview(image));
-            const caption = make('span', 'bd-caption', image.role);
-            caption.title = image.fileName;
-            card.append(choose, preview, caption);
-            fragment.append(card);
+        const next = filtered.slice(0, state.limit);
+        const keep = new Set(next.map(image => image.src));
+        for (const [path, tile] of tiles) {
+            if (keep.has(path) && !(retryMissing && tile.card.classList.contains('bd-image-missing'))) continue;
+            tile.card.remove();
+            tiles.delete(path);
         }
-        refs.grid.replaceChildren(fragment);
-        const total = filtered.length;
-        refs.galleryInfo.textContent = state.loading ? '正在读取图库…' : `${total} 张图片 · ${state.groups.size} 个角色${state.galleryIssue ? ` · ${state.galleryIssue}` : ''}`;
+        // Reuse the existing DOM, image decode and focus for unchanged paths.
+        // Insert *before* a stable sibling instead of replacing the grid.
+        let sibling = refs.grid.firstElementChild;
+        for (const image of next) {
+            let tile = tiles.get(image.src);
+            if (!tile) {
+                tile = makeTile(image);
+                tiles.set(image.src, tile);
+            } else {
+                if (tile.image.role !== image.role) {
+                    tile.caption.textContent = image.role;
+                    tile.choose.setAttribute('aria-label', `选择 ${image.role} · ${image.fileName}`);
+                    badgeScope = '';
+                }
+                tile.image = image;
+            }
+            if (tile.card !== sibling) refs.grid.insertBefore(tile.card, sibling);
+            sibling = tile.card.nextElementSibling;
+        }
+        tileImages = next;
+        renderSummary(filtered.length);
+        refreshPendingBadges(retryMissing);
+    }
+
+    function makeTile(image) {
+        const card = make('article', 'bd-tile');
+        const choose = make('button', 'bd-choose');
+        const caption = make('span', 'bd-caption', image.role);
+        const tile = { card, choose, caption, image };
+        choose.type = 'button';
+        choose.dataset.src = image.src;
+        choose.setAttribute('aria-label', `选择 ${image.role} · ${image.fileName}`);
+        choose.addEventListener('click', event => toggleImage(tile.image, event.shiftKey));
+        const thumbnail = make('img');
+        thumbnail.alt = '';
+        thumbnail.loading = 'lazy';
+        thumbnail.decoding = 'async';
+        thumbnail.addEventListener('error', () => card.classList.add('bd-image-missing'), { once: true });
+        thumbnail.src = image.src;
+        const check = make('span', 'bd-check');
+        check.append(icon('check'));
+        const pending = make('span', 'bd-pending-badge', '待核对');
+        pending.hidden = true;
+        choose.append(thumbnail, check, pending);
+        const preview = make('button', 'bd-tile-preview');
+        preview.type = 'button';
+        preview.setAttribute('aria-label', `预览 ${image.fileName}`);
+        preview.title = '预览原图';
+        preview.append(icon('expand'));
+        preview.addEventListener('click', () => openPreview(tile.image));
+        caption.title = image.fileName;
+        card.append(choose, preview, caption);
+        return tile;
+    }
+
+    function renderSummary(total) {
+        const issue = displayDirectoryError || liveWarning
+            || (refs.source.value === 'starmap' && displayStarStatus?.timedOut ? '星绘接口暂未响应，稍后重试' : '');
+        const text = state.loading && !total ? '正在读取图库…'
+            : `${total} 张图片 · ${state.groups.size} 个角色${issue ? ` · ${issue}` : ''}`;
+        if (refs.galleryInfo.textContent !== text) refs.galleryInfo.textContent = text;
         let empty = '';
         if (!total) {
             const sourceName = refs.source.selectedOptions[0].textContent;
-            empty = state.loading ? `正在读取${sourceName}图库…` : (refs.source.value !== 'starmap' && state.galleryIssue)
+            empty = state.loading ? `正在读取${sourceName}图库…` : (refs.source.value !== 'starmap' && issue)
                 || (state.groups.size ? '没有匹配的图片，试试其他角色或搜索词。'
-                    : refs.source.value === 'starmap' ? starMapReadNotice(starMapStatus)
+                    : refs.source.value === 'starmap' ? starMapReadNotice(displayStarStatus)
                         : `${sourceName}图库里还没有图片。`);
         }
         refs.empty.textContent = empty;
         refs.empty.hidden = !empty;
         actions.more.hidden = total <= state.limit;
-        refreshPendingBadges(true);
     }
 
     function refreshPendingBadges(force = false) {
-        if (!main.open || !delivery) return;
-        const buttons = [...refs.grid.querySelectorAll('.bd-choose')];
+        if (!main.open || !delivery || document.hidden) return;
         const items = planned(tileImages);
         const scope = JSON.stringify([delivery.getNetworkMode(), ...items.map(({ image, target }) => [image.src, target?.id, target?.threadId])]);
         if (!force && scope === badgeScope) return;
+        const buttons = tileImages.map(image => tiles.get(image.src).choose);
         const changed = scope !== badgeScope;
         badgeScope = scope;
         const revision = ++badgeRevision;
@@ -803,7 +1145,10 @@ export async function mount() {
     }
 
     function selectionLocked() {
-        return (state.sending && !state.automaticSend) || Boolean(state.checking) || (state.loading && !state.images.length);
+        // A provisional first paint can belong to a faster *different*
+        // role. Never allow those tiles to become a draft for the chat post.
+        return (state.sending && !state.automaticSend) || Boolean(state.checking)
+            || (state.loading && (!state.images.length || !loadingRole || refs.folders.value !== loadingRole));
     }
 
     function renderSelection() {
@@ -823,26 +1168,33 @@ export async function mount() {
         const waiting = state.marked.reduce((sum, queue) => sum + queue.images.length, 0);
         refs.markedSummary.textContent = waiting ? `${waiting} 张待发` : '';
         refs.source.disabled = Boolean(state.checking);
-        for (const button of refs.grid.querySelectorAll('.bd-choose')) {
-            button.disabled = selectionDisabled;
-            button.setAttribute('aria-pressed', String(state.selected.has(button.dataset.src)));
+        for (const [path, { choose }] of tiles) {
+            if (choose.disabled !== selectionDisabled) choose.disabled = selectionDisabled;
+            const selected = String(state.selected.has(path));
+            if (choose.getAttribute('aria-pressed') !== selected) choose.setAttribute('aria-pressed', selected);
         }
         refs.count.textContent = `已选 ${state.selected.size} 张`;
         actions.clear.disabled = !state.selected.size || selectionDisabled;
-        refs.strip.replaceChildren();
-        let count = 0;
+        const first = [];
         for (const image of state.selected.values()) {
-            if (count++ === 5) break;
-            const thumb = make('img');
-            thumb.src = image.src;
-            thumb.alt = image.role;
-            refs.strip.append(thumb);
+            if (first.length === 5) break;
+            first.push(image);
         }
-        if (state.selected.size > 5) refs.strip.append(make('span', '', `+${state.selected.size - 5}`));
+        const signature = JSON.stringify([state.selected.size, first.map(image => image.src)]);
+        if (stripSignature !== signature) {
+            stripSignature = signature;
+            refs.strip.replaceChildren(...first.map(image => {
+                const thumb = make('img');
+                thumb.src = image.src;
+                thumb.alt = image.role;
+                return thumb;
+            }));
+            if (state.selected.size > 5) refs.strip.append(make('span', '', `+${state.selected.size - 5}`));
+        }
         refs.selectionHint.hidden = !!state.selected.size;
         const hasImages = Boolean(visibleImages().length);
         const canSelect = hasImages && !inactive;
-        actions['select-all'].disabled = !hasImages || selectionDisabled;
+        actions['select-all'].disabled = state.loading || !hasImages || selectionDisabled;
         actions['select-new'].disabled = !canSelect;
         actions['select-uploaded'].disabled = !canSelect;
         actions['review-pending-gallery'].disabled = !canSelect || !refs.targets.value || !delivery;
@@ -855,6 +1207,7 @@ export async function mount() {
 
     function toggleImage(image, useRange = false) {
         if (selectionLocked()) return;
+        filterRevision++;
         if (useRange && state.anchor) {
             const images = visibleImages();
             const from = images.findIndex(item => item.src === state.anchor);
@@ -875,7 +1228,7 @@ export async function mount() {
     async function selectAll(scope) {
         refs.selectMenu.open = false;
         const images = visibleImages();
-        if (selectionLocked() || !images.length) return;
+        if (state.loading || selectionLocked() || !images.length) return;
         if (scope === 'all') {
             for (const image of images) state.selected.set(image.src, image);
             showMessage(refs.notice);
@@ -979,8 +1332,10 @@ export async function mount() {
             const updated = await delivery.resolvePending(selected.map(row => row.item), disposition);
             pendingRows = pendingRows.filter(row => !updated.has(row.item.image.src));
             refs.pendingList.replaceChildren(...pendingRows.map(row => row.row));
-            state.results = state.results.filter(result => !(result.pending && selected.some(({ item }) =>
-                item.target.threadId === result.target.threadId && item.image.src === result.image.src && updated.has(item.image.src))));
+            const resolved = new Set(selected.filter(({ item }) => updated.has(item.image.src))
+                .map(({ item }) => item.target.threadId + ':' + item.image.src));
+            state.results = state.results.filter(result => !result.pending ||
+                !resolved.has(result.target.threadId + ':' + result.image.src));
             renderResults();
             refreshPendingBadges(true);
             showMessage(refs.pendingNotice, `已更新 ${updated.size} 张。${updated.size < selected.length ? ' 部分记录已变更或原图无法读取，请重新核对。' : ''}`, updated.size === selected.length ? 'success' : 'warning');
@@ -1036,12 +1391,14 @@ export async function mount() {
         const visiblePaths = selectedOnly ? new Set(visible.map(image => image.src)) : null;
         const outsideFilter = selectedOnly ? images.filter(image => !visiblePaths.has(image.src)).length : 0;
         let unchecked = 0;
+        let receipts;
         if (onlyUploaded) {
             if (!delivery || !refs.targets.value) return showMessage(refs.notice, '先选目标帖子，再核对哪些图片已上传。', 'warning');
             setGalleryChecking(`正在核对 ${images.length} 张图的发送记录…`);
             items = planned(images);
             try {
-                const { uploaded, unverified } = await delivery.findUploaded(items);
+                const { uploaded, unverified, receiptKeys } = await delivery.findUploaded(items, true);
+                receipts = receiptKeys;
                 unchecked = unverified.size;
                 images = images.filter(image => uploaded.has(image.src));
                 items = items.filter(item => uploaded.has(item.image.src));
@@ -1063,7 +1420,7 @@ export async function mount() {
         refs.deleteTitle.textContent = selectedOnly ? '删除已选图片' : onlyUploaded ? '删除已上传图片' : '删除全部图片';
         refs.deleteSummary.textContent = `${scope}，共 ${images.length} 张。${outsideFilter ? `其中 ${outsideFilter} 张不在当前筛选结果里。` : ''}${unchecked ? `另有 ${unchecked} 张记录无法核对，会保留。` : ''}${protectedCount ? `已跳过 ${protectedCount} 张受保护的图。` : ''}`;
         refs.deleteButton.textContent = `删除 ${images.length} 张原图`;
-        state.deleteDraft = { images, items };
+        state.deleteDraft = { images, items, receipts, mode: delivery.getNetworkMode() };
         dialogs['delete-images'].returnValue = '';
         dialogs['delete-images'].showModal();
     }
@@ -1079,44 +1436,74 @@ export async function mount() {
         const deletedPaths = new Set();
         try {
             const { deleteMediaFromServer } = await import('/scripts/chats.js');
-            let { images } = draft;
-            if (draft.items.length) {
-                showMessage(refs.notice, '正在重新核对已上传的图片…');
-                const { uploaded } = await delivery.findUploaded(draft.items);
-                images = images.filter(image => uploaded.has(image.src));
-                skipped = draft.images.length - images.length;
-            }
-            for (const [index, image] of images.entries()) {
-                showMessage(refs.notice, `正在删除 ${index + 1} / ${images.length} 张原图…`);
-                const path = galleryImagePath(image.folder, image.fileName, false);
-                if (!await delivery.mayDeleteImage(image.src)) { protectedCount++; continue; }
-                if (await deleteMediaFromServer(path, true)) {
+            const { images } = draft;
+            const byPath = new Map(draft.items.map(item => [item.image.src, item]));
+            // Work in waves, not one long 40+ image chain. A permission error
+            // stops new waves; in-flight outcomes are always accounted for.
+            for (let first = 0; first < images.length; first += 4) {
+                const group = images.slice(first, first + 4);
+                showMessage(refs.notice, '正在删除原图 · 已处理 ' + first + ' / ' + images.length);
+                const proof = byPath.size ? await delivery.findUploaded(group.map(image => byPath.get(image.src)), true) : null;
+                const protectedNow = await delivery.protectedForDelete();
+                if (delivery.getNetworkMode() !== draft.mode) throw new Error('发送网络已变更，其余原图已保留。');
+                const jobs = group.map(async image => {
+                    const src = image.src;
+                    if (protectedNow.has(src)) { protectedCount++; return; }
+                    if (proof) {
+                        const previous = draft.receipts.get(src);
+                        const current = proof.receiptKeys.get(src);
+                        const thread = byPath.get(src)?.target?.threadId;
+                        if (proof.unverified.has(src) || !proof.uploaded.has(src) || !previous?.length
+                            || !current?.some(id => id.startsWith(thread + ':') && previous.includes(id))) {
+                            skipped++;
+                            return;
+                        }
+                    }
+                    const path = galleryImagePath(image.folder, image.fileName, false);
+                    if (!await deleteMediaFromServer(path, true)) { failed++; return; }
                     removed++;
-                    deletedPaths.add(image.src);
-                    state.selected.delete(image.src);
-                } else failed++;
+                    deletedPaths.add(src);
+                    state.selected.delete(src);
+                });
+                const failures = (await Promise.allSettled(jobs)).filter(job => job.status === 'rejected');
+                if (failures.length) { failed += failures.length; throw failures[0].reason; }
             }
         } catch (error) {
             issue = niceError(error);
-        } finally {
-            setGalleryChecking();
         }
         if (deletedPaths.size && delivery) {
-            legacyImages = legacyImages.filter(image => !deletedPaths.has(image.src));
-            archiveImages = archiveImages.filter(image => !deletedPaths.has(image.src));
+            forgetRemoved(deletedPaths);
+            // Do not wait on reloading all roles/settings to display the
+            // confirmed outcome. No optimistic removal before actual success.
+            const showRemaining = () => {
+                publishedImages = publishedImages.filter(image => !deletedPaths.has(image.src));
+                state.images = state.images.filter(image => !deletedPaths.has(image.src));
+                for (const src of deletedPaths) galleryPaths.delete(src);
+                updateRoleOptions(refs.folders.value, true);
+                renderGallery();
+                renderSelection();
+            };
+            showRemaining();
             try {
                 await intake?.removeMissing([...deletedPaths]);
                 await delivery.withMarkedQueues(async (queues, save, excluded) => {
-                    for (const queue of queues) queue.images = queue.images.filter(image => !deletedPaths.has(image.src));
-                    forgetCleanup(queues, deletedPaths);
-                    for (const path of deletedPaths) excluded.delete(path);
-                    await save(queues);
+                    let changed = false;
+                    for (const queue of queues) {
+                        const before = queue.images.length + (queue.cleanup?.length ?? 0);
+                        queue.images = queue.images.filter(image => !deletedPaths.has(image.src));
+                        forgetCleanup([queue], deletedPaths);
+                        if (before !== queue.images.length + (queue.cleanup?.length ?? 0)) changed = true;
+                    }
+                    for (const path of deletedPaths) if (excluded.delete(path)) changed = true;
+                    if (changed) await save(queues);
                     state.marked = queues;
                 });
             } catch (error) { issue ||= niceError(error); }
+            finally { if (state.images.some(image => deletedPaths.has(image.src))) showRemaining(); }
         }
-        await refresh();
-        const summary = [`已删除 ${removed} 张原图`, failed && `${failed} 张删除失败`, skipped && `${skipped} 张复核未通过，已保留`,
+        setGalleryChecking();
+        const untouched = draft.images.length - removed - failed - skipped - protectedCount;
+        const summary = [`已删除 ${removed} 张原图`, failed && `${failed} 张删除失败`, untouched > 0 && `${untouched} 张尚未尝试，已保留`, skipped && `${skipped} 张复核未通过，已保留`,
             protectedCount && `跳过 ${protectedCount} 张受保护的图`, issue].filter(Boolean).join(' · ');
         showMessage(refs.notice, summary, failed || skipped || protectedCount || issue ? 'warning' : 'success');
     }
@@ -1154,10 +1541,11 @@ export async function mount() {
     function syncPreviewSelection() {
         const image = previewImages[previewIndex];
         refs.previewSelected.checked = Boolean(image && state.selected.has(image.src));
-        refs.previewSelected.disabled = !image || selectionLocked();
+        refs.previewSelected.disabled = !image || selectionLocked()
+            || !visibleImages().some(item => item.src === image.src && item.role === image.role && item.chatId === image.chatId);
         const button = actions['preview-auto-send'];
         button.textContent = previewExclusions.has(image?.src) ? '恢复自动发送' : '跳过自动发送';
-        button.disabled = refs.previewSelected.disabled || !delivery || state.queueBusy;
+        button.disabled = refs.previewSelected.disabled || !delivery || state.queueBusy || state.loading;
         refs.previewDeleteProtection.checked = previewProtected.has(image?.src);
         refs.previewDeleteProtection.disabled = button.disabled;
     }
@@ -1231,7 +1619,16 @@ export async function mount() {
 
     async function refresh({ followChat = false, settingsOnly = false, forceScan = false } = {}) {
         if (state.loading || state.sending || state.checking || state.queueBusy) return;
+        stopBrowsing();
+        if (followChat) {
+            const openRole = currentChatRole();
+            if (openRole === lastOpenRole && filterRevision > 0) followChat = false;
+            lastOpenRole = openRole;
+        }
+        const initialChoice = filterRevision;
         const initialRole = refs.folders.value;
+        const preferredRole = followChat ? currentChatRole() : initialRole;
+        loadingRole = preferredRole;
         const scanLegacy = !settingsOnly && (!loadedLegacy || forceScan);
         state.loading = true;
         for (const action of ['refresh', 'add', 'edit', 'webhooks', 'import', 'new-post', 'sync', 'backup', 'network']) actions[action].disabled = true;
@@ -1241,7 +1638,20 @@ export async function mount() {
         let results;
         try {
             results = await Promise.allSettled([
-                !scanLegacy ? null : fetchGallery(undefined, AbortSignal.timeout(18_000)),
+                !scanLegacy ? null : fetchGallery(undefined, undefined, {
+                    preferred: preferredRole,
+                    onFirst: (images, current) => {
+                        if (!main.open || document.hidden || filterRevision !== initialChoice || loadedLegacy || legacyImages.length
+                            || (browseBai?.length && !current) || (initialRole && images[0].role !== initialRole)) return;
+                        // Allow preview while loading. Single selection is
+                        // restricted to the expected role; bulk selection waits.
+                        browseBai = images;
+                        updateSourceOptions();
+                        updateRoleOptions(preferredRole);
+                        renderGallery();
+                        renderSelection();
+                    },
+                }),
                 getSettings(),
                 settingsOnly ? null : request('/api/extensions/discover', { signal: AbortSignal.timeout(5_000) }),
                 settingsOnly ? null : updateArchive(),
@@ -1260,12 +1670,9 @@ export async function mount() {
             updateSourceOptions();
         }
         if (gallery.status === 'fulfilled' && gallery.value) {
-            const { images, failed } = gallery.value;
-            legacyImages = images.filter(image => image.source !== 'starmap');
-            loadedLegacy = !failed;
-            updateSourceOptions();
-            state.galleryIssue = failed ? `${failed} 个目录读取失败` : '';
-            const chatRole = followChat && refs.folders.value === initialRole ? currentChatRole() : '';
+            const { failed } = gallery.value;
+            applyBaiScan(gallery.value);
+            const chatRole = followChat && filterRevision === initialChoice ? currentChatRole() : '';
             const previousRole = refs.folders.value;
             const currentRole = updateRoleOptions(chatRole || previousRole);
             if (currentRole !== previousRole) {
@@ -1279,8 +1686,9 @@ export async function mount() {
                 for (const key of state.selected.keys()) if (!available.has(key)) state.selected.delete(key);
             }
         } else if (gallery.status === 'rejected') {
-            state.galleryIssue = niceError(gallery.reason);
-        } else if (followChat && refs.folders.value === initialRole) {
+            staleBaiFolders = new Set(legacyImages.map(image => image.folder));
+            displayDirectoryError = state.galleryIssue = niceError(gallery.reason);
+        } else if (followChat && filterRevision === initialChoice) {
             const role = updateRoleOptions(currentChatRole() || initialRole);
             if (role !== initialRole) { refs.search.value = ''; state.limit = pageSize; state.anchor = ''; preferred = role ? null : ''; }
         }
@@ -1300,9 +1708,16 @@ export async function mount() {
         }
         syncPostActions();
         showMessage(refs.notice, state.settingsIssue || settings.value?.syncWarning, 'warning');
-        renderGallery();
+        updateRoleOptions(refs.folders.value, true);
+        renderGallery({ retryMissing:forceScan });
+        // On reopen, don't silently retarget an existing draft when the
+        // current character/filter changed. Let the user choose explicitly.
+        if (state.selected.size && (preferred == null || refs.folders.value !== initialRole)
+            && [...state.selected.values()].some(image => image.role !== refs.folders.value)) preferred = '';
         renderTargets(preferred === null ? matchingRoleTarget(state.targets, state.groups.get(refs.folders.value), refs.folders.value)?.id ?? '' : preferred ?? (state.targets[0]?.id ?? ''));
         renderSelection();
+        if ((!scanLegacy || gallery.status === 'rejected') && !settingsOnly && main.open) watcher.resume();
+        else watcher.recover();
     }
 
     function syncWebhook() {
@@ -1652,7 +2067,25 @@ export async function mount() {
         const checking = mode === 'managed' ? '正在读取管理员开放的帖子…'
             : mode === 'vps' ? '正在检查 VPS 能否访问 Discord…' : '正在保存…';
         return handleConfig(refs.networkForm, actions['close-network'], refs.networkStatus, checking, async () => {
-            await delivery.setNetworkMode(mode);
+            let transferredPaused = false;
+            await delivery.setNetworkMode(mode, { confirmActivation: (queues, legacy) => {
+                const count = queues.reduce((sum, queue) => sum + queue.images.length, 0);
+                if (legacy) {
+                    transferredPaused = window.confirm('将本机 ' + queues.length + ' 条已启用队列（共 ' + count
+                        + ' 张待发）以暂停状态移交 VPS？规则和回执都会保留。请在原设备上操作，完成后核对待发图片和删图设置，再手动恢复。');
+                    return transferredPaused && 'paused';
+                }
+                const cleanup = queues.some(queue => queue.cleanup?.length || queue.rules.some(rule => rule.deleteAfterSend));
+                return window.confirm('将本机 ' + queues.length + ' 条启用的队列移交 VPS？共 ' + count
+                    + ' 张待发，满 10 张可能立即自动发送。' + (cleanup ? '已开启的自动删图规则也会继续执行。' : '')
+                    + '请确认这是原来使用的设备，发送记录完整。');
+            } });
+            if (delivery.serverRunsMarked()) {
+                state.marked = readMarkedQueues();
+                state.markedSyncIssue = '';
+                // The same tab may still remember the legacy relay's 404.
+                void prepareIntake().then(source => source.read()).then(() => updateArchive()).catch(intakeError);
+            }
             refreshPendingBadges(true);
             dialogs.network.close();
             if ((previous === 'managed') !== (mode === 'managed')) {
@@ -1662,7 +2095,9 @@ export async function mount() {
             }
             if (!state.settingsIssue) {
                 const label = refs.networkForm.elements.mode.selectedOptions[0].textContent;
-                showMessage(refs.notice, `已切换为${label}。`, 'success');
+                const issue = delivery.markedRuntimeIssue();
+                const saved = transferredPaused ? '已移交 VPS。队列已暂停，请在「待发标记」核对后逐条恢复。' : `已切换为${label}。`;
+                showMessage(refs.notice, issue || saved, issue ? 'warning' : 'success');
             }
         });
     }
@@ -2177,9 +2612,8 @@ export async function mount() {
     function planned(images = [...state.selected.values()]) {
         const chosen = refs.targets.value;
         const target = state.targets.find(item => item.id === chosen);
-        return images.map(image => {
-            return { image, target: chosen === autoTarget ? matchingTarget(state.targets, image.folder, image.source, image.role) : target };
-        });
+        const match = chosen === autoTarget ? batchMatcher(state.targets) : () => target;
+        return images.map(image => ({ image, target: match(image) }));
     }
 
     function renderResults(recent = state.results) {
@@ -2376,7 +2810,13 @@ export async function mount() {
         });
         refs.markedRules.replaceChildren(...rules);
         refs.markedRules.hidden = !rules.length;
+        refs.markedRuleHelp.textContent = rules.length
+            ? '每条规则单独设置。先勾选「发送后删除原图」，才能勾选「删图后清理上传记录」。'
+            : '当前队列没有追踪规则，不会自动标记新图。请选择上方已有规则的队列，或添加追踪规则，才会显示「发送后删除原图」和「删图后清理上传记录」。';
         refs.markedDeleteHelp.hidden = !queue?.rules.some(rule => rule.deleteAfterSend);
+        const disconnected = delivery.getNetworkMode() !== 'browser' && !delivery.serverRunsMarked();
+        const queueLabel = enabled => disconnected ? (enabled ? '本机已保存开启设置，后台未就绪' : '本机队列已暂停，后台未就绪')
+            : enabled ? '自动发送已开启' : '自动发送已暂停';
         const rows = [roleDistributionTarget, ...visibleTargets].flatMap(item => {
             const listed = markedQueue(state.marked, item);
             if (!listed) return [];
@@ -2390,7 +2830,7 @@ export async function mount() {
                 renderMarkedForm();
                 markedFields.targetId.parentElement.querySelector('summary').focus();
             });
-            row.append(open, make('span', 'bd-muted', `${listed.images.length} 张 · ${listed.enabled ? '自动发送已开启' : '自动发送已暂停'}`));
+            row.append(open, make('span', 'bd-muted', `${listed.images.length} 张 · ${queueLabel(listed.enabled)}`));
             return [row];
         });
         refs.markedOverview.replaceChildren(...rows);
@@ -2401,13 +2841,16 @@ export async function mount() {
             : byRole ? '0 张待发' : `${count} / ${maxAttachments} 张待发${target && !hasTargetWebhook(target) ? ' · 待绑定 Webhook' : ''}`;
         const otherDevice = !delivery.canRunMarkedQueues();
         const unlocked = renderSyncEntry();
-        const mode = !queue ? (rows.length ? '请选择上方已有队列，或先标记图片' : '先标记图片或添加追踪规则') : queue.enabled ? '自动发送已开启' : '自动发送已暂停';
+        const mode = !queue ? (rows.length ? '请选择上方已有队列，或先标记图片' : '先标记图片或添加追踪规则') : queueLabel(queue.enabled);
         refs.markedTracking.textContent = progress + ' · ' + mode + (awaitingCleanup ? ` · ${awaitingCleanup} 张待清理` : '')
             + (otherDevice ? (unlocked ? ' · 由另一台设备自动发送，可在「跨设备同步」中切换' : ' · 非本机执行') : '');
         refs.markedRoutingHelp.hidden = !byRole;
+        const runtimeIssue = delivery.markedRuntimeIssue();
         refs.markedNetworkHelp.textContent = delivery.serverRunsMarked()
-            ? '由 VPS 检查队列，关闭页面后也会继续。'
-            : '关闭图库窗口后，保持酒馆页面在前台，浏览器才会检查队列。';
+            ? 'VPS 正在接管待发队列。星绘仍需打开对应存档才能发现新图。'
+            : delivery.getNetworkMode() !== 'browser' ? '后台队列尚未就绪，未改用浏览器自动发送。'
+            : '酒馆在前台时可自动标记。请关闭图库并让酒馆获得焦点，浏览器才会自动发送。';
+        if (!disconnected && queue?.rules.length && !queue.enabled) refs.markedTracking.textContent += ' · 追踪已暂停，请点「恢复待发队列」';
         const changed = changedArchiveRoutes(queue, visibleTargets).length;
         if (changed) {
             refs.markedTracking.textContent += ' · ' + changed + ' 张星绘图的目标帖已变更，未自动改投。请回原存档点「恢复待发队列」确认。';
@@ -2429,7 +2872,9 @@ export async function mount() {
         // outside the form so that reconnecting never submits a queue action.
         refs.markedForm.hidden = !visibleTargets.length;
         const issue = state.markedSyncIssue ? (unlocked ? state.markedSyncIssue : '队列连接暂不可用，请稍后重试。') : '';
-        showMessage(refs.markedNotice, message ?? (issue || queue?.issue || delivery.markedRuntimeIssue()), message ? '' : 'warning');
+        const warning = runtimeIssue || issue || queue?.issue
+            || (!visibleTargets.length ? '请先添加或恢复目标帖子，再为相应队列设置追踪和自动删除。' : '');
+        showMessage(refs.markedNotice, [message, warning].filter(Boolean).join(' · '), warning ? 'warning' : '');
     }
 
     function setMarkedTargets(preferred) {
@@ -2473,7 +2918,11 @@ export async function mount() {
         try {
             // Opening the gallery aborts the same tab's receipt scan. Let its
             // queue lock go before applying a pause, even if reads are slow.
-            if (backgroundQueue?.signal.aborted) await backgroundDone;
+            if (backgroundQueue) {
+                backgroundQueue.abort();
+                await backgroundDone;
+            }
+            if (browseArchive && (action === 'role' || action === 'selected')) await updateArchive({ poll:true });
             await delivery.withMarkedQueues(async (queues, save, excluded) => {
                 let queue = markedQueue(queues, target);
                 if (action === 'pause' || action === 'resume') {
@@ -2559,10 +3008,16 @@ export async function mount() {
                         message = `已标记 ${added} 张${skipped ? `，跳过 ${skipped} 张重复或待核对的图片` : ''}${exempt ? `，另有 ${exempt} 张已设置跳过自动发送` : ''}。`;
                     } else if (action === 'role') {
                         if (!roleOption) throw new Error('请选择追踪角色。');
-                        const { images, failed } = await fetchGallery(role ? new Set([role]) : undefined);
+                        const wantsBai = ['bai', 'all'].includes(source);
+                        const { images, failed } = wantsBai ? await fetchGallery(role ? new Set([role]) : undefined) : { images: [] };
                         if (failed) throw new Error('角色图库尚未完整读取，请稍后重新开启追踪。');
-                        message = trackRole(queue, role, source, [...images, ...archiveImages]) ? `已开始追踪${role || '全部角色'}的新图。` : '这个角色范围和图片来源已在追踪。';
-                        baselineArchive([queue], currentArchive());
+                        // Seed only this rule, including already-published intake
+                        // images. Other rules may still have pending discoveries.
+                        const library = await (await prepareIntake()).read();
+                        const added = trackRole(queue, role, source, [...images, ...archiveImages, ...library.images]);
+                        message = added ? '已保存' + (role || '全部角色') + '的追踪规则。' : '这个角色范围和图片来源已有追踪规则。';
+                        if (!queue.enabled) message += '队列已暂停，点「恢复待发队列」后才会自动标记和发送。';
+                        if (added) baselineArchive([{ rules: [queue.rules.at(-1)] }], currentArchive());
                     } else if (action === 'remove-rule') {
                         removeTrackedRule(queue, changedRule);
                         message = '已移除追踪规则，已经标记的图片仍在队列里。';
@@ -2604,63 +3059,96 @@ export async function mount() {
 
     async function completeMarkedCleanup(active, queues, save, interrupted, currentStarMap) {
         const removed = new Set();
-        const plans = [];
+        const plans = new Map();
         const ledger = delivery.getNetworkMode() === 'managed' ? 'managed' : 'personal';
         let issue = '';
         let deleteMediaFromServer;
         for (const { target, queue } of active) {
             if (interrupted()) break;
-            const candidates = readyForCleanup(queue, queues, target).filter(image => inCurrentArchive(image, currentStarMap));
-            if (!candidates.length) continue;
-            const includeKeys = candidates.some(image => clearsReceiptAfterDelete(queue, image));
-            const checked = await delivery.findUploaded(candidates.map(image => ({ image, target })), includeKeys);
-            plans.push({ queue, candidates, ...checked });
+            for (const image of readyForCleanup(queue, queues, target)) {
+                if (!inCurrentArchive(image, currentStarMap)) continue;
+                if (!plans.has(image.src)) plans.set(image.src, []);
+                plans.get(image.src).push({ image, target, queue });
+            }
         }
-        for (const { queue, candidates, uploaded, unverified } of plans) {
-            if (interrupted()) break;
+        // Check each file against the exact original used by its confirmed
+        // send, not merely another "uploaded" file at this path. A fresh
+        // check is required for every wave and for every target of a file.
+        const groups = [...plans.values()];
+        const width = delivery.isSyncPaired() ? 1 : 4;
+        for (let first = 0; first < groups.length && !interrupted(); first += width) {
+            const wave = groups.slice(first, first + width);
             try {
-                for (const image of candidates) {
-                    if (interrupted()) break;
-                    if (removed.has(image.src) || unverified.has(image.src) || (image.archiveMark && !currentStarMap.isCurrent())) continue;
-                    if (uploaded.has(image.src)) {
-                        deleteMediaFromServer ??= (await import('/scripts/chats.js')).deleteMediaFromServer;
-                        if (interrupted()) break;
-                        if (!await delivery.mayDeleteMarkedImage(image.src)) continue;
-                        if (interrupted()) break;
-                        const keys = [];
-                        for (const plan of plans) {
-                            const sent = plan.candidates.find(candidate => candidate.src === image.src);
-                            if (!sent || !plan.uploaded.has(image.src) || !clearsReceiptAfterDelete(plan.queue, sent)) continue;
-                            const confirmed = plan.receiptKeys.get(image.src);
-                            if (!confirmed?.length) throw new Error('无法核对要清理的上传记录，已保留原图。');
-                            keys.push(...confirmed);
-                        }
-                        if (keys.length) {
-                            queue.receiptCleanup ??= {};
-                            queue.receiptCleanup[ledger] = [...new Set([...(queue.receiptCleanup[ledger] ?? []), ...keys])];
-                            await save(queues);
-                            if (interrupted() || !await delivery.mayDeleteMarkedImage(image.src)) break;
-                        }
-                        if (image.archiveMark && !currentStarMap.isCurrent()) break;
-                        const path = galleryImagePath(image.folder, image.fileName, false);
-                        if (!await deleteMediaFromServer(path, true)) throw new Error('已发送到 Discord，删除原图失败。请核对图库后恢复队列。');
-                        removed.add(image.src);
-                        forgetCleanup(queues, new Set([image.src]));
-                    } else {
-                        // The current file no longer matches the receipt for this destination.
-                        forgetCleanup([queue], new Set([image.src]));
+                deleteMediaFromServer ??= (await import('/scripts/chats.js')).deleteMediaFromServer;
+                const byTarget = new Map();
+                const skip = new Set();
+                const proofs = new Map();
+                for (const entries of wave) for (const item of entries) {
+                    const { queue, image, target } = item;
+                    if (!queue.enabled || !image.confirmedId || !image.confirmedHash
+                        || (image.archiveMark && !currentStarMap.isCurrent())) {
+                        skip.add(image.src);
+                        continue;
                     }
+                    if (!byTarget.has(target.threadId)) byTarget.set(target.threadId, []);
+                    byTarget.get(target.threadId).push(item);
+                }
+                if (!byTarget.size) {
+                    issue ||= '部分原图缺少完整发送凭证，已保留。';
+                    continue;
+                }
+                for (const entries of byTarget.values()) {
+                    const checked = await delivery.findUploaded(entries, true);
+                    for (const { queue, image, target } of entries) {
+                        const { src } = image;
+                        const ids = checked.receiptKeys.get(src);
+                        if (checked.unverified.has(src) || !checked.uploaded.has(src) || !ids?.length) {
+                            skip.add(src);
+                            issue ||= '部分回执或原图已变化，已保留原图和上传记录。';
+                            continue;
+                        }
+                        if (!proofs.has(src)) proofs.set(src, []);
+                        proofs.get(src).push({ image, queue, target, ids });
+                    }
+                }
+                if (interrupted()) break;
+                const denied = await delivery.cleanupPermissions(proofs);
+                if (interrupted()) break;
+                const completed = new Set();
+                const jobs = wave.map(async entries => {
+                    const { image } = entries[0];
+                    if (skip.has(image.src) || denied.has(image.src) || interrupted()
+                        || (image.archiveMark && !currentStarMap.isCurrent())) return;
+                    const path = galleryImagePath(image.folder, image.fileName, false);
+                    if (!await deleteMediaFromServer(path, true)) throw new Error('已发送到 Discord，删除原图失败。请核对图库后恢复队列。');
+                    completed.add(image.src);
+                    removed.add(image.src);
+                });
+                const failure = (await Promise.allSettled(jobs)).find(item => item.status === 'rejected');
+                if (completed.size) {
+                    // The cleanup intent and removed image leave the durable
+                    // queue together. A failed/skipped file never enters it.
+                    for (const src of completed) for (const { queue, image, ids } of proofs.get(src)) {
+                        if (!clearsReceiptAfterDelete(queue, image)) continue;
+                        queue.receiptCleanup ??= {};
+                        queue.receiptCleanup[ledger] = [...new Set([...(queue.receiptCleanup[ledger] ?? []), ...ids])];
+                    }
+                    forgetCleanup(queues, completed);
                     await save(queues);
                 }
+                if (failure) throw failure.reason;
             } catch (error) {
                 if (isSyncError(error)) {
                     issue = state.markedSyncIssue = niceError(error);
                     break;
                 }
-                queue.enabled = false;
-                queue.issue = niceError(error);
-                issue = queue.issue;
+                issue = niceError(error);
+                for (const entries of wave) for (const { queue } of entries) {
+                    queue.enabled = false;
+                    queue.issue = issue;
+                }
                 await save(queues);
+                break;
             }
         }
         const enabledQueues = queues.filter(queue => queue.enabled);
@@ -2677,8 +3165,7 @@ export async function mount() {
             }
         }
         if (removed.size) {
-            legacyImages = legacyImages.filter(image => !removed.has(image.src));
-            archiveImages = archiveImages.filter(image => !removed.has(image.src));
+            forgetRemoved(removed);
             try { await intake?.removeMissing([...removed]); }
             catch (error) { issue ||= niceError(error); }
             state.images = state.images.filter(image => !removed.has(image.src));
@@ -2694,8 +3181,13 @@ export async function mount() {
         if (!manualTarget && backgroundQueue) return;
         const controller = manualTarget ? null : new AbortController();
         const startedWithArchive = archiveEpoch;
-        const interrupted = () => controller?.signal.aborted || archiveEpoch !== startedWithArchive || Object.values(dialogs).some(dialog => dialog.open)
-            || (!manualTarget && (main.open || document.hidden || (!navigator.locks && !document.hasFocus())));
+        // Collecting and saving a local mark is not permission to send.
+        // In particular some Android WebViews are visible but never focused.
+        const blockedForSend = () => Object.values(dialogs).some(dialog => dialog.open)
+            || (!manualTarget && (main.open || (!navigator.locks && !document.hasFocus())));
+        const collectOnly = !manualTarget && blockedForSend();
+        const interrupted = () => controller?.signal.aborted || archiveEpoch !== startedWithArchive
+            || (!manualTarget && document.hidden) || (!collectOnly && blockedForSend());
         const occupied = () => state.queueBusy || state.loading || state.sending || state.checking;
         if (occupied() || interrupted()) return;
         let release;
@@ -2724,20 +3216,34 @@ export async function mount() {
             }
             const snapshot = readMarkedQueues();
             if (!manualTarget && !snapshot.some(needsCheck)) return;
+            if (collectOnly && (delivery.getNetworkMode() !== 'browser'
+                || !snapshot.some(queue => queue.enabled && queue.rules.length))) return;
             const targets = availableMarkedTargets(settings?.targets);
             const activeQueues = queues => [roleDistributionTarget, ...targets].map(target => markedQueue(queues, target)).filter(Boolean);
 
             let scanFailed = Boolean(state.galleryIssue);
             if (scanBai && snapshot.some(queue => queue.enabled && queue.rules.some(rule => ['all', 'bai'].includes(rule.source)))) {
+                stopBrowsing();
                 const scanned = await fetchGallery(undefined, controller?.signal).catch(() => null);
                 scanFailed = !scanned || Boolean(scanned.failed);
-                if (!scanFailed && !interrupted()) {
-                    legacyImages = scanned.images;
-                    loadedLegacy = true;
-                    updateSourceOptions();
+                if (scanned && !interrupted()) {
+                    applyBaiScan(scanned);
+                    if (main.open && !state.loading) { updateRoleOptions(refs.folders.value, true); renderGallery(); renderSelection(); }
+                } else if (!scanned && !interrupted()) {
+                    staleBaiFolders = new Set(legacyImages.map(image => image.folder));
+                    displayDirectoryError = state.galleryIssue = '柏宝绘目录暂不可读';
                 }
             }
-            const gallery = { images: state.images };
+            // Cached rows from an unreadable directory remain visible, but
+            // are not new-output evidence for automatic marking.
+            const authoritative = browseBai || browseArchive ? mergedImages(legacyImages, archiveImages) : state.images;
+            const currentRows = authoritative.filter(image => image.kind || image.source !== 'bai'
+                || !staleBaiFolders.has(image.folder));
+            const urgent = !manualTarget && !scanBai && markHints.size
+                ? await verifiedBaiChanges(snapshot.filter(queue => queue.enabled).flatMap(queue => queue.rules), controller.signal) : [];
+            // Don't overwrite manually imported/aliased items or seed any
+            // queue from rows that exist only in the live display cache.
+            const gallery = { images: urgent.length ? mergeImages(currentRows, urgent).images : currentRows };
             if (occupied() || interrupted()) return;
             if (settings) {
                 state.targets = settings.targets;
@@ -2753,9 +3259,14 @@ export async function mount() {
                 const active = activeQueues(queues);
                 const currentStarMap = currentArchive();
                 if (delivery.getNetworkMode() === 'browser') await flushArchiveVisibility(queues, save);
-                for (const queue of active) {
-                    if (!manualTarget && queue.enabled && collectTrackedMarks(queue, gallery.images.filter(image => image.source === 'starmap'
-                        ? inCurrentArchive(image, currentStarMap) : ['generated', 'folder'].includes(image.kind) || image.source === 'bai'), excluded)) await save(queues);
+                if (!manualTarget) {
+                    const eligible = gallery.images.filter(image => image.source === 'starmap'
+                        ? inCurrentArchive(image, currentStarMap) : ['generated', 'folder'].includes(image.kind) || image.source === 'bai' && image.kind !== 'manual');
+                    let collected = false;
+                    for (const queue of active) {
+                        if (queue.enabled && collectTrackedMarks(queue, eligible, excluded)) collected = true;
+                    }
+                    if (collected) await save(queues);
                 }
                 if (delivery.getNetworkMode() === 'browser') {
                     const eligible = active.filter(queue => manualTarget ? queue.targetId === manualTarget.id : queue.enabled);
@@ -2763,6 +3274,7 @@ export async function mount() {
                         await save(queues);
                     }
                 }
+                if (collectOnly || interrupted()) return;
                 const dispatches = markedDispatches(active, targets).filter(({ target }) => hasTargetWebhook(target));
                 const waiting = new Map();
                 const waitFor = (queue, detail) => {
@@ -2811,7 +3323,9 @@ export async function mount() {
                                 state.markedSyncIssue = outcome.syncIssue;
                                 return;
                             }
-                            if (!manualTarget) rememberSentForCleanup(queue, outcome.results);
+                            if (!manualTarget) rememberSentForCleanup(queue, outcome.results.map(result => ({
+                                ...result, image:{...result.image, confirmedId:result.link?.split('/').at(-1), confirmedHash:result.confirmedHash},
+                            })));
                             const finished = new Set(outcome.results.filter(result => result.status).map(result => result.image.src));
                             queue.images = queue.images.filter(image => !finished.has(image.src));
                             if (outcome.failed && outcome.results.length && outcome.results.every(result => result.code === 'archive-changed')) {
@@ -2870,6 +3384,7 @@ export async function mount() {
             }
             state.marked = readMarkedQueues();
             renderSelection();
+            if (dialogs.marked.open && !state.queueBusy) renderMarkedForm();
             if (refreshAfterQueue && !state.queueBusy && !state.sending) {
                 refreshAfterQueue = false;
                 if (main.open) void refresh({ followChat: true });
@@ -2930,17 +3445,77 @@ export async function mount() {
         if (context.eventTypes?.[name]) context.eventSource?.on(context.eventTypes[name], archiveChanged);
     }
     window.addEventListener(starMapImageEvent, event => { if (isStarPortNotice(event.detail)) archiveChanged(); });
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) { archiveChanged(); kickQueue(); } });
-    main.addEventListener('close', kickQueue);
+    // R3 publishes a bonus event, but ordinary pictures are rendered
+    // as a floor card. Don't inspect chat content, replace fetch or observe all DOM.
+    document.addEventListener('load', event => {
+        const image = event.target;
+        if (image?.matches?.('img.bbi-figure__img') && !container.contains(image)) outputHint(image.currentSrc || image.src);
+    }, true);
+    // Ordinary R3 cards often live in a shadow root. Their load events
+    // aren't composed, but browser resource timing still sees the image.
+    // Inspect only the same-origin image path, never the request/response.
+    if (typeof PerformanceObserver === 'function') {
+        try {
+            const prefix = location.origin + '/user/images/';
+            const resources = new PerformanceObserver(list => {
+                for (const entry of list.getEntries()) {
+                    if (entry.initiatorType === 'img' && entry.name.startsWith(prefix) && entry.name.includes('/bbi_')) {
+                        outputHint(entry.name);
+                    }
+                }
+            });
+            resources.observe({ entryTypes:['resource'] });
+        } catch { /* Older WebViews use the folder checks. */ }
+    }
+    window.addEventListener('st-baibai-winter-snow-bonus:generated', event => {
+        outputHint(event.detail?.rawPath || event.detail?.path);
+    });
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+            stopBrowsing();
+            clearTimeout(badgeTimer);
+            badgeRevision++;
+            return;
+        }
+        archiveChanged();
+        kickQueue();
+        if (main.open) {
+            watcher.resume();
+            refreshPendingBadges(true);
+        }
+    });
+    main.addEventListener('close', () => {
+        stopBrowsing();
+        clearTimeout(badgeTimer);
+        badgeRevision++;
+        badgeScope = '';
+        kickQueue();
+    });
+    // Display reads never mutate the queue. Authenticated checks for enabled
+    // rules are scheduled separately and keep the original lock and guards.
+    setInterval(() => {
+        watcher.tick();
+        void pollHotSources().catch(intakeError);
+    }, 2_000);
     for (const dialog of Object.values(dialogs)) dialog.addEventListener('close', () => {
         if (!main.open) kickQueue();
     });
-    window.addEventListener('focus', kickQueue);
-    // Older 柏宝绘 builds do not emit a saved-image event.
-    setInterval(() => void processMarkedQueues(undefined, true), 30_000);
+    window.addEventListener('focus', () => kickQueue());
+    // Some Starport versions publish a gallery but no generated event.
+    // A foreground refresh also repairs a dropped server archive report.
+    async function pollMarkedQueues() {
+        if (document.hidden) return;
+        if (!archiveReading && readMarkedQueues().some(queue => queue.enabled && queue.rules.some(
+            rule => ['all', 'starmap', 'starmap-illust'].includes(rule.source)))) {
+            await updateArchive({ poll: true }).catch(intakeError);
+        }
+        await processMarkedQueues(undefined, true);
+    }
+    setInterval(() => void pollMarkedQueues(), 30_000);
     void updateArchive().catch(intakeError);
 
     refs.source.addEventListener('change', () => {
+        filterRevision++;
         showMessage(refs.galleryNotice);
         state.limit = pageSize;
         state.anchor = '';
@@ -3042,7 +3617,7 @@ export async function mount() {
     newPostFields.title.addEventListener('input', resetNewPostRetry);
     refs.targets.addEventListener('change', syncTarget);
     for (const [element, event] of [[refs.search, 'input'], [refs.folders, 'change']]) {
-        element.addEventListener(event, () => { state.anchor = ''; state.limit = pageSize; renderGallery(); renderSelection(); });
+        element.addEventListener(event, () => { filterRevision++; state.anchor = ''; state.limit = pageSize; renderGallery(); renderSelection(); });
     }
     refs.folders.addEventListener('change', () => {
         if (refs.folders.value) renderTargets(matchingRoleTarget(state.targets, state.groups.get(refs.folders.value), refs.folders.value)?.id ?? '');
@@ -3082,7 +3657,7 @@ export async function mount() {
     refs.previewDeleteProtection.addEventListener('change', () => void togglePreviewProtection());
     refs.previewSelected.addEventListener('change', () => {
         const image = previewImages[previewIndex];
-        if (image) toggleImage(image);
+        if (image && !refs.previewSelected.disabled) toggleImage(image);
     });
     dialogs.preview.addEventListener('keydown', event => {
         if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;

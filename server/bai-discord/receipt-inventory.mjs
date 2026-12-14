@@ -37,6 +37,15 @@ export function createReceiptInventory({ isDirectoryName, isImageName, imageHash
         }
     }
 
+    async function* imageGroups(root, signal, width) {
+        let batch = [];
+        for await (const file of images(root, signal)) {
+            batch.push(file);
+            if (batch.length === width) { yield batch; batch = []; }
+        }
+        if (batch.length) yield batch;
+    }
+
     async function fingerprint(file) {
         const info = await lstat(file.path, { bigint: true });
         if (!info.isFile()) throw failure(409, '扫描期间有图片路径发生变化，上传记录已保留。', 'inventory-changed');
@@ -63,40 +72,53 @@ export function createReceiptInventory({ isDirectoryName, isImageName, imageHash
         let count = 0;
         let current;
         try {
-            for await (const file of images(root, signal)) {
-                current = file;
-                const stamp = await fingerprint(file);
-                let row = previous.get(file.path);
-                if (row?.stamp !== stamp) row = database?.fingerprint(key, file.path);
-                if (row?.stamp !== stamp) {
-                    try {
-                        row = { stamp, ...await imageHashes(root, file, allowInvalid) };
-                    } catch (error) {
-                        if (!allowInvalid || !invalidImage.has(error.status)) throw error;
-                        row = { stamp, values: [], invalid: true };
+            // Limit transient image memory to two originals per scan.
+            // The verification pass does stat only and can run wider.
+            for await (const batch of imageGroups(root, signal, 2)) {
+                const group = await Promise.allSettled(batch.map(async file => {
+                    const stamp = await fingerprint(file);
+                    let row = previous.get(file.path);
+                    if (row?.stamp !== stamp) row = database?.fingerprint(key, file.path);
+                    if (row?.stamp !== stamp) {
+                        try {
+                            row = { stamp, ...await imageHashes(root, file, allowInvalid) };
+                        } catch (error) {
+                            if (!allowInvalid || !invalidImage.has(error.status)) throw error;
+                            row = { stamp, values: [], invalid: true };
+                        }
                     }
-                }
-                if (row.invalid) {
-                    if (!allowInvalid) throw failure(409, '图库尚未完整核对，上传记录已保留。', 'inventory-unreadable');
-                    skipped++;
-                }
-                for (const hash of row.values) hashes.add(hash);
-                snapshot.set(file.path, row);
-                count++;
-                if (count % 12 === 0) {
-                    onProgress({ checked: count, skipped, phase: 'reading' });
-                    await setImmediate(undefined, { signal });
+                    return row;
+                }));
+                for (const [i, result] of group.entries()) {
+                    current = batch[i];
+                    if (result.status === 'rejected') throw result.reason;
+                    const row = result.value;
+                    if (row.invalid) {
+                        if (!allowInvalid) throw failure(409, '图库尚未完整核对，上传记录已保留。', 'inventory-unreadable');
+                        skipped++;
+                    }
+                    for (const hash of row.values) hashes.add(hash);
+                    snapshot.set(current.path, row);
+                    count++;
+                    if (count % 12 === 0) {
+                        onProgress({ checked: count, skipped, phase: 'reading' });
+                        await setImmediate(undefined, { signal });
+                    }
                 }
             }
             remember(key, snapshot);
             current = null;
             onProgress({ checked: count, skipped, phase: 'verifying' });
             let verified = 0;
-            for await (const file of images(root, signal)) {
-                if (snapshot.get(file.path)?.stamp !== await fingerprint(file)) {
-                    throw failure(409, '扫描期间图库发生了变化，上传记录已保留。', 'inventory-changed');
+            for await (const batch of imageGroups(root, signal, 8)) {
+                const stamps = await Promise.allSettled(batch.map(fingerprint));
+                for (const [i, result] of stamps.entries()) {
+                    if (result.status === 'rejected') throw result.reason;
+                    if (snapshot.get(batch[i].path)?.stamp !== result.value) {
+                        throw failure(409, '扫描期间图库发生了变化，上传记录已保留。', 'inventory-changed');
+                    }
+                    verified++;
                 }
-                verified++;
             }
             if (verified !== count) throw failure(409, '扫描期间图库发生了变化，上传记录已保留。', 'inventory-changed');
             database?.storeFingerprints(key, snapshot, true);

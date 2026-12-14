@@ -413,6 +413,7 @@ async function createPost({ state, save }, body, fetchGallery, fetchDiscord, ins
 
     const images = [];
     let bytes = 0;
+    const rawHashes = [];
     const inspected = await inspectImages(references, stripMetadata !== false);
     for (const [index, reference] of references.entries()) {
         const image = await prepareImage(fetchGallery, reference, stripMetadata !== false, inspected?.[index]);
@@ -457,6 +458,16 @@ async function deleteTarget({ state, save }, id) {
     return publicSettings(state);
 }
 
+// Decode at most two originals at once on a phone. Keep attachment order,
+// size checks and receipt processing serial; never issue parallel Discord sends.
+async function* prepareBatch(references, strip, inspected, fetchGallery) {
+    for (let i = 0; i < references.length; i += 2) {
+        const group = references.slice(i, i + 2);
+        const results = await Promise.allSettled(group.map((ref, j) => prepareImage(fetchGallery, ref, strip, inspected?.[i + j])));
+        for (const [j, result] of results.entries()) yield [i + j, group[j], result];
+    }
+}
+
 async function sendImages({ state, save }, body, references, fetchGallery, fetchDiscord, inspectImages) {
     const { targetId, threadId, retryPending, stripMetadata, resendUploaded } = body;
     const target = state.targets.find(item => item.id === targetId && item.threadId === threadId);
@@ -468,12 +479,12 @@ async function sendImages({ state, save }, body, references, fetchGallery, fetch
     const pending = new Map();
     const attachments = [];
     let bytes = 0;
+    const rawHashes = [];
     const inspected = await inspectImages(references, stripMetadata !== false);
-    for (const [index, reference] of references.entries()) {
-        let image;
-        try {
-            image = await prepareImage(fetchGallery, reference, stripMetadata !== false, inspected?.[index]);
-        } catch (error) {
+    for await (const [index, reference, prepared] of prepareBatch(references, stripMetadata !== false, inspected, fetchGallery)) {
+        const image = prepared.value;
+        if (prepared.status === 'rejected') {
+            const error = prepared.reason;
             if (reference?.expectedRawHash !== undefined) {
                 throw new RequestError(409, '星绘原图不可读，已保留待发标记。', 'archive-changed');
             }
@@ -481,6 +492,7 @@ async function sendImages({ state, save }, body, references, fetchGallery, fetch
             results[index] = failedImage(error);
             continue;
         }
+        rawHashes[index] = image.rawHash;
         if (reference.expectedRawHash !== undefined && image.rawHash !== reference.expectedRawHash) {
             throw new RequestError(409, '星绘原图已变化，已保留待发标记。', 'archive-changed');
         }
@@ -544,7 +556,8 @@ async function sendImages({ state, save }, body, references, fetchGallery, fetch
         state.receipts[key] = { messageId, reviewToken };
         for (const rawKey of rawKeys) state.receipts[rawKey] = { messageId, reviewToken: state.receipts[rawKey]?.reviewToken };
         for (const [position, index] of indices.entries()) {
-            results[index] = { status: position === 0 || resendUploaded === true ? 'sent' : 'duplicate', link: messageLink(messageId) };
+            results[index] = { status: position === 0 || resendUploaded === true ? 'sent' : 'duplicate', link: messageLink(messageId),
+                ...(body.scheduled && {confirmedHash:rawHashes[index]}) };
         }
     }
     try {
@@ -618,6 +631,8 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         return networkModes.has(value) ? value : undefined;
     };
     const staleSender = () => new RequestError(409, '发送网络已变更，已停止旧队列。请重新打开图库，在「发送网络」核对当前模式。', 'sync-queue-conflict');
+    const noQueueService = () => new RequestError(503, '未找到 VPS 后台队列接口（/library）。自动标记和发送已停止。请安装配套服务端 2.12.6，重启酒馆，再到「发送网络」核对并保存模式。', 'sync-queue-unavailable');
+    let runtimeWarning = '';
     function guardNetwork(expected = mode) {
         if (mode !== expected || (savedNetwork() ?? mode) !== mode) throw staleSender();
     }
@@ -967,11 +982,16 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             return run();
         }) : run();
     }
+    // Same-tab archive events and user actions share a single FIFO.
+    // Other tabs must still acquire the Web Lock, or fail without writing.
+    let queueTurn = Promise.resolve();
     function withMarkedQueueLock(run) {
-        return locks ? locks.request(markedKey, { ifAvailable: true }, lock => {
+        const next = queueTurn.then(() => locks ? locks.request(markedKey, { ifAvailable: true }, lock => {
             if (!lock) throw new RequestError(409, '另一个标签页正在更新待发队列，请稍后重试。');
             return run();
-        }) : run();
+        }) : run());
+        queueTurn = next.catch(() => {});
+        return next;
     }
     async function sendWithCache(action, destination) {
         const state = read();
@@ -1102,19 +1122,33 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         if (!canRunMarked(update.state.marked)) throw new RequestError(409, '自动发送已交给另一台设备。', 'sync-queue-owner');
     }
 
+    // GET /library and the subscribed snapshot have the same shape. A
+    // complete, newer snapshot can populate the UI; all writes/deletions still
+    // require a fresh request under the account and queue guards.
+    function adoptRuntime(runtime) {
+        if (!runtime || !networkModes.has(runtime.mode) || !Number.isInteger(runtime.queueRevision)
+            || !Array.isArray(runtime.queues) || !Array.isArray(runtime.excluded) || !Array.isArray(runtime.protected)) return false;
+        if (!libraryRuntime || !(runtime.revision < libraryRuntime.revision)) libraryRuntime = runtime;
+        return true;
+    }
+
     async function refreshRuntime() {
         if (!relayRequest) return null;
 
         try {
             const runtime = await relayRequest('/api/plugins/bai-discord/library', { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(10_000) });
-            if (!runtime || !networkModes.has(runtime.mode) || !Number.isInteger(runtime.queueRevision)
-                || !Array.isArray(runtime.queues) || !Array.isArray(runtime.excluded) || !Array.isArray(runtime.protected)) {
-                throw new RequestError(503, '酒馆返回了不完整的后台队列配置。');
+            if (!adoptRuntime(runtime) || runtime.revision < libraryRuntime.revision) {
+                throw new RequestError(503, '酒馆返回了不完整或过期的后台队列配置。');
             }
-            libraryRuntime = runtime;
+            runtimeWarning = '';
         } catch (error) {
-            if (![404, 405].includes(error.status)) throw error;
             libraryRuntime = undefined;
+            if (![404, 405].includes(error.status)) {
+                checkedRuntime = false;
+                runtimeWarning = '未能核对后台队列，已停止本机自动处理。请检查酒馆连接后刷新。';
+                throw error;
+            }
+            runtimeWarning = '';
         }
         checkedRuntime = true;
         return libraryRuntime ?? null;
@@ -1129,7 +1163,9 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         if (!relayRequest) return;
         const runtime = await refreshRuntime();
         guardNetwork(expected);
-        if ((runtime && runtime.mode !== expected) || (!runtime && expected !== 'browser')) throw staleSender();
+        if (!runtime && expected !== 'browser') throw noQueueService();
+        if (runtime && runtime.mode !== expected) throw staleSender();
+        return runtime;
     }
 
     async function ensureRuntime() {
@@ -1172,8 +1208,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             });
     }
 
-    async function changeLibraryQueue(action) {
-        let base = await refreshRuntime();
+    async function changeLibraryQueue(action, base) {
         if (base?.mode !== mode) throw new RequestError(409, '服务端发送方式已变更，请打开「发送网络」核对。');
         const queues = structuredClone(base.queues);
         const excluded = new Set(base.excluded);
@@ -1182,7 +1217,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             if (!route) { base = await saveLibraryRuntime(mode, base, next, excluded, protectedPaths); return; }
             if (mode === 'managed') throw new RequestError(409, '管理员转发不支持自行改投，请联系管理员核对原帖。');
             if (mode !== 'vps' || !base.archiveRoutes) {
-                throw new RequestError(409, '请更新至配套的 2.12.3 服务端并重启，再确认改投。');
+                throw new RequestError(409, '请更新至配套的 2.12.6 服务端并重启，再确认改投。');
             }
             if (route.archive.isCurrent && !route.archive.isCurrent()) throw routeConflict();
             await checkAccount();
@@ -1219,6 +1254,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         }
         const id = result?.id;
         const end = Date.now() + 10 * 60_000;
+        let interval = 16;
         while (true) {
             if (!id || result?.id !== id || result.lane !== lane || receiptLane() !== lane) {
                 throw new RequestError(409, '发送网络或核对任务已变更，请重新清理。');
@@ -1227,9 +1263,14 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             if (result.phase === 'complete') break;
             if (result.phase === 'failed') throw new RequestError(409, result.error || 'VPS 无法核对图库，上传记录已保留。');
             if (Date.now() >= end) throw new RequestError(408, '后台核对尚未结束，请稍后再次打开清理。');
-            await delay(900);
+            // Tiny inventories may already be complete. Ramp to a low fixed
+            // rate for large ones, never pruning on a partial snapshot.
+            await delay(interval);
+            interval = Math.min(900, interval * 4);
             result = await probeRelay('gallery-inventory');
         }
+        await Promise.all([checkAccount(), verifyMarkedNetwork()]);
+        if (receiptLane() !== lane) throw staleSender();
         if (lane !== 'browser') return (await managedRequest('/prune-receipts', { inventoryId: id })).removed;
         if (!Array.isArray(result.hashes) || result.hashes.some(hash => typeof hash !== 'string' || !hashPattern.test(hash))) {
             throw new RequestError(502, '图库校验结果不完整，上传记录已保留。');
@@ -1255,6 +1296,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             persist: action => withMarkedQueueLock(() => exclusive(action)),
         }),
         getAccountId: () => account,
+        assertAccount: checkAccount,
         supportsArchiveChecks: () => mode === 'browser' || (serverRunsMarked() && libraryRuntime.archiveChecks === true),
         async hashArchiveOriginal(image, cancel) {
             const timeout = AbortSignal.timeout(15_000);
@@ -1284,28 +1326,90 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             return files;
         },
         refreshRuntime,
+        adoptRuntime,
         serverRunsMarked,
-        markedRuntimeIssue: () => serverRunsMarked() ? libraryRuntime.status : '',
+        markedRuntimeIssue: () => {
+            if (runtimeWarning) return runtimeWarning;
+            if ((savedNetwork() ?? mode) !== mode) return staleSender().message;
+            if (libraryRuntime && libraryRuntime.mode !== mode) {
+                if (libraryRuntime.mode === 'browser') return '后台还未接管本机队列。核对原设备的规则和回执后，请在「发送网络」重新保存模式。';
+                return staleSender().message;
+            }
+            if (checkedRuntime && !libraryRuntime && mode !== 'browser') return noQueueService().message;
+            return serverRunsMarked() ? libraryRuntime.status : '';
+        },
         readMarkedQueues: () => visibleMarked().queues,
         readMarkedExclusions: () => visibleMarked().excluded,
         readProtectedImages: () => visibleMarked().protectedPaths,
         canRunMarkedQueues: () => serverRunsMarked() || !cloud?.paired() || canRunMarked(read().marked),
         async mayDeleteMarkedImage(src) {
-            if (serverRunsMarked()) await refreshRuntime();
+            const expected = mode;
+            guardNetwork(expected);
+            if (expected !== 'browser') await verifyMarkedNetwork();
             else await checkScheduledOwner();
+            guardNetwork(expected);
             const { excluded, protectedPaths } = visibleMarked();
             return !excluded.has(src) && !protectedPaths.has(src);
         },
         async mayDeleteImage(src) {
-            if (serverRunsMarked()) {
-                const runtime = await refreshRuntime();
-                if (runtime) return !runtime.protected.includes(src);
+            const expected = mode;
+            guardNetwork(expected);
+            // Never fall back to local permissions when the user's queue has
+            // moved to a server, or when the relay no longer exposes /library.
+            if (expected !== 'browser') {
+                await verifyMarkedNetwork();
+                if (!serverRunsMarked()) throw noQueueService();
+                return !libraryRuntime.protected.includes(src);
             }
             if (cloud?.paired()) {
                 const update = await exclusive(syncedState);
+                guardNetwork(expected);
                 return !update.state.deleteProtection?.includes(src);
             }
             return !readMarkedState().protectedPaths.has(src);
+        },
+        async cleanupPermissions(proofs) {
+            const expected = mode;
+            guardNetwork(expected);
+            if (expected !== 'browser') throw staleSender();
+            await Promise.all([checkAccount(), verifyMarkedNetwork()]);
+            await checkScheduledOwner();
+            guardNetwork(expected);
+            const { excluded, protectedPaths, queues } = visibleMarked();
+            const denied = new Set([...excluded, ...protectedPaths]);
+            const state = read();
+            mergeReceipts(state, readReceipts());
+            for (const [src, evidence] of proofs) {
+                for (const { queue, image, ids } of evidence) {
+                    const current = queues.find(item => item.targetId === queue.targetId && item.threadId === queue.threadId);
+                    if (!current?.enabled || !current.cleanup?.some(item => item.src === src
+                        && item.confirmedId === image.confirmedId && item.confirmedHash === image.confirmedHash)
+                        || !ids.every(id => state.receipts[id]?.messageId === image.confirmedId && !state.receipts[id].pending)) {
+                        denied.add(src);
+                        break;
+                    }
+                }
+            }
+            return denied;
+        },
+        async protectedForDelete() {
+            // One freshness barrier per small wave, then issue each approved
+            // Tavern deletion in that same JS turn. Never cache across waves.
+            const expected = mode;
+            guardNetwork(expected);
+            await Promise.all([checkAccount(), verifyMarkedNetwork()]);
+            guardNetwork(expected);
+            if (expected !== 'browser') {
+                if (!serverRunsMarked()) throw noQueueService();
+                return new Set(libraryRuntime.protected);
+            }
+            if (libraryRuntime && libraryRuntime.mode !== 'browser') throw staleSender();
+            if (cloud?.paired()) {
+                const update = await exclusive(syncedState);
+                guardNetwork(expected);
+                return new Set(update.state.deleteProtection ?? []);
+            }
+            return readMarkedState().protectedPaths;
         },
         async takeOverMarkedQueues() {
             requireFeatures();
@@ -1320,8 +1424,8 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             return withMarkedQueueLock(async () => {
                 const expectedNetwork = mode;
                 guardNetwork(expectedNetwork);
-                if (automatic || mode !== 'browser') await verifyMarkedNetwork();
-                if (serverRunsMarked()) return changeLibraryQueue(action);
+                const runtime = automatic || mode !== 'browser' ? await verifyMarkedNetwork() : null;
+                if (serverRunsMarked()) return changeLibraryQueue(action, runtime);
                 if (cloud?.paired()) return syncMarked(action, automatic);
                 let raw = storage.getItem(markedKey);
                 const { queues, excluded, protectedPaths } = readMarkedState(raw);
@@ -1376,7 +1480,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
                 return { targets: [], webhooks: [] };
             }));
         },
-        setNetworkMode: value => withMarkedQueueLock(async () => {
+        setNetworkMode: (value, { confirmActivation } = {}) => withMarkedQueueLock(async () => {
             if (active) throw busy();
             if (!['browser', 'vps', 'managed'].includes(value)) throw new RequestError(400, '请选择发送网络。');
             if (value === 'managed') await managedSettings();
@@ -1389,16 +1493,25 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
 
             await checkAccount();
             const existing = await refreshRuntime();
+            if (!existing && value !== 'browser' && confirmActivation) throw noQueueService();
             if (existing && (value !== 'browser' || existing.mode !== 'browser')) {
                 if (cloud?.paired()) await exclusive(syncedState);
                 const local = readMarkedState();
                 const wasOnServer = existing.mode !== 'browser';
-                const queues = wasOnServer ? existing.queues : local.queues;
+                let queues = wasOnServer ? existing.queues : local.queues;
                 const excluded = wasOnServer ? existing.excluded : [...local.excluded];
                 const protectedPaths = wasOnServer ? existing.protected : [...local.protectedPaths];
                 const config = read();
                 mergeReceipts(config, readReceipts());
                 const transferring = value === 'vps' && existing.mode !== 'vps';
+                if (transferring && !wasOnServer && cloud?.paired() && !canRunMarked(config.marked)) {
+                    throw new RequestError(409, '请在负责队列的原设备上移交给 VPS。', 'sync-queue-owner');
+                }
+                if (transferring && !wasOnServer && confirmActivation && queues.some(queue => queue.enabled)) {
+                    const decision = confirmActivation(queues.filter(queue => queue.enabled), mode === 'vps');
+                    if (!decision) throw new RequestError(409, '已取消移交。本机设置和待发队列未切换。');
+                    if (decision === 'paused') queues = queues.map(queue => ({ ...queue, enabled: false }));
+                }
                 if ((existing.mode === 'managed') !== (value === 'managed')
                     && queues.some(q => q.images.length || q.cleanup?.length)) {
                     throw new RequestError(409, '管理员转发与个人模式的回执独立。请先在原模式核对并处理待发图片和清理任务，未切换发送网络。');
@@ -1406,7 +1519,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
                 if (value !== 'browser' && existing.mode !== value && !existing.archiveRoutes
                     && (queues.some(q => q.images.some(i => i.archiveMark || i.archiveConstraint))
                         || config.targets.some(t => !t.webhookId || t.roleNames?.length > 100))) {
-                    throw new RequestError(409, '请先升级配套的 2.12.3 服务端并重启，旧版可能丢失原帖或原图约束。');
+                    throw new RequestError(409, '请先升级配套的 2.12.6 服务端并重启，旧版可能丢失原帖或原图约束。');
                 }
                 const entries = transferring ? Object.entries(config.receipts) : [];
                 if (entries.length > 25_000 || (entries.length > 2500 && !existing.archiveRoutes)) {
@@ -1615,7 +1728,10 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
                         continue;
                     }
                     const ids = imageReceiptIds(target.threadId, result);
-                    if (ids.some(id => receipts[id]?.pending)) {
+                    if (image.confirmedHash && (image.confirmedHash !== result.rawHash || !image.confirmedId
+                        || !ids.some(id => receipts[id]?.messageId === image.confirmedId))) {
+                        unverified.add(image.src);
+                    } else if (ids.some(id => receipts[id]?.pending)) {
                         pending.add(image.src);
                         unverified.add(image.src);
                     } else if (ids.some(id => isRecordedUpload(receipts[id]))) {

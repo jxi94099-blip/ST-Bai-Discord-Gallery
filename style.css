@@ -455,11 +455,20 @@
     .bd-head-actions .bd-icon { width: 44px; height: 44px; }
     .bd-workspace { overflow: auto; display: block; }
     .bd-gallery, .bd-delivery { padding: 14px 13px; }
-    .bd-gallery { min-height: 0; max-height: 40dvh; }
+    /* Leave room for the first row, not just the filter toolbar.
+       The workspace itself scrolls to reach delivery on shorter displays. */
+    .bd-gallery { min-height: 0; max-height: clamp(455px, 61dvh, 640px); }
+    .bd-gallery .bd-section-top { gap: 6px; align-items: flex-start; flex-wrap: wrap; }
+    .bd-gallery .bd-section-top > :first-child { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; }
+    .bd-gallery .bd-section-top p { margin-top: 0; }
+    .bd-gallery .bd-bulk-actions { justify-content: flex-start; gap: 6px; }
     .bd-delivery { border-inline-start: 0; border-top: 1px solid var(--bd-line); overflow: visible; }
     .bd-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 119px), 1fr)); gap: 9px; }
-    .bd-filters { margin-block: 11px; }
+    .bd-filters { margin-block: 11px; gap: 8px; }
     .bd-modal { padding: 16px; }
+    .bd [data-ref='markedRules'] li { flex-direction: column; align-items: stretch; gap: 0; }
+    .bd-marked-rule-controls { justify-content: flex-start; max-width: 100%; }
+    .bd-marked-rule-controls label { flex: 1 1 100%; }
     .bd-preview { padding: 12px 8px; }
     .bd-preview img { max-height: calc(100dvh - 216px); }
 }

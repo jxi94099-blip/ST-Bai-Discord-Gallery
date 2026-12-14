@@ -61,8 +61,8 @@ export function matchingFolder(folders, characterName, source = 'bai') {
 export function matchingTarget(targets, folder, source = isBaiFolder(folder) ? 'bai' : 'starmap', role) {
     if (!folder && !role) return null;
     const name = role || roleName(folder, source);
-    const explicit = explicitRoleTarget(targets, name);
-    if (explicit) return explicit;
+    const explicit = targets.filter(target => Array.isArray(target.roleNames) && target.roleNames.includes(name));
+    if (explicit.length) return explicit.length === 1 ? explicit[0] : null;
     const bound = targets.filter(target => folder && target.folder === folder);
     if (bound.length) return bound.length === 1 ? bound[0] : null;
     const relatedFolders = source === 'bai' ? [name] : [folderPrefix + name, name];
@@ -79,4 +79,14 @@ export function attachedRole(images) {
     const name = imageRole(first);
     if (!images.every(image => imageRole(image) === name)) return '';
     return name.length <= 100 ? name : '';
+}
+
+// Scope the cache to one operation so edits to a destination take effect immediately.
+export function batchMatcher(targets) {
+    const matches = new Map();
+    return image => {
+        const key = JSON.stringify([image.folder, image.source, image.role]);
+        if (!matches.has(key)) matches.set(key, matchingTarget(targets, image.folder, image.source, image.role));
+        return matches.get(key);
+    };
 }

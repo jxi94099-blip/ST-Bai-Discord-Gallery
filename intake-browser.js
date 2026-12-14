@@ -5,7 +5,7 @@ import { imageHash, maxImageBytes, signatureMatches } from './browser-delivery.j
 const api = '/api/plugins/bai-discord/library';
 const extensions = [['png', 'image/png'], ['jpg', 'image/jpeg'], ['webp', 'image/webp'], ['gif', 'image/gif']];
 
-export function createIntake({ request, account, onChange, onError, origin = location.origin }) {
+export function createIntake({ request, account, onChange, onError, authorizeRetry, origin = location.origin }) {
     const key = 'bai-discord/intake/' + account;
     const local = () => {
         try { const value = JSON.parse(localStorage.getItem(key) ?? '[]'); return Array.isArray(value) ? value : []; }
@@ -15,10 +15,25 @@ export function createIntake({ request, account, onChange, onError, origin = loc
     const call = (suffix, data) => request(api + suffix, {
         method: data === undefined ? 'GET' : 'POST', data, redirect: 'error', signal: AbortSignal.timeout(12_000),
     });
+    // The worker can briefly own the profile while a user edits a folder.
+    // This helper is ONLY for inventory metadata: retry an explicit rejection
+    // before execution, never ambiguous failures or delivery requests.
+    async function editInventory(path, data) {
+        const waits = [70, 170, 390, 800];
+        for (let i = 0; ; i++) {
+            try { return await call(path, data); }
+            catch (error) {
+                if (error.status !== 409 || error.code !== 'relay-not-sent' || i === waits.length) throw error;
+                await new Promise(resolve => setTimeout(resolve, waits[i]));
+                await authorizeRetry?.();
+            }
+        }
+    }
     let server = null;
     let events;
     let lastRevision;
     let reading;
+    let changedWhileReading = false;
     let serial = Promise.resolve();
     let reportedArchive;
     let requestedArchive;
@@ -30,7 +45,7 @@ export function createIntake({ request, account, onChange, onError, origin = loc
     };
     const images = () => mergeImages(server?.images ?? [], local()).images.filter(image => !isStarMapSource(image.source));
     const state = () => ({ available: Boolean(server), images: images(), folders: server?.folders ?? [], status: server?.status ?? '' });
-    const publish = () => onChange?.(state());
+    const publish = () => onChange?.({ ...state(), queueRevision: server?.queueRevision ?? server?.revision }, server);
 
     async function read({ reconnect = false } = {}) {
         if (reading) return reading;
@@ -43,7 +58,8 @@ export function createIntake({ request, account, onChange, onError, origin = loc
                     events.addEventListener('library', event => {
                         if (event.data !== 'ready' && event.data === lastRevision) return;
                         lastRevision = event.data;
-                        void read().catch(onError);
+                        if (reading) changedWhileReading = true;
+                        else void read().catch(onError);
                     });
                 }
             } catch (error) {
@@ -56,7 +72,14 @@ export function createIntake({ request, account, onChange, onError, origin = loc
             }
             publish();
             return state();
-        })().finally(() => { reading = undefined; });
+        })().finally(() => {
+            reading = undefined;
+            // A newer SSE revision arriving during this GET must not be lost.
+            if (changedWhileReading) {
+                changedWhileReading = false;
+                if (server && Number(lastRevision) !== server.revision) void read().catch(onError);
+            }
+        });
         return reading;
     }
 
@@ -97,7 +120,7 @@ export function createIntake({ request, account, onChange, onError, origin = loc
             keep(local().filter(image => !selected.has(image.src)));
             if (server) {
                 for (let offset = 0; offset < paths.length; offset += 1000) {
-                    const result = await call('/remove-missing', { paths: paths.slice(offset, offset + 1000) });
+                    const result = await editInventory('/remove-missing', { paths: paths.slice(offset, offset + 1000) });
                     if (result.revision >= server.revision) server = result;
                 }
             }
@@ -127,7 +150,11 @@ export function createIntake({ request, account, onChange, onError, origin = loc
                     await new Promise(resolve => setTimeout(resolve, delays[attempt]));
                     continue;
                 }
-                if (!server || result.revision >= server.revision) server = result;
+                if (!server || result.revision >= server.revision) {
+                    const changed = server?.queueRevision !== result.queueRevision;
+                    server = result;
+                    if (changed && server.mode !== 'browser') publish();
+                }
                 // StarMap can signal completion just before the file is readable.
                 // A successful request does not mean all paths were accepted.
                 const paths = new Set(result.images.filter(image => image.source === 'starmap' && image.chatId === chatId)
@@ -176,7 +203,7 @@ export function createIntake({ request, account, onChange, onError, origin = loc
         return locked(async () => {
             const entry = normalizedFolder(input);
             if (!entry) throw new Error('请填写有效的原图目录和插件来源名。');
-            const result = await call('/folder', { action, folder: entry });
+            const result = await editInventory('/folder', { action, folder: entry });
             if (!server || result.revision >= server.revision) server = result;
             publish();
             return state();

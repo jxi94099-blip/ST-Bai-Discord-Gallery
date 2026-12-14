@@ -62,10 +62,12 @@ export function normalizeGenerated(detail, origin) {
 export function normalizedFolder(input) {
     const source = normalizeSource(input?.source, input?.sourceLabel);
     const folder = typeof input?.folder === 'string' ? input.folder.trim() : '';
-    if (!source || (isStarMapSource(source.id) || ['bai', 'manual'].includes(source.id)) || !folder || folder.split('/').length > 8
+    if (!source || isStarMapSource(source.id) || source.id === 'manual'
+        || (source.id === 'bai' && !/^柏宝绘_[^/]+$/.test(folder)) || !folder || folder.split('/').length > 8
         || !folder.split('/').every(safePart) || folder.split('/').includes('柏宝绘_画师串')) return null;
+    const fallbackRole = source.id === 'bai' ? folder.slice('柏宝绘_'.length) : folder.split('/').at(-1);
     return { folder, source: source.id, sourceLabel: source.label,
-        role: (typeof input.role === 'string' && input.role.trim().slice(0, 255)) || folder.split('/').at(-1) };
+        role: (typeof input.role === 'string' && input.role.trim().slice(0, 255)) || fallbackRole };
 }
 
 export function mergeImages(current, incoming) {
