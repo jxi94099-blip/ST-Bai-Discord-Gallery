@@ -8,7 +8,7 @@ import { changedArchiveRoutes, visibleRouteChanges, routeConsent, archiveEligibl
 import { isSameStarMapChat, isStarPortNotice, starMapImageEvent, starMapChatIdentity, starMapReadNotice, starmapChatGallery } from './starmap-gallery.js';
 import { openQQSharePage } from './qq-share-bridge.js';
 import { imageSourceLabel, installedImageSourceOptions } from './image-sources.js';
-import { addMarks, cancelDisabledCleanup, clearMarks, clearsReceiptAfterDelete, collectTrackedMarks, excludeMarkedImage, forgetCleanup, groupMarkedDestinations, markedDestination, markedDispatches, marksFor, pinMarkedRoutes, planMarkedBatch, readyForCleanup, rememberSentForCleanup, removeTrackedRule, roleDistributionTarget, trackRole } from './marked-queues.js';
+import { addMarks, cancelDisabledCleanup, clearMarks, clearsReceiptAfterDelete, collectTrackedMarks, excludeMarkedImage, forgetCleanup, groupMarkedDestinations, markedDestination, markedDispatches, marksFor, pinMarkedRoutes, planMarkedBatch, cleanupLookup, rememberSentForCleanup, removeTrackedRule, roleDistributionTarget, trackRole } from './marked-queues.js';
 
 const legacyApi = '/api/plugins/bai-discord';
 const pageSize = 36;
@@ -27,22 +27,155 @@ function currentChatRole() {
     return name ?? context.characters?.[context.characterId]?.name ?? '';
 }
 
-async function request(path, { method = 'GET', data, signal, redirect = 'follow', syncAccount } = {}) {
+async function request(path, { method = 'GET', data, signal, redirect = 'follow', syncAccount, verifiedCleanup } = {}) {
     const headers = new Headers(globalThis.SillyTavern.getContext().getRequestHeaders());
     if (syncAccount) headers.set('X-Bai-Sync-Account', encodeURIComponent(syncAccount));
-    const response = await fetch(path, {
-        method,
-        headers,
-        credentials: 'same-origin',
-        cache: 'no-store',
-        redirect,
-        body: data === undefined ? undefined : JSON.stringify(data),
-        signal: signal ?? AbortSignal.timeout(65_000),
-    });
-    const body = await response.json().catch(() => null);
-    if (response.ok && body !== null) return body;
-    const message = body?.error ?? `酒馆请求失败（HTTP ${response.status}）。`;
-    throw Object.assign(new Error(message), { code: body?.code, status: response.status });
+    const endpoint = path.split('?')[0];
+    if (verifiedCleanup && endpoint === legacyApi + '/relay/gallery-hashes') headers.set('X-Bai-Auto-Cleanup', '1');
+    const readOnly = method === 'GET' && (endpoint === '/api/users/me' || endpoint === legacyApi + '/library');
+    const route = /^\/api\/(?:images\/(?:delete|list)|users\/me|plugins\/bai-discord\/(?:library(?:\/[a-z-]+)?|relay\/[a-z-]+|(?:personal|managed)\/[a-z-]+))$/.test(endpoint)
+        ? method + ' ' + endpoint : '酒馆';
+    for (let attempt = 0; ; attempt++) {
+        const deadline = AbortSignal.timeout(readOnly ? 6_000 : 65_000);
+        const active = signal && AbortSignal.any ? AbortSignal.any([signal, deadline]) : signal ?? deadline;
+        let response, body;
+        try {
+            response = await fetch(path, {
+                method, headers, credentials: 'same-origin', cache: 'no-store', redirect,
+                body: data === undefined ? undefined : JSON.stringify(data), signal: active,
+            });
+            if (!response.redirected) body = await response.json().catch(() => null);
+        } catch (error) {
+            if (signal?.aborted) throw error;
+            if (readOnly && !attempt) continue;
+            if (!readOnly) throw error;
+            throw new Error(route + ' 连接超时或中断，请检查酒馆登录和代理。');
+        }
+        const checked = readOnly || endpoint === legacyApi + '/library/remove-missing' || endpoint === '/api/images/list'
+            || /^\/api\/plugins\/bai-discord\/(?:relay\/gallery-(?:hashes|inventory)|(?:personal|managed)\/prune(?:-selected)?-receipts)$/.test(endpoint);
+        const rejected = checked && body && (body.ok === false || body.success === false || body.error);
+        if (response.ok && body != null && !rejected) {
+            if (endpoint === '/api/users/me' && !(typeof body.handle === 'string' && body.handle)
+                || endpoint === legacyApi + '/library' && !Array.isArray(body.images)
+                || endpoint === legacyApi + '/library/remove-missing' && (!Array.isArray(body.images) || !Number.isFinite(body.revision))) {
+                body = null;
+            } else return body;
+        }
+        if (readOnly && !attempt && response.ok && !response.redirected && !rejected && !signal?.aborted) continue;
+        const message = response.ok ? route + '（HTTP ' + response.status + '）' + (rejected
+            ? '接口拒绝操作。' : '没有返回有效数据，请确认酒馆登录、代理和已加载的服务端版本。')
+            : body?.error ?? route + ' 请求失败（HTTP ' + response.status + '）。';
+        throw Object.assign(new Error(message), { code: body?.code, status: response.status });
+    }
+}
+
+// Luker and SillyTavern use Express sendStatus(200) ("OK") for this
+// endpoint, not a JSON body. Don't treat HTML from a proxy or a dropped
+// response as permission to retire a local row. Reconcile the filesystem
+// before broadcasting the same event as chats.js.
+async function removeGalleryWave(images, checkAccount, canRemove = () => true) {
+    const context = globalThis.SillyTavern.getContext();
+    const attempted = images.filter(canRemove);
+    const paths = new Map();
+    const confirmed = [];
+    const issues = [];
+    const verify = new Map();
+    const accepted = await Promise.allSettled(attempted.map(async image => {
+        const path = galleryImagePath(image.folder, image.fileName, false);
+        paths.set(image.src, path);
+        const signal = AbortSignal.timeout(12_000);
+        const response = await fetch('/api/images/delete', {
+            method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+            headers: context.getRequestHeaders(), body: JSON.stringify({ path }), signal,
+        });
+        const type = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+        const reply = (await response.text()).trim();
+        let ok = type === 'text/plain' && reply === 'OK';
+        if (type === 'application/json') {
+            let data;
+            try { data = JSON.parse(reply); } catch { /* malformed: never an acknowledgement */ }
+            ok = Boolean(data && (data.ok === true || data.success === true)
+                && data.success !== false && data.ok !== false && !data.error && !data.errors);
+        }
+        const empty = !reply && (response.status === 204 || response.status === 200)
+            && (!type || type === 'text/plain' || type === 'application/json');
+        if (empty && !response.redirected) {
+            // A 2xx without a payload is not proof. Require both a fresh 404
+            // on this exact path and a complete list below before accepting.
+            if (!image.folder || image.folder.includes('/')) throw new Error('删除结果待确认，请刷新核对。');
+            const head = await fetch(galleryImagePath(image.folder, image.fileName), {
+                method: 'HEAD', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
+                signal: AbortSignal.timeout(7_000),
+            });
+            if (!head.redirected && head.status === 404) return image;
+        }
+        if (response.status !== 200 || response.redirected || !ok) {
+            throw new Error('原图删除接口 /api/images/delete 未返回预期的 OK（HTTP ' + response.status + '），请刷新核对，未清理记录。');
+        }
+        return image;
+    }));
+    for (const result of accepted) {
+        if (result.status === 'rejected') {
+            issues.push(niceError(result.reason));
+            continue;
+        }
+        const image = result.value;
+        if (!verify.has(image.folder)) verify.set(image.folder, []);
+        verify.get(image.folder).push(image);
+    }
+    if (verify.size) {
+        const account = Promise.resolve().then(checkAccount).then(() => null, error => error);
+        const removed = await Promise.allSettled([...verify].map(async ([folder, group]) => {
+            // Nested folders aren't supported by the host's list endpoint
+            // (it sanitises '/'). Never infer their absence from that list.
+            if (!folder || folder.includes('/')) {
+                const checks = await Promise.allSettled(group.map(async image => {
+                    const result = await fetch(galleryImagePath(image.folder, image.fileName), {
+                        method: 'HEAD', cache: 'no-store', credentials: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(7_000),
+                    });
+                    return result.status === 404 && !result.redirected;
+                }));
+                return group.filter((image, i) => checks[i].value === true);
+            }
+            const list = await request('/api/images/list', {
+                method: 'POST', data: { folder }, redirect: 'error', signal: AbortSignal.timeout(7_000),
+            });
+            if (!Array.isArray(list) || !list.every(name => typeof name === 'string')) {
+                throw new Error('删除后无法核对酒馆原图目录，未清理记录。');
+            }
+            const present = new Set(list);
+            return group.filter(image => !present.has(image.fileName));
+        }));
+        try {
+            const changed = await account;
+            if (changed) throw changed;
+            for (const batch of removed) {
+                if (batch.status === 'rejected') issues.push(niceError(batch.reason));
+                else confirmed.push(...batch.value);
+            }
+        } catch (error) { issues.push(niceError(error)); }
+    }
+    const event = context.eventTypes?.MEDIA_ATTACHMENT_DELETED ?? context.event_types?.MEDIA_ATTACHMENT_DELETED;
+    if (event && context.eventSource?.emit) for (const image of confirmed) {
+        // A listener belonging to another extension cannot turn a verified
+        // removal into a failure or keep a queue lock indefinitely.
+        void Promise.resolve().then(() => context.eventSource.emit(event, paths.get(image.src))).catch(() => {});
+    }
+    const unknown = attempted.length - confirmed.length;
+    return { confirmed, unknown, skipped: images.length - attempted.length, issue: issues[0]
+        || (unknown ? '删除后原图仍在或无法核实，已保留上传记录。' : '') };
+}
+
+async function originalProofs(images, delivery) {
+    if (delivery.getNetworkMode() !== 'browser') return delivery.originalHashes(images);
+    const hashes = new Map();
+    for (let i = 0; i < images.length; i += 4) {
+        await Promise.all(images.slice(i, i + 4).map(async image => {
+            try { hashes.set(image.src, await delivery.hashArchiveOriginal(image)); }
+            catch { /* A file we cannot identify is not a deletion candidate. */ }
+        }));
+    }
+    return hashes;
 }
 
 // Keep destinations from a previously configured 1.x installation available after updating.
@@ -508,6 +641,29 @@ export async function mount() {
     let browseBai;
     let browseArchive;
     let publishedImages = [];
+    // Source plugins may retain deleted URLs. A current directory listing
+    // or a fresh image response can admit a reused path for display again;
+    // neither path is a new send instruction.
+    const removedGallery = new Set();
+    let serverRemovals = new Set();
+    let checkingRestored = false;
+    async function checkRestored(paths) {
+        if (checkingRestored || !paths.length) return;
+        checkingRestored = true;
+        try {
+            for (let i = 0; i < paths.length; i += 3) {
+                const batch = paths.slice(i, i + 3);
+                await Promise.allSettled(batch.map(async src => {
+                    if (!removedGallery.has(src) || !src.startsWith('/user/images/')) return;
+                    const response = await fetch(src, {method:'HEAD', cache:'no-store', credentials:'same-origin',
+                        redirect:'error', signal:AbortSignal.timeout(4_000)});
+                    if (response.status === 200 && !response.redirected && response.headers.get('content-type')?.startsWith('image/')) {
+                        removedGallery.delete(src);
+                    }
+                }));
+            }
+        } finally { checkingRestored = false; }
+    }
     let peekingArchive = false;
     let liveWarning = '';
     let displayDirectoryError = '';
@@ -549,6 +705,9 @@ export async function mount() {
                     if (selected.source === 'bai' && changes.has(selected.folder) && !listed.has(src)) state.selected.delete(src);
                 }
             }
+            if (removedGallery.size) for (const group of changes.values()) {
+                for (const image of group) removedGallery.delete(image.src);
+            }
             browseBai = rows;
             redrawIntake(true);
         },
@@ -567,7 +726,8 @@ export async function mount() {
         let status;
         try {
             const read = starmapChatGallery({ context, onRead: result => { status = result; } })
-                .then(pictures => ({ pictures, status }));
+                .then(pictures => ({ pictures: removedGallery.size
+                    ? pictures.filter(row => !removedGallery.has(row.src)) : pictures, status }));
             const timeout = new Promise(resolve => {
                 timer = setTimeout(() => resolve({ pictures:[], status:{ available:false, timedOut:true } }), 3_500);
             });
@@ -618,7 +778,15 @@ export async function mount() {
         watcher.stop();
     }
     function forgetRemoved(paths) {
+        if (!paths.size) return;
         stopBrowsing();
+        for (const src of paths) {
+            removedGallery.add(src);
+            state.selected.delete(src);
+            galleryPaths.delete(src);
+        }
+        while (removedGallery.size > 1024) removedGallery.delete(removedGallery.values().next().value);
+        if (main.open) watcher.resume();
         browseBai = browseBai?.filter(image => !paths.has(image.src));
         browseArchive = browseArchive?.filter(image => !paths.has(image.src));
         legacyImages = legacyImages.filter(image => !paths.has(image.src));
@@ -627,6 +795,7 @@ export async function mount() {
     function applyBaiScan(scan) {
         const { images, failed, unavailable } = scan;
         watcher.reset(scan);
+        if (removedGallery.size) for (const image of images) removedGallery.delete(image.src);
         markFolders = scan.folders;
         liveFailed.clear();
         for (const folder of unavailable) liveFailed.add(folder);
@@ -671,8 +840,10 @@ export async function mount() {
 
     function updateSourceOptions(promote = false) {
         const library = intake?.state();
-        const published = publishedImages = library?.images ?? [];
+        const published = publishedImages = removedGallery.size
+            ? (library?.images ?? []).filter(image => !removedGallery.has(image.src)) : library?.images ?? [];
         state.images = mergedImages(browseBai ?? legacyImages, browseArchive ?? archiveImages);
+        if (removedGallery.size) state.images = state.images.filter(image => !removedGallery.has(image.src));
         if (promote) {
             const added = [];
             for (const image of state.images) {
@@ -718,6 +889,12 @@ export async function mount() {
                 onChange: ({ available, queueRevision }, runtime) => {
                     const receiptsChanged = queueRevision !== badgeQueueRevision;
                     badgeQueueRevision = queueRevision;
+                    if (Array.isArray(runtime?.recentlyRemoved)) {
+                        const fresh = new Set(runtime.recentlyRemoved.filter(path => typeof path === 'string'
+                            && path.startsWith('/user/images/') && !serverRemovals.has(path)));
+                        serverRemovals = new Set(runtime.recentlyRemoved);
+                        if (fresh.size) forgetRemoved(fresh);
+                    }
                     redrawIntake();
                     // A VPS receipt can arrive without an image/target change.
                     if (receiptsChanged && main.open && !document.hidden) refreshPendingBadges(true);
@@ -1350,6 +1527,9 @@ export async function mount() {
     async function pruneReceipts() {
         if (!delivery || state.loading || state.checking || state.sending || state.queueBusy || state.pruning) return;
         state.pruning = true;
+        if (refs.notice.textContent.includes('图库索引待更新') || refs.notice.textContent.includes('上传记录待核对')) {
+            showMessage(refs.notice);
+        }
         renderSelection();
         showMessage(refs.galleryNotice, '正在后台核对图库，可以继续选图和发送。');
         let skipped = 0;
@@ -1367,7 +1547,7 @@ export async function mount() {
             const message = removed ? '已清理 ' + removed + ' 条已删图的上传记录。' : '没有需要清理的上传记录。';
             showMessage(refs.galleryNotice, message + detail, 'success');
         } catch (error) {
-            showMessage(refs.galleryNotice, niceError(error), 'warning');
+            showMessage(refs.galleryNotice, '清理上传记录未能确认，请重试核对，不要重新发送：' + niceError(error), 'warning');
         } finally {
             state.pruning = false;
             renderSelection();
@@ -1392,6 +1572,19 @@ export async function mount() {
         const outsideFilter = selectedOnly ? images.filter(image => !visiblePaths.has(image.src)).length : 0;
         let unchecked = 0;
         let receipts;
+        let originals;
+        if (!onlyUploaded && images.length) {
+            setGalleryChecking('正在核对原图…');
+            try {
+                await delivery.assertAccount();
+                originals = await originalProofs(images, delivery);
+                unchecked = images.length - originals.size;
+                images = images.filter(image => originals.has(image.src));
+            } catch (error) {
+                showMessage(refs.notice, niceError(error), 'warning');
+                return;
+            } finally { setGalleryChecking(); }
+        }
         if (onlyUploaded) {
             if (!delivery || !refs.targets.value) return showMessage(refs.notice, '先选目标帖子，再核对哪些图片已上传。', 'warning');
             setGalleryChecking(`正在核对 ${images.length} 张图的发送记录…`);
@@ -1420,7 +1613,7 @@ export async function mount() {
         refs.deleteTitle.textContent = selectedOnly ? '删除已选图片' : onlyUploaded ? '删除已上传图片' : '删除全部图片';
         refs.deleteSummary.textContent = `${scope}，共 ${images.length} 张。${outsideFilter ? `其中 ${outsideFilter} 张不在当前筛选结果里。` : ''}${unchecked ? `另有 ${unchecked} 张记录无法核对，会保留。` : ''}${protectedCount ? `已跳过 ${protectedCount} 张受保护的图。` : ''}`;
         refs.deleteButton.textContent = `删除 ${images.length} 张原图`;
-        state.deleteDraft = { images, items, receipts, mode: delivery.getNetworkMode() };
+        state.deleteDraft = { images, items, receipts, originals, mode: delivery.getNetworkMode() };
         dialogs['delete-images'].returnValue = '';
         dialogs['delete-images'].showModal();
     }
@@ -1430,12 +1623,12 @@ export async function mount() {
         setGalleryChecking('正在处理删除请求…');
         let removed = 0;
         let failed = 0;
+        let unresolved = 0;
         let skipped = 0;
         let protectedCount = 0;
         let issue = '';
         const deletedPaths = new Set();
         try {
-            const { deleteMediaFromServer } = await import('/scripts/chats.js');
             const { images } = draft;
             const byPath = new Map(draft.items.map(item => [item.image.src, item]));
             // Work in waves, not one long 40+ image chain. A permission error
@@ -1444,29 +1637,27 @@ export async function mount() {
                 const group = images.slice(first, first + 4);
                 showMessage(refs.notice, '正在删除原图 · 已处理 ' + first + ' / ' + images.length);
                 const proof = byPath.size ? await delivery.findUploaded(group.map(image => byPath.get(image.src)), true) : null;
+                const originals = !proof ? await originalProofs(group, delivery) : null;
                 const protectedNow = await delivery.protectedForDelete();
                 if (delivery.getNetworkMode() !== draft.mode) throw new Error('发送网络已变更，其余原图已保留。');
-                const jobs = group.map(async image => {
-                    const src = image.src;
-                    if (protectedNow.has(src)) { protectedCount++; return; }
-                    if (proof) {
-                        const previous = draft.receipts.get(src);
-                        const current = proof.receiptKeys.get(src);
-                        const thread = byPath.get(src)?.target?.threadId;
-                        if (proof.unverified.has(src) || !proof.uploaded.has(src) || !previous?.length
-                            || !current?.some(id => id.startsWith(thread + ':') && previous.includes(id))) {
-                            skipped++;
-                            return;
-                        }
-                    }
-                    const path = galleryImagePath(image.folder, image.fileName, false);
-                    if (!await deleteMediaFromServer(path, true)) { failed++; return; }
+                const candidates = group.filter(({src}) => {
+                    if (protectedNow.has(src)) { protectedCount++; return false; }
+                    if (!proof) return originals.has(src) && originals.get(src) === draft.originals.get(src);
+                    const previous = draft.receipts.get(src);
+                    const current = proof.receiptKeys.get(src);
+                    const thread = byPath.get(src)?.target?.threadId;
+                    return !proof.unverified.has(src) && proof.uploaded.has(src) && previous?.length
+                        && current?.some(id => id.startsWith(thread + ':') && previous.includes(id));
+                });
+                skipped += group.filter(image => !protectedNow.has(image.src)).length - candidates.length;
+                const result = await removeGalleryWave(candidates, delivery.assertAccount);
+                unresolved += result.unknown;
+                for (const {src} of result.confirmed) {
                     removed++;
                     deletedPaths.add(src);
                     state.selected.delete(src);
-                });
-                const failures = (await Promise.allSettled(jobs)).filter(job => job.status === 'rejected');
-                if (failures.length) { failed += failures.length; throw failures[0].reason; }
+                }
+                if (result.issue) { issue = result.issue; break; }
             }
         } catch (error) {
             issue = niceError(error);
@@ -1484,8 +1675,9 @@ export async function mount() {
                 renderSelection();
             };
             showRemaining();
+            try { await intake?.removeMissing([...deletedPaths]); }
+            catch (error) { issue ||= '原图已删除，图库索引待更新：' + niceError(error); }
             try {
-                await intake?.removeMissing([...deletedPaths]);
                 await delivery.withMarkedQueues(async (queues, save, excluded) => {
                     let changed = false;
                     for (const queue of queues) {
@@ -1502,10 +1694,10 @@ export async function mount() {
             finally { if (state.images.some(image => deletedPaths.has(image.src))) showRemaining(); }
         }
         setGalleryChecking();
-        const untouched = draft.images.length - removed - failed - skipped - protectedCount;
-        const summary = [`已删除 ${removed} 张原图`, failed && `${failed} 张删除失败`, untouched > 0 && `${untouched} 张尚未尝试，已保留`, skipped && `${skipped} 张复核未通过，已保留`,
+        const untouched = draft.images.length - removed - failed - unresolved - skipped - protectedCount;
+        const summary = [`已删除 ${removed} 张原图`, failed && `${failed} 张删除失败`, unresolved && unresolved + ' 张删除结果待确认，先刷新核对，未清理记录', untouched > 0 && `${untouched} 张尚未尝试，已保留`, skipped && `${skipped} 张复核未通过，已保留`,
             protectedCount && `跳过 ${protectedCount} 张受保护的图`, issue].filter(Boolean).join(' · ');
-        showMessage(refs.notice, summary, failed || skipped || protectedCount || issue ? 'warning' : 'success');
+        showMessage(refs.notice, summary, failed || unresolved || skipped || protectedCount || issue ? 'warning' : 'success');
     }
 
     function openPreview(image) {
@@ -1625,6 +1817,7 @@ export async function mount() {
             if (openRole === lastOpenRole && filterRevision > 0) followChat = false;
             lastOpenRole = openRole;
         }
+        if (forceScan && removedGallery.size) void checkRestored([...removedGallery]);
         const initialChoice = filterRevision;
         const initialRole = refs.folders.value;
         const preferredRole = followChat ? currentChatRole() : initialRole;
@@ -3057,16 +3250,25 @@ export async function mount() {
         }
     }
 
-    async function completeMarkedCleanup(active, queues, save, interrupted, currentStarMap) {
+    async function completeMarkedCleanup(active, queues, save, interrupted, currentStarMap, allTargets) {
         const removed = new Set();
         const plans = new Map();
         const ledger = delivery.getNetworkMode() === 'managed' ? 'managed' : 'personal';
         let issue = '';
-        let deleteMediaFromServer;
+        const eligibleCleanup = cleanupLookup(queues);
+        const countByPath = new Map();
+        for (const queue of queues) for (const image of queue.cleanup ?? []) {
+            countByPath.set(image.src, (countByPath.get(image.src) ?? 0) + 1);
+        }
         for (const { target, queue } of active) {
             if (interrupted()) break;
-            for (const image of readyForCleanup(queue, queues, target)) {
+            for (const image of eligibleCleanup(queue, target)) {
                 if (!inCurrentArchive(image, currentStarMap)) continue;
+                if (image.confirmedOwner !== delivery.getAccountId() || image.confirmedMode !== 'browser'
+                    || image.confirmedThread !== target.threadId || image.confirmedTarget !== target.id) {
+                    issue ||= '旧版或变更的清理项缺少本次发送凭证，已保留原图。';
+                    continue;
+                }
                 if (!plans.has(image.src)) plans.set(image.src, []);
                 plans.get(image.src).push({ image, target, queue });
             }
@@ -3074,12 +3276,11 @@ export async function mount() {
         // Check each file against the exact original used by its confirmed
         // send, not merely another "uploaded" file at this path. A fresh
         // check is required for every wave and for every target of a file.
-        const groups = [...plans.values()];
+        const groups = [...plans.values()].filter(entries => countByPath.get(entries[0].image.src) === entries.length);
         const width = delivery.isSyncPaired() ? 1 : 4;
         for (let first = 0; first < groups.length && !interrupted(); first += width) {
             const wave = groups.slice(first, first + width);
             try {
-                deleteMediaFromServer ??= (await import('/scripts/chats.js')).deleteMediaFromServer;
                 const byTarget = new Map();
                 const skip = new Set();
                 const proofs = new Map();
@@ -3114,35 +3315,43 @@ export async function mount() {
                 if (interrupted()) break;
                 const denied = await delivery.cleanupPermissions(proofs);
                 if (interrupted()) break;
-                const completed = new Set();
-                const jobs = wave.map(async entries => {
-                    const { image } = entries[0];
-                    if (skip.has(image.src) || denied.has(image.src) || interrupted()
-                        || (image.archiveMark && !currentStarMap.isCurrent())) return;
-                    const path = galleryImagePath(image.folder, image.fileName, false);
-                    if (!await deleteMediaFromServer(path, true)) throw new Error('已发送到 Discord，删除原图失败。请核对图库后恢复队列。');
-                    completed.add(image.src);
-                    removed.add(image.src);
-                });
-                const failure = (await Promise.allSettled(jobs)).find(item => item.status === 'rejected');
+                const result = await removeGalleryWave(wave.map(entries => entries[0].image),
+                    delivery.assertAccount, image => !skip.has(image.src) && !denied.has(image.src)
+                        && !interrupted() && (!image.archiveMark || currentStarMap.isCurrent()));
+                const completed = new Set(result.confirmed.map(image => image.src));
+                for (const src of completed) removed.add(src);
                 if (completed.size) {
                     // The cleanup intent and removed image leave the durable
                     // queue together. A failed/skipped file never enters it.
-                    for (const src of completed) for (const { queue, image, ids } of proofs.get(src)) {
+                    const clearRows = new Set();
+                    for (const src of completed) for (const { queue, image, target, ids } of proofs.get(src)) {
                         if (!clearsReceiptAfterDelete(queue, image)) continue;
                         queue.receiptCleanup ??= {};
+                        queue.cleanupProofs ??= {};
+                        for (const id of ids) {
+                            queue.cleanupProofs[id] = { messageId: image.confirmedId, src, trackedBy: image.trackedBy,
+                                threadId: target.threadId, targetId: target.id, account: image.confirmedOwner };
+                        }
                         queue.receiptCleanup[ledger] = [...new Set([...(queue.receiptCleanup[ledger] ?? []), ...ids])];
+                        clearRows.add(JSON.stringify([src, target.threadId, image.confirmedId, image.confirmedHash]));
+                    }
+                    if (clearRows.size) {
+                        // Retire only these visible sent rows. Never erase a
+                        // pending result, a failed send, or a different upload.
+                        state.results = state.results.filter(row => row.status !== 'sent' || row.receiptWarning
+                            || !clearRows.has(JSON.stringify([row.image.src, row.target.threadId, row.link?.split('/').at(-1), row.confirmedHash])));
+                        renderResults();
                     }
                     forgetCleanup(queues, completed);
                     await save(queues);
                 }
-                if (failure) throw failure.reason;
+                if (result.issue) throw new Error(result.issue);
             } catch (error) {
                 if (isSyncError(error)) {
                     issue = state.markedSyncIssue = niceError(error);
                     break;
                 }
-                issue = niceError(error);
+                issue = '已确认投递，清理原图时中断：' + niceError(error);
                 for (const entries of wave) for (const { queue } of entries) {
                     queue.enabled = false;
                     queue.issue = issue;
@@ -3151,30 +3360,51 @@ export async function mount() {
                 break;
             }
         }
+        if (removed.size) {
+            forgetRemoved(removed);
+            redrawIntake();
+            state.marked = queues;
+            renderTargets();
+            renderSelection();
+        }
         const enabledQueues = queues.filter(queue => queue.enabled);
-        const ids = [...new Set(enabledQueues.flatMap(queue => queue.receiptCleanup?.[ledger] ?? []))];
+        const permissions = new Map();
+        for (const queue of enabledQueues) for (const id of queue.receiptCleanup?.[ledger] ?? []) {
+            const proof = queue.cleanupProofs?.[id];
+            if (!proof?.messageId || proof.account !== delivery.getAccountId() || !id.startsWith(proof.threadId + ':')
+                || !clearsReceiptAfterDelete(queue, proof)
+                || !allTargets.some(target => target.id === proof.targetId && target.threadId === proof.threadId && hasTargetWebhook(target))) continue;
+            permissions.set(id, proof);
+        }
+        let pruned = 0;
+        const ids = [...permissions.keys()];
         if (ids.length && !interrupted()) {
             try {
-                for (let offset = 0; offset < ids.length; offset += 5_000) await delivery.pruneMissingReceipts(ids.slice(offset, offset + 5_000));
+                for (let offset = 0; offset < ids.length; offset += 5_000) {
+                    pruned += await delivery.pruneMissingReceipts(ids.slice(offset, offset + 5_000), undefined, permissions);
+                }
                 for (const queue of enabledQueues) {
-                    if (queue.receiptCleanup) delete queue.receiptCleanup[ledger];
+                    if (!queue.receiptCleanup?.[ledger]) continue;
+                    queue.receiptCleanup[ledger] = queue.receiptCleanup[ledger].filter(id => !permissions.has(id));
+                    if (!queue.receiptCleanup[ledger].length) delete queue.receiptCleanup[ledger];
+                    if (queue.cleanupProofs) for (const id of Object.keys(queue.cleanupProofs)) {
+                        if (permissions.has(id)) delete queue.cleanupProofs[id];
+                    }
                 }
                 await save(queues);
             } catch (error) {
-                issue ||= niceError(error);
+                issue ||= '原图已删，上传记录待核对，不会重新发送：' + niceError(error);
             }
         }
         if (removed.size) {
-            forgetRemoved(removed);
             try { await intake?.removeMissing([...removed]); }
-            catch (error) { issue ||= niceError(error); }
-            state.images = state.images.filter(image => !removed.has(image.src));
-            for (const src of removed) state.selected.delete(src);
-            updateRoleOptions();
-            renderTargets();
-            renderGallery();
+            catch (error) { issue ||= '原图已删除，图库索引待更新：' + niceError(error); }
         }
-        if (issue || removed.size) showMessage(refs.notice, issue || `发送已确认，已删除 ${removed.size} 张酒馆原图。`, issue ? 'warning' : 'success');
+        if (issue || removed.size || pruned) {
+            const summary = [removed.size && '已确认删除 ' + removed.size + ' 张酒馆原图',
+                pruned && '已清理 ' + pruned + ' 条上传记录', !issue && ids.length > pruned && '仍有副本或回执有变化的记录不会删除', issue].filter(Boolean).join(' · ');
+            showMessage(refs.notice, summary, issue ? 'warning' : 'success');
+        }
     }
 
     async function processMarkedQueues(manualTarget, scanBai = false) {
@@ -3287,13 +3517,14 @@ export async function mount() {
                     if (!manualTarget && !queue.enabled) continue;
                     try {
                         do {
-                            const route = queue.images.filter(image => !routePaths || routePaths.has(image.src));
-                            const allowed = new Set(route.filter(image => !excluded.has(image.src)
-                                && archiveEligible(image, currentStarMap, target, delivery.supportsArchiveChecks())));
+                            const route = routePaths ? queue.images.filter(image => routePaths.has(image.src)) : queue.images;
+                            const supportsChecks = delivery.supportsArchiveChecks();
+                            const allowed = route.filter(image => !excluded.has(image.src)
+                                && archiveEligible(image, currentStarMap, target, supportsChecks));
                             const before = queue.images.length;
                             let plan;
                             try {
-                                plan = await planMarkedBatch(queue, target, delivery, maxAttachments, Boolean(manualTarget), image => allowed.has(image), controller?.signal);
+                                plan = await planMarkedBatch(queue, target, delivery, maxAttachments, Boolean(manualTarget), allowed, controller?.signal);
                             } catch (error) {
                                 // No upload was attempted. A temporary read timeout is not
                                 // an ambiguous send; keep other destinations independent.
@@ -3305,7 +3536,7 @@ export async function mount() {
                             const { items, blocked } = plan;
                             if (!items.length) {
                                 const changed = routePaths ? changedArchiveRoutes({ ...queue, images:route }, targets).length : 0;
-                                const unavailable = route.length - allowed.size - changed;
+                                const unavailable = route.length - allowed.length - changed;
                                 if (blocked || unavailable || changed) {
                                     const held = [changed && (changed + ' 张目标帖已变更，回原存档点「恢复待发队列」确认'), blocked && `${blocked} 张待核对或无法读取`, unavailable && `${unavailable} 张已跳过或需回原存档核对`].filter(Boolean);
                                     const detail = target.label + '：' + held.join('，');
@@ -3324,7 +3555,9 @@ export async function mount() {
                                 return;
                             }
                             if (!manualTarget) rememberSentForCleanup(queue, outcome.results.map(result => ({
-                                ...result, image:{...result.image, confirmedId:result.link?.split('/').at(-1), confirmedHash:result.confirmedHash},
+                                ...result, image:{...result.image, confirmedId:result.link?.split('/').at(-1), confirmedHash:result.confirmedHash,
+                                    confirmedOwner:delivery.getAccountId(), confirmedMode:delivery.getNetworkMode(),
+                                    confirmedTarget:result.target.id, confirmedThread:result.target.threadId},
                             })));
                             const finished = new Set(outcome.results.filter(result => result.status).map(result => result.image.src));
                             queue.images = queue.images.filter(image => !finished.has(image.src));
@@ -3337,6 +3570,11 @@ export async function mount() {
                             if (outcome.failed) queue.enabled = false;
                             await save(queues);
                             if (outcome.failed) break;
+                            if (!manualTarget && !interrupted() && !scanFailed && queue.cleanup?.length) {
+                                const cleanup = markedDispatches(active, targets).filter(({ target }) => hasTargetWebhook(target));
+                                await completeMarkedCleanup(cleanup, queues, save, interrupted, currentStarMap, targets);
+                                if (!queue.enabled) break;
+                            }
                         } while (!manualTarget && !interrupted() && queue.images.length >= maxAttachments);
                     } catch (error) {
                         if (interrupted()) break;
@@ -3364,7 +3602,7 @@ export async function mount() {
                 }
                 if (!manualTarget && !interrupted() && !scanFailed) {
                     const cleanup = markedDispatches(active, targets).filter(({ target }) => hasTargetWebhook(target));
-                    await completeMarkedCleanup(cleanup, queues, save, interrupted, currentStarMap);
+                    await completeMarkedCleanup(cleanup, queues, save, interrupted, currentStarMap, targets);
                 }
             }, { automatic: true });
         } catch (error) {

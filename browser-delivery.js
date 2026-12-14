@@ -631,7 +631,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         return networkModes.has(value) ? value : undefined;
     };
     const staleSender = () => new RequestError(409, '发送网络已变更，已停止旧队列。请重新打开图库，在「发送网络」核对当前模式。', 'sync-queue-conflict');
-    const noQueueService = () => new RequestError(503, '未找到 VPS 后台队列接口（/library）。自动标记和发送已停止。请安装配套服务端 2.12.6，重启酒馆，再到「发送网络」核对并保存模式。', 'sync-queue-unavailable');
+    const noQueueService = () => new RequestError(503, '未找到 VPS 后台队列接口（/library）。自动标记和发送已停止。请安装配套服务端 2.12.9，重启酒馆，再到「发送网络」核对并保存模式。', 'sync-queue-unavailable');
     let runtimeWarning = '';
     function guardNetwork(expected = mode) {
         if (mode !== expected || (savedNetwork() ?? mode) !== mode) throw staleSender();
@@ -1217,7 +1217,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             if (!route) { base = await saveLibraryRuntime(mode, base, next, excluded, protectedPaths); return; }
             if (mode === 'managed') throw new RequestError(409, '管理员转发不支持自行改投，请联系管理员核对原帖。');
             if (mode !== 'vps' || !base.archiveRoutes) {
-                throw new RequestError(409, '请更新至配套的 2.12.6 服务端并重启，再确认改投。');
+                throw new RequestError(409, '请更新至配套的 2.12.9 服务端并重启，再确认改投。');
             }
             if (route.archive.isCurrent && !route.archive.isCurrent()) throw routeConflict();
             await checkAccount();
@@ -1232,6 +1232,13 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
 
 
     const receiptLane = () => mode === 'managed' ? 'managed' : personalLedger() ? 'personal' : 'browser';
+
+    function pruneCount(result) {
+        if (!Number.isSafeInteger(result?.removed) || result.removed < 0 || result.ok === false || result.success === false || result.error) {
+            throw new RequestError(502, '上传记录清理结果不完整，请重新核对。');
+        }
+        return result.removed;
+    }
 
     async function fastReceiptCleanup(onProgress) {
         const lane = receiptLane();
@@ -1271,7 +1278,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         }
         await Promise.all([checkAccount(), verifyMarkedNetwork()]);
         if (receiptLane() !== lane) throw staleSender();
-        if (lane !== 'browser') return (await managedRequest('/prune-receipts', { inventoryId: id })).removed;
+        if (lane !== 'browser') return pruneCount(await managedRequest('/prune-receipts', { inventoryId: id }));
         if (!Array.isArray(result.hashes) || result.hashes.some(hash => typeof hash !== 'string' || !hashPattern.test(hash))) {
             throw new RequestError(502, '图库校验结果不完整，上传记录已保留。');
         }
@@ -1298,6 +1305,17 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         getAccountId: () => account,
         assertAccount: checkAccount,
         supportsArchiveChecks: () => mode === 'browser' || (serverRunsMarked() && libraryRuntime.archiveChecks === true),
+        async originalHashes(images) {
+            const result = new Map();
+            let offset = 0;
+            for await (const page of scanGalleryHashes(images, AbortSignal.timeout(45_000))) {
+                for (const row of page) {
+                    const src = images[offset++].src;
+                    if (!row.error && hashPattern.test(row.rawHash)) result.set(src, row.rawHash);
+                }
+            }
+            return result;
+        },
         async hashArchiveOriginal(image, cancel) {
             const timeout = AbortSignal.timeout(15_000);
             const signal = cancel && AbortSignal.any ? AbortSignal.any([cancel, timeout]) : timeout;
@@ -1519,7 +1537,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
                 if (value !== 'browser' && existing.mode !== value && !existing.archiveRoutes
                     && (queues.some(q => q.images.some(i => i.archiveMark || i.archiveConstraint))
                         || config.targets.some(t => !t.webhookId || t.roleNames?.length > 100))) {
-                    throw new RequestError(409, '请先升级配套的 2.12.6 服务端并重启，旧版可能丢失原帖或原图约束。');
+                    throw new RequestError(409, '请先升级配套的 2.12.9 服务端并重启，旧版可能丢失原帖或原图约束。');
                 }
                 const entries = transferring ? Object.entries(config.receipts) : [];
                 if (entries.length > 25_000 || (entries.length > 2500 && !existing.archiveRoutes)) {
@@ -1598,24 +1616,51 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         deleteWebhook: id => writeSettings(context => deleteWebhook(context, id)),
         importTargets: body => writeSettings(context => importTargets(context, body)),
         createPost: body => writeSettings(context => createPost(context, body, fetchGallery, fetchDiscord, inspectImages)),
-        async pruneMissingReceipts(ids, onProgress) {
+        async pruneMissingReceipts(ids, onProgress, proofs) {
+            if (proofs) {
+                guardNetwork('browser');
+            }
             await ensureRuntime();
             try {
+                if (proofs) guardNetwork('browser');
                 if (!ids && onProgress && relayRequest) {
                     const removed = await fastReceiptCleanup(onProgress);
                     if (removed !== null) return removed;
                 }
-                if (mode === 'managed' || personalLedger()) return (await managedRequest(ids ? '/prune-selected-receipts' : '/prune-receipts', ids ? { ids } : {})).removed;
+                if (mode === 'managed' || personalLedger()) return pruneCount(await managedRequest(ids ? '/prune-selected-receipts' : '/prune-receipts', ids ? { ids } : {}));
                 return await write(async ({ state, save }) => {
                     const known = (ids ?? Object.keys(state.receipts)).filter(id => receiptIdPattern.test(id)
+                        && (!proofs || proofs.get(id)?.messageId && proofs.get(id).messageId === state.receipts[id]?.messageId)
                         && (isRecordedUpload(state.receipts[id]) || (!ids && state.receipts[id]?.reviewed === 'new' && !state.receipts[id].pending)));
                     if (!known.length) return 0;
                     if (!relayRequest) throw new RequestError(404, '找不到图库核对接口。');
-                    const result = await probeRelay('gallery-hashes', 45_000);
+                    const result = proofs ? await relayRequest(relayApi + '/gallery-hashes', {
+                        redirect: 'error', signal: AbortSignal.timeout(45_000), verifiedCleanup: true,
+                    }) : await probeRelay('gallery-hashes', 45_000);
                     if (!Array.isArray(result?.hashes) || result.hashes.some(hash => typeof hash !== 'string' || !hashPattern.test(hash))) {
                         throw new RequestError(502, '图库校验结果不完整，上传记录已保留。');
                     }
                     const present = new Set(result.hashes);
+                    if (proofs) {
+                        await Promise.all([checkAccount(), verifyMarkedNetwork()]);
+                        guardNetwork('browser');
+                        const fresh = read();
+                        mergeReceipts(fresh, readReceipts());
+                        const marked = visibleMarked();
+                        for (const id of known) {
+                            const proof = proofs.get(id);
+                            if (marked.excluded.has(proof.src) || marked.protectedPaths.has(proof.src)
+                                || !marked.queues.some(q => q.enabled && q.cleanupProofs?.[id]?.messageId === proof.messageId
+                                    && q.cleanupProofs[id].src === proof.src && q.rules.some(rule => rule.deleteAfterSend
+                                        && rule.clearReceiptAfterDelete && proof.trackedBy?.includes(JSON.stringify([rule.role, rule.source]))))) {
+                                throw new RequestError(409, '期间规则或保护设置已变更，已保留记录。');
+                            }
+                        }
+                        for (const id of known) if (!proofs.get(id)?.messageId || fresh.receipts[id]?.pending
+                            || proofs.get(id).messageId !== fresh.receipts[id]?.messageId) {
+                            throw new RequestError(409, '期间回执已变化，本轮保留记录。');
+                        }
+                    }
                     const removed = known.filter(id => !present.has(id.split(':')[1]));
                     if (!removed.length) return 0;
                     for (const id of removed) delete state.receipts[id];

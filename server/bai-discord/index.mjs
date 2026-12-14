@@ -15,7 +15,7 @@ import { createReceiptInventory } from './receipt-inventory.mjs';
 
 export const info = {
     id: 'bai-discord',
-    version: '2.12.6',
+    version: '2.12.9',
     name: '图库投递',
     description: '将图库中选中的图片发到指定的 Discord 帖子。',
 };
@@ -361,7 +361,11 @@ export async function init(router, {
             return { values, invalid };
         },
     });
-    const galleryHashes = ({ request }) => receiptInventory.scan(request.user);
+    const galleryHashes = ({ request, automatic = false }) => receiptInventory.scan(request.user, {
+        // Also count the exact raw bytes of readable, malformed images in
+        // automatic cleanup, never drop unreadable files from the inventory.
+        includeRaw: automatic || request.get?.('X-Bai-Auto-Cleanup') === '1',
+    });
     const active = new Set();
     const relayKeys = nacl.box.keyPair.fromSecretKey(randomBytes(32));
     const relayPublicKey = Buffer.from(relayKeys.publicKey).toString('base64url');
@@ -487,8 +491,10 @@ export async function init(router, {
                     const ids = values.map(hash => target.threadId + ':' + hash);
                     const records = ids.map(id => context.receipts.get(id));
                     const blocked = priorReceiptBlocked(reference.archiveMark?.priorThreads, values, id => context.receipts.get(id));
-                    return { ids, rawHash: values[0], blocked, pending: records.some(item => item?.pending), uploaded: records.some(isRecordedUpload),
-                        messageId: records.find(isRecordedUpload)?.messageId };
+                    const messageId = records.find(isRecordedUpload)?.messageId;
+                    const confirmedKeys = ids.filter((_, index) => isRecordedUpload(records[index]) && records[index]?.messageId === messageId);
+                    return { ids, confirmedKeys, rawHash: values[0], blocked, pending: records.some(item => item?.pending),
+                        uploaded: records.some(isRecordedUpload), messageId };
                 },
                 async send(target, images) {
                     context.request.body = { targetId: target.id, threadId: target.threadId, stripMetadata: true, resendUploaded: false };
@@ -504,11 +510,17 @@ export async function init(router, {
                     };
                     return dispatch(images);
                 },
-                async prune(ids) {
-                    const inventory = new Set((await galleryHashes({ request })).hashes);
-                    const stale = ids.filter(id => !inventory.has(id.split(':')[1]));
+                async prune(tickets) {
+                    const inventory = new Set((await galleryHashes({ request, automatic: true })).hashes);
+                    const stale = new Set();
+                    for (const ticket of tickets) for (const id of ticket.ids) {
+                        const receipt = context.receipts.get(id);
+                        if (!id.startsWith(ticket.threadId + ':') || !ticket.id || ticket.id !== receipt?.messageId
+                            || !isRecordedUpload(receipt) || receipt.pending || inventory.has(id.split(':')[1])) continue;
+                        stale.add(id);
+                    }
                     for (const id of stale) context.receipts.delete(id);
-                    if (stale.length) await context.save();
+                    if (stale.size) await context.save();
                 },
             };
         },

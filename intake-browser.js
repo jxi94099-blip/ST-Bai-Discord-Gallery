@@ -19,16 +19,18 @@ export function createIntake({ request, account, onChange, onError, authorizeRet
     // This helper is ONLY for inventory metadata: retry an explicit rejection
     // before execution, never ambiguous failures or delivery requests.
     async function editInventory(path, data) {
-        const waits = [70, 170, 390, 800];
+        const waits = path === '/intake' ? [35, 80, 180, 400, 800, 1600, 3200] : [70, 170, 390, 800];
         for (let i = 0; ; i++) {
             try { return await call(path, data); }
             catch (error) {
                 if (error.status !== 409 || error.code !== 'relay-not-sent' || i === waits.length) throw error;
                 await new Promise(resolve => setTimeout(resolve, waits[i]));
+                if (closed) throw error;
                 await authorizeRetry?.();
             }
         }
     }
+    let closed = false;
     let server = null;
     let events;
     let lastRevision;
@@ -89,27 +91,61 @@ export function createIntake({ request, account, onChange, onError, authorizeRet
         return response.ok && /^image\//i.test(response.headers.get('content-type') ?? '');
     }
 
-    function add(records) {
+    function add(records, batch) {
         return locked(async () => {
+            if (batch && pendingEvents === batch) pendingEvents = undefined;
+            if (closed) return 0;
             if (!records.length) return 0;
             if (!server) await read();
             if (server) {
-                const result = await call('/intake', { images: records }).catch(async error => {
-                    if (error.status !== 409) throw error;
-                    await new Promise(resolve => setTimeout(resolve, 1200));
-                    return call('/intake', { images: records });
-                });
-                if (!server || result.revision >= server.revision) server = result;
-                publish();
-                if (result.accepted < records.length) throw new Error('部分图片的酒馆原图尚不可读。');
-                return result.added;
+                let remaining = records;
+                let added = 0;
+                for (const delay of [0, 120, 350, 900]) {
+                    if (delay) {
+                        await new Promise(resolve => setTimeout(resolve, delay));
+                        if (closed) return added;
+                        await authorizeRetry?.();
+                    }
+                    const result = await editInventory('/intake', { images: remaining });
+                    if (!server || result.revision >= server.revision) server = result;
+                    added += result.added;
+                    publish();
+                    if (result.accepted === remaining.length) return added;
+                    // Retry only explicitly unaccepted generated files. Never replay accepted
+                    // paths, including ones which may already have been cleaned up.
+                    const retry = result.retryIndices;
+                    if (!batch || !Array.isArray(retry) || !retry.length ||
+                        new Set(retry).size !== retry.length || retry.length + result.accepted !== remaining.length ||
+                        !retry.every(i => Number.isInteger(i) && remaining[i]?.kind === 'generated')) break;
+                    remaining = retry.map(i => remaining[i]);
+                }
+                throw new Error('部分图片的酒馆原图尚不可读。');
             }
-            const verified = await Promise.all(records.map(record => localExists(record).catch(() => false)));
-            const merged = mergeImages(local(), records.filter((record, index) => verified[index]));
-            keep(merged.images);
-            publish();
-            if (verified.includes(false)) throw new Error('部分图片的酒馆原图尚不可读。');
-            return merged.additions;
+            let remaining = records;
+            let added = 0;
+            for (const delay of [0, 120, 350, 900]) {
+                if (delay) {
+                    await new Promise(resolve => setTimeout(resolve, delay));
+                    if (closed) return added;
+                    await authorizeRetry?.();
+                }
+                const verified = [];
+                for (let offset = 0; offset < remaining.length; offset += 6) {
+                    const page = remaining.slice(offset, offset + 6);
+                    verified.push(...await Promise.all(page.map(record => localExists(record).catch(() => false))));
+                }
+                const valid = remaining.filter((_, index) => verified[index]);
+                if (valid.length) {
+                    const merged = mergeImages(local(), valid);
+                    keep(merged.images);
+                    added += merged.additions;
+                    publish();
+                }
+                remaining = remaining.filter((_, index) => !verified[index]);
+                if (!remaining.length) return added;
+                if (!batch) break;
+            }
+            throw new Error('部分图片的酒馆原图尚不可读。');
         });
     }
 
@@ -128,7 +164,22 @@ export function createIntake({ request, account, onChange, onError, authorizeRet
         });
     }
 
-    function generated(detail) { return add(normalizeGenerated(detail, origin)); }
+    // Reserve the serial slot on the first event. Later events can join it only
+    // until the read starts, never across an explicit inventory operation.
+    let pendingEvents;
+    function generated(detail) {
+        const records = normalizeGenerated(detail, origin);
+        if (!records.length) return;
+        if (pendingEvents && pendingEvents.tail === serial && pendingEvents.rows.length + records.length <= 100) {
+            pendingEvents.rows.push(...records);
+            return;
+        }
+        const batch = { rows: records };
+        const done = add(records, batch);
+        batch.tail = serial;
+        pendingEvents = batch;
+        void done.catch(onError);
+    }
 
     function archive(references, chatId) {
         const records = references.map(image => ({ ...image, chatId, source: 'starmap', sourceLabel: imageSourceLabel('starmap'), kind: 'generated' }));
@@ -210,8 +261,8 @@ export function createIntake({ request, account, onChange, onError, authorizeRet
         });
     }
 
-    const listen = event => void generated(event.detail).catch(onError);
+    const listen = event => generated(event.detail);
     window.addEventListener(generatedEvent, listen);
     return { read, state, add, removeMissing, folder, manual, upload, archive, forgetLocal() { localStorage.removeItem(key); },
-        close() { requestedArchive = undefined; interruptRetry?.(); events?.close(); window.removeEventListener(generatedEvent, listen); } };
+        close() { closed = true; requestedArchive = undefined; interruptRetry?.(); events?.close(); window.removeEventListener(generatedEvent, listen); } };
 }

@@ -89,11 +89,37 @@ export function removeTrackedRule(queue, removed) {
     cancelDisabledCleanup(queue);
 }
 
+// Build only for this synchronous planning pass. Later waves must see new marks and rule changes.
+export function cleanupLookup(queues) {
+    const waiting = new Set();
+    const plans = new Map();
+    for (const queue of queues) {
+        for (const image of queue.images) waiting.add(image.src);
+    }
+    function group(queue) {
+        const rules = new Set(queue.rules.filter(rule => rule.deleteAfterSend === true).map(ruleKey));
+        const groups = new Map();
+        const automatic = queue.targetId === roleDistributionTarget.id;
+        for (const image of queue.cleanup) {
+            if (waiting.has(image.src) || !Array.isArray(image.trackedBy) ||
+                !image.trackedBy.some(key => rules.has(key))) continue;
+            if (automatic && !image.markedRoute) continue;
+            const key = automatic ? routeKey(image.markedRoute) : null;
+            if (!groups.has(key)) groups.set(key, []);
+            groups.get(key).push(image);
+        }
+        return groups;
+    }
+    return (queue, target) => {
+        if (!queue.enabled || !queue.cleanup?.length) return [];
+        if (!plans.has(queue)) plans.set(queue, group(queue));
+        const key = queue.targetId === roleDistributionTarget.id ? routeKey(target) : null;
+        return plans.get(queue).get(key) ?? [];
+    };
+}
+
 export function readyForCleanup(queue, queues, target) {
-    if (!queue.enabled) return [];
-    const waiting = new Set(queues.flatMap(item => item.images.map(image => image.src)));
-    return (queue.cleanup ?? []).filter(image => deletesAfterSend(queue, image) && !waiting.has(image.src)
-        && (queue.targetId !== roleDistributionTarget.id || (target && image.markedRoute?.id === target.id && image.markedRoute?.threadId === target.threadId)));
+    return cleanupLookup(queues)(queue, target);
 }
 
 export function forgetCleanup(queues, paths) {
@@ -121,8 +147,10 @@ export function clearMarks(queue) {
 }
 
 export async function planMarkedBatch(queue, target, delivery, limit, sendRemainder, routePaths, signal) {
-    const images = typeof routePaths === 'function' ? queue.images.filter(routePaths)
-        : routePaths ? queue.images.filter(image => routePaths.has(image.src)) : queue.images;
+    // The UI has already checked route, archive and exclusion eligibility in order.
+    const images = Array.isArray(routePaths) ? routePaths
+        : typeof routePaths === 'function' ? queue.images.filter(routePaths)
+            : routePaths ? queue.images.filter(image => routePaths.has(image.src)) : queue.images;
     if (!images.length || (!sendRemainder && images.length < limit)) return { items: [], blocked: 0 };
     // Bound the receipt/hash check to one batch per request. A long tail must not
     // consume the timeout before the first ten can be sent. Keep scanning past
@@ -155,11 +183,22 @@ export function markedDestination(targets, image) {
     return matchingTarget(targets, image.folder, image.source, image.role);
 }
 
-export function groupMarkedDestinations(targets, images) {
+const routeKey = route => JSON.stringify([route?.id, route?.threadId]);
+
+function routeIndex(targets) {
+    const index = new Map();
+    for (const target of targets) {
+        const key = routeKey(target);
+        if (!index.has(key)) index.set(key, target);
+    }
+    return index;
+}
+
+export function groupMarkedDestinations(targets, images, routes = routeIndex(targets)) {
     const groups = new Map();
     const match = batchMatcher(targets);
     for (const image of images) {
-        const target = image.markedRoute ? markedDestination(targets, image) : match(image);
+        const target = image.markedRoute ? routes.get(routeKey(image.markedRoute)) ?? null : match(image);
         if (!groups.has(target)) groups.set(target, []);
         groups.get(target).push(image);
     }
@@ -171,15 +210,16 @@ export function pinMarkedRoutes(items) {
 }
 
 export function markedDispatches(queues, targets) {
+    const routes = routeIndex(targets);
     return queues.flatMap(queue => {
         if (queue.targetId !== roleDistributionTarget.id) {
-            const target = targets.find(item => item.id === queue.targetId && item.threadId === queue.threadId);
+            const target = routes.get(routeKey({ id: queue.targetId, threadId: queue.threadId }));
             return target ? [{ queue, target }] : [];
         }
-        const groups = groupMarkedDestinations(targets, queue.images);
+        const groups = groupMarkedDestinations(targets, queue.images, routes);
         for (const image of queue.cleanup ?? []) {
             if (!image.markedRoute) continue;
-            const target = markedDestination(targets, image);
+            const target = routes.get(routeKey(image.markedRoute));
             if (target && !groups.has(target)) groups.set(target, []);
         }
         groups.delete(null);

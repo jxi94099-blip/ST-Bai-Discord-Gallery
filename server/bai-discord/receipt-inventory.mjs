@@ -62,7 +62,7 @@ export function createReceiptInventory({ isDirectoryName, isImageName, imageHash
             : 'VPS 无法读取图库目录。') + ' 上传记录已保留。', 'inventory-unreadable');
     }
 
-    async function scan(user, { signal = AbortSignal.timeout(40_000), allowInvalid = false, onProgress = () => {} } = {}) {
+    async function scan(user, { signal = AbortSignal.timeout(40_000), allowInvalid = false, includeRaw = false, onProgress = () => {} } = {}) {
         const root = await realpath(user.directories.userImages).catch(error => { throw scanError(error, null, signal); });
         const key = owner(user);
         const previous = caches.get(key) ?? new Map();
@@ -79,9 +79,9 @@ export function createReceiptInventory({ isDirectoryName, isImageName, imageHash
                     const stamp = await fingerprint(file);
                     let row = previous.get(file.path);
                     if (row?.stamp !== stamp) row = database?.fingerprint(key, file.path);
-                    if (row?.stamp !== stamp) {
+                    if (row?.stamp !== stamp || (includeRaw && row.invalid && !row.values.length)) {
                         try {
-                            row = { stamp, ...await imageHashes(root, file, allowInvalid) };
+                            row = { stamp, ...await imageHashes(root, file, allowInvalid || includeRaw) };
                         } catch (error) {
                             if (!allowInvalid || !invalidImage.has(error.status)) throw error;
                             row = { stamp, values: [], invalid: true };
@@ -94,7 +94,13 @@ export function createReceiptInventory({ isDirectoryName, isImageName, imageHash
                     if (result.status === 'rejected') throw result.reason;
                     const row = result.value;
                     if (row.invalid) {
-                        if (!allowInvalid) throw failure(409, '图库尚未完整核对，上传记录已保留。', 'inventory-unreadable');
+                        // Auto cleanup can count the actual bytes of a malformed
+                        // but readable file. Never silently omit a file whose
+                        // raw hash could not be obtained (permissions/size).
+                        if (!allowInvalid && !(includeRaw && row.values?.length
+                            && row.values.every(hash => /^[a-f0-9]{64}$/.test(hash)))) {
+                            throw failure(409, '图库尚未完整核对，上传记录已保留。', 'inventory-unreadable');
+                        }
                         skipped++;
                     }
                     for (const hash of row.values) hashes.add(hash);

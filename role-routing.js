@@ -83,10 +83,29 @@ export function attachedRole(images) {
 
 // Scope the cache to one operation so edits to a destination take effect immediately.
 export function batchMatcher(targets) {
-    const matches = new Map();
-    return image => {
-        const key = JSON.stringify([image.folder, image.source, image.role]);
-        if (!matches.has(key)) matches.set(key, matchingTarget(targets, image.folder, image.source, image.role));
-        return matches.get(key);
+    const roles = new Map();
+    const folders = new Map();
+    const labels = new Map();
+    function add(index, key, target) {
+        index.set(key, index.has(key) ? null : target);
+    }
+    for (const target of targets) {
+        if (Array.isArray(target.roleNames)) {
+            for (const role of new Set(target.roleNames)) add(roles, role, target);
+        }
+        if (target.folder) add(folders, target.folder, target);
+        else add(labels, nameKey(target.label), target);
+    }
+    return ({ folder, source = isBaiFolder(folder) ? 'bai' : 'starmap', role }) => {
+        if (!folder && !role) return null;
+        const name = role || roleName(folder, source);
+        if (roles.has(name)) return roles.get(name);
+        if (folder && folders.has(folder)) return folders.get(folder);
+        const related = folderPrefix + name;
+        if (source !== 'bai' && folders.has(related)) {
+            return folders.has(name) ? null : folders.get(related);
+        }
+        if (folders.has(name)) return folders.get(name);
+        return labels.get(nameKey(name)) ?? null;
     };
 }
