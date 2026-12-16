@@ -22,9 +22,11 @@ const hookLabel = hook => `${hook.alias || hook.name} · 频道 …${hook.channe
 function currentChatRole() {
     const context = globalThis.SillyTavern.getContext();
     if (context.groupId) return '';
-    const name = globalThis.TavernHelper?.getCurrentCharacterName?.();
-    // The standalone extension also runs in installations without Tavern Helper.
-    return name ?? context.characters?.[context.characterId]?.name ?? '';
+    // A helper can still be reporting the previous card during CHAT_CHANGED.
+    const selected = context.characters?.[context.characterId]?.name;
+    if (selected) return selected;
+    try { return globalThis.TavernHelper?.getCurrentCharacterName?.() || ''; }
+    catch { return ''; }
 }
 
 async function request(path, { method = 'GET', data, signal, redirect = 'follow', syncAccount, verifiedCleanup } = {}) {
@@ -588,13 +590,21 @@ export async function mount() {
     }
 
     // Remember same-chat removals even if the gallery is open, the queue is
-    // paused or a send is busy. These observations never enqueue new images.
-    async function flushArchiveVisibility(queues, save) {
+    // paused or a send is busy. A rapid switch may precede the browser
+    // collector's timer. Keep observed additions under their original
+    // identity; only a live, locked read in that chat can bind the original.
+    async function flushArchiveVisibility(queues, save, excluded) {
         const pending = [...observedArchives.values()];
         let changed = false;
         for (const archive of pending) {
             if (baselineArchive(queues, archive.initial)) changed = true;
             if (updateArchiveVisibility(queues, archive)) changed = true;
+            if (excluded && !document.hidden && archive.collect && archive.byPath.size) {
+                const rows = [...archive.byPath.values()];
+                for (const queue of queues) {
+                    if (queue.enabled && collectTrackedMarks(queue, rows, excluded)) changed = true;
+                }
+            }
         }
         if (changed) await save(queues);
         for (const archive of pending) {
@@ -633,6 +643,7 @@ export async function mount() {
     let legacyImages = [];
     let loadedLegacy = false;
     let intakeReady;
+    let nextIntakeCheck = 0;
     // Keep failed folders visible, but do not use an incomplete observation
     // to decide that originals have disappeared, or to build a new rule.
     let staleBaiFolders = new Set();
@@ -719,13 +730,13 @@ export async function mount() {
         if (main.open && !state.loading) renderSummary(visibleImages().length);
     }
 
-    async function sampleArchive(context) {
+    async function sampleArchive(context, onProofReader) {
         // A third-party getter may return a promise that never settles. Its
         // timeout is not an empty archive or proof that an image disappeared.
         let timer;
         let status;
         try {
-            const read = starmapChatGallery({ context, onRead: result => { status = result; } })
+            const read = starmapChatGallery({ context, onProofReader, onRead: result => { status = result; } })
                 .then(pictures => ({ pictures: removedGallery.size
                     ? pictures.filter(row => !removedGallery.has(row.src)) : pictures, status }));
             const timeout = new Promise(resolve => {
@@ -920,6 +931,7 @@ export async function mount() {
     let markTurn = 0;
     let markFolders = [];
     let lastFolderDiscovery = -Infinity;
+    let checkedRole;
     let flushRunning;
     const markHints = new Map();
     const tracksBai = (rule, folder) => (rule.source === 'all' || rule.source === 'bai')
@@ -949,13 +961,14 @@ export async function mount() {
         if (pending.size < 100 && !pending.has(item.src)) pending.set(item.src, 0);
         if (!document.hidden) kickQueue(24);
     }
-    async function verifiedBaiChanges(rules, signal) {
+    async function verifiedBaiChanges(rules, signal, inFlight) {
         if (delivery.getNetworkMode() !== 'browser' || !markHints.size) return [];
         const pending = new Map();
         for (const [name, paths] of markHints) {
             markHints.delete(name);
             if (!rules.some(rule => tracksBai(rule, name))) continue;
             pending.set(name, paths);
+            inFlight.push(name);
             if (pending.size >= 4) break;
         }
         if (!pending.size) return [];
@@ -980,6 +993,13 @@ export async function mount() {
     }
     async function pollHotSources() {
         if (document.hidden || !delivery || state.sending || state.checking || state.loading || state.queueBusy) return;
+        // A failed initial /library read otherwise leaves no local rules
+        // and therefore no periodic archive reports to recover from it.
+        if (intake && !intake.available() && delivery.getNetworkMode() !== 'browser' && Date.now() >= nextIntakeCheck) {
+            nextIntakeCheck = Date.now() + 12_000;
+            await delivery.assertAccount();
+            await intake.read();
+        }
         const active = readMarkedQueues().filter(queue => queue.enabled);
         const rules = active.flatMap(queue => queue.rules);
         if (!rules.length) return;
@@ -989,18 +1009,27 @@ export async function mount() {
         if (delivery.getNetworkMode() !== 'browser' || backgroundQueue) return;
         // One foreground directory per 4s, plus a rotating role. The regular
         // complete pass still discovers new directories and repairs gaps.
-        if (Date.now() - lastMarkSweep >= 3_800) {
+        const role = currentChatRole();
+        const switched = checkedRole !== role;
+        if (switched || Date.now() - lastMarkSweep >= 3_800) {
+            checkedRole = role;
             lastMarkSweep = Date.now();
-            if (!markFolders.length && Date.now() - lastFolderDiscovery >= 12_000
+            // An existing A directory used to suppress discovery of B until
+            // the next full scan if R3 rendered from cache without a hint.
+            const missingRole = role && !markFolders.some(folder => roleName(folder) === role)
+                && rules.some(rule => (!rule.role || rule.role === role) && ['bai', 'all'].includes(rule.source));
+            if ((missingRole && (switched || Date.now() - lastFolderDiscovery >= 7_500)
+                || !markFolders.length && Date.now() - lastFolderDiscovery >= 12_000)
                 && rules.some(rule => rule.source === 'bai' || rule.source === 'all')) {
                 lastFolderDiscovery = Date.now();
+                const oldFolders = markFolders;
                 const discovered = await listBaiFolders(request, AbortSignal.timeout(3_500));
-                if (!markFolders.length) markFolders = discovered;
-                if (document.hidden || delivery.getNetworkMode() !== 'browser') return;
+                if (document.hidden || delivery.getNetworkMode() !== 'browser' || role !== currentChatRole()) return;
+                if (markFolders === oldFolders) markFolders = discovered;
             }
             const folders = markFolders.filter(folder => rules.some(rule => tracksBai(rule, folder)));
             if (folders.length) {
-                const priority = folders.find(folder => roleName(folder) === currentChatRole());
+                const priority = folders.find(folder => roleName(folder) === role);
                 for (const folder of [priority, folders[markTurn++ % folders.length]]) {
                     if (folder && !markHints.has(folder) && markHints.size < 16) markHints.set(folder, new Map());
                 }
@@ -1011,30 +1040,113 @@ export async function mount() {
     }
 
     let firstSurvey;
-    async function updateArchive({ poll = false } = {}) {
+    let lastCredibleArchive;
+    async function updateArchive({ poll = false, notice } = {}) {
         const context = globalThis.SillyTavern.getContext();
+        // Snapshot identity by value. In some hosts getCurrentChatId reads
+        // live state and getContext returns the same mutable object each time.
+        const chat = starMapChatIdentity(context);
+        const { characterId, groupId } = context;
+        const hasId = typeof chat === 'string' ? Boolean(chat.trim()) : Number.isFinite(chat);
+        const chatId = hasId ? JSON.stringify([groupId || '', characterId ?? '', chat]) : '';
         const revision = ++archiveRevision;
         archiveReading = true;
-        const chat = starMapChatIdentity(context);
-        const hasId = typeof chat === 'string' || typeof chat === 'number';
-        const chatId = hasId ? JSON.stringify([context.groupId || '', context.characterId ?? '', chat]) : '';
-        if (firstSurvey?.chatId !== chatId) firstSurvey = { chatId };
+        if (firstSurvey?.chatId !== chatId) {
+            // A branch in the same role can legitimately start with a
+            // byte-identical gallery. Only quarantine an old role's frame.
+            // An invalid B must not erase the evidence needed to reject
+            // stale A rows on a rapid A → B → C. Compare paths, not order.
+            const previous = lastCredibleArchive;
+            const differentRole = previous && (previous.characterId !== characterId || previous.groupId !== groupId);
+            firstSurvey = { chatId, previous:differentRole ? previous.paths : undefined,
+                switching:Boolean(firstSurvey), openedAt:Date.now() };
+        }
         const survey = firstSurvey;
-        let status, pictures;
+        const role = groupId ? String(groupId) : currentChatRole();
+        if (!survey.complete && chatId && role && notice?.chatId === chat && notice.role === role) {
+            // A notice never introduces a path by itself. Only consider it
+            // if this same archive actually exposes that generated output.
+            // A generated event can itself be the first observation after a
+            // switch. Do not promote later replays over an existing baseline.
+            if (survey.switching && !survey.opening) survey.firstOutputs = new Set();
+            survey.announced ??= new Set();
+            for (const item of notice.images) {
+                if (item?.kind === 'generated-output' && typeof item.src === 'string' && survey.announced.size < 100) {
+                    survey.announced.add(item.src);
+                    if (!survey.opening) survey.firstOutputs?.add(item.src);
+                }
+            }
+        }
+        const current = () => {
+            const latest = globalThis.SillyTavern.getContext();
+            return survey === firstSurvey && characterId === latest.characterId && groupId === latest.groupId
+                && chat === starMapChatIdentity(latest);
+        };
+        // Start the read in this event's turn. Resolve the first *observed*
+        // snapshot in request order, not network completion order. Every
+        // individual getter is bounded by sampleArchive; another chat does
+        // not wait for these reads. Never guess an empty baseline on failure.
+        const stale = rows => survey.previous?.size && rows.length && rows.every(row => survey.previous.has(row.src));
+        let proofReader;
+        const reading = sampleArchive(context, survey.complete ? undefined : read => { proofReader = read; });
+        if (chatId && !survey.complete) {
+            const opening = reading.then(({ pictures, status }) => {
+                if (!current()) return;
+                if (!status?.available || stale(pictures)) {
+                    survey.gap = true;
+                    return;
+                }
+                return pictures;
+            }, () => undefined);
+            survey.opening = survey.opening ? survey.opening.then(first => first ?? opening) : opening;
+        }
+        let status, pictures, initial;
         try {
-            ({ pictures, status } = await sampleArchive(context));
+            ({ pictures, status } = await reading);
+            initial = await survey.opening;
         } finally {
             if (revision === archiveRevision) archiveReading = false;
         }
-        const latest = globalThis.SillyTavern.getContext();
-        if (survey !== firstSurvey || (hasId && chat !== starMapChatIdentity(latest)) || !isSameStarMapChat(context, latest)) return;
-        if (status.available && chatId && !survey.complete && !survey.initial) {
-            // Several synchronous Tavern events can overlap when the first
-            // picture lands. Preserve an earlier *observed* empty archive.
-            survey.initial = pictures.map(image => ({ ...image, role: context.groupId ? String(context.groupId)
-                : currentChatRole() || roleName(image.folder, 'starmap'), source: 'starmap', kind: 'generated', chatId }));
-        }
+        if (!current()) return;
         if (revision !== archiveRevision) return;
+        // A blank gallery during CHAT_CHANGED is not proof of an empty
+        // history, even after multiple timed reads of a stable host. Keep
+        // it provisional until there are real rows. A mixed first response
+        // needs explicit matching evidence, not a filename or elapsed delay.
+        const provisional = chatId && !survey.complete && survey.switching && initial?.length === 0;
+        if ((provisional || survey.gap && !survey.complete && initial)
+            && status.available && pictures.length && !stale(pictures)) {
+            const confirmed = proofReader?.(survey.openedAt);
+            // The host may repeat the first successful read several times
+            // in one turn. Preserve the earliest observed history, without
+            // depending on the identity of a particular response array.
+            const history = provisional ? pictures : initial;
+            initial = history.filter(row => !survey.announced?.has(row.src) && !confirmed?.has(row.src));
+        }
+        // If the first frame already contains both history and the signalled
+        // output, exclude only that exact path from the historical baseline.
+        if (survey.firstOutputs?.size && !survey.complete && initial && status.available && !stale(pictures)) {
+            initial = initial.filter(row => !survey.firstOutputs.has(row.src));
+        }
+        const waitingForRows = provisional && !pictures.length;
+        if (chatId && !survey.complete && (!initial || stale(pictures))) {
+            // The bridge was unavailable or still returned the previous
+            // chat. Do not publish that view as the next role's inventory.
+            pictures = [];
+            status = { ...status, available:false };
+            // Some hosts publish the bridge a frame after CHAT_CHANGED.
+            // Recover without waiting for the next full background poll.
+            const retry = survey.retry ?? 0;
+            if (retry < 3 && !survey.waiting && !document.hidden) {
+                survey.retry = retry + 1;
+                survey.waiting = setTimeout(() => {
+                    survey.waiting = undefined;
+                    if (!survey.complete && current() && !archiveReading && !document.hidden) {
+                        void updateArchive({ poll:true }).catch(intakeError);
+                    }
+                }, [40, 120, 350][retry]);
+            }
+        }
         const sameChat = isSameStarMapChat(renderedStarMapContext, context) && (!archiveChatId || archiveChatId === chatId);
         renderedStarMapContext = context;
         displayStarStatus = starMapStatus = status;
@@ -1042,19 +1154,19 @@ export async function mount() {
             if (main.open && !state.loading && status.timedOut) renderSummary(visibleImages().length);
             return;
         }
-        const role = context.groupId ? String(context.groupId) : currentChatRole();
         const available = new Set(pictures.map(image => image.src));
         for (const [src, selected] of state.selected) {
             if (selected.source === 'starmap' && (selected.chatId !== chatId || !available.has(src))) state.selected.delete(src);
         }
-        const nextId = status.available ? chatId : '';
+        const nextId = status.available && !waitingForRows ? chatId : '';
         const samePictures = !browseArchive && archiveChatId === nextId && sameChat && pictures.length === archiveImages.length
             && pictures.every((image, i) => image.src === archiveImages[i].src
                 && archiveImages[i].role === (role || roleName(image.folder, 'starmap')));
-        if (poll && samePictures) {
+        if (samePictures && (poll || survey.complete && intake && !observedArchives.size)) {
             // Failed /archive reports are retryable; successful ones are
             // deduplicated by intake without repainting the open dialog.
             if (nextId && intake) void intake.archive(archiveImages, nextId).catch(intakeError);
+            if (!poll) kickQueue();
             return;
         }
         // Appending a new picture or replaying the same event must not
@@ -1073,12 +1185,18 @@ export async function mount() {
         }
 
         const recorded = archiveImages;
-        const first = survey.initial;
+        const first = initial && initial !== pictures ? initial.map(image => ({ ...image,
+            role: role || roleName(image.folder, 'starmap'), source:'starmap', kind:'generated', chatId })) : recorded;
         if (archiveChatId) {
             survey.complete = true;
-            delete survey.initial;
+            if (available.size || !lastCredibleArchive) lastCredibleArchive = { characterId, groupId, paths:available };
+            delete survey.announced;
+            delete survey.firstOutputs;
+            delete survey.opening;
+            delete survey.previous;
             const view = archiveView(archiveChatId, recorded);
-            view.initial = observedArchives.get(archiveChatId)?.initial ?? archiveView(archiveChatId, first ?? recorded);
+            view.initial = observedArchives.get(archiveChatId)?.initial ?? archiveView(archiveChatId, first);
+            view.collect = !document.hidden;
             observedArchives.set(archiveChatId, view);
         }
         // The initial gallery can finish before the delivery account opens.
@@ -1094,13 +1212,8 @@ export async function mount() {
                     }
                 }
             } else observedArchives.clear();
-            if (status.available && chatId) {
-                // Only report a prior empty view if it really was observed,
-                // never infer one from the filenames or first seen time.
-                if (first?.length === 0 && recorded.length) {
-                    return Promise.all([source.archive([], chatId), source.archive(recorded, chatId)]);
-                }
-                return source.archive(recorded, chatId);
+            if (nextId) {
+                return source.archive(recorded, chatId, first, delivery.getNetworkMode() !== 'browser');
             }
         }).catch(intakeError);
         if (!samePictures || !poll) kickQueue(samePictures ? 65 : 24);
@@ -3411,6 +3524,7 @@ export async function mount() {
         if (!manualTarget && backgroundQueue) return;
         const controller = manualTarget ? null : new AbortController();
         const startedWithArchive = archiveEpoch;
+        const inFlightBai = [];
         // Collecting and saving a local mark is not permission to send.
         // In particular some Android WebViews are visible but never focused.
         const blockedForSend = () => Object.values(dialogs).some(dialog => dialog.open)
@@ -3470,7 +3584,7 @@ export async function mount() {
             const currentRows = authoritative.filter(image => image.kind || image.source !== 'bai'
                 || !staleBaiFolders.has(image.folder));
             const urgent = !manualTarget && !scanBai && markHints.size
-                ? await verifiedBaiChanges(snapshot.filter(queue => queue.enabled).flatMap(queue => queue.rules), controller.signal) : [];
+                ? await verifiedBaiChanges(snapshot.filter(queue => queue.enabled).flatMap(queue => queue.rules), controller.signal, inFlightBai) : [];
             // Don't overwrite manually imported/aliased items or seed any
             // queue from rows that exist only in the live display cache.
             const gallery = { images: urgent.length ? mergeImages(currentRows, urgent).images : currentRows };
@@ -3488,7 +3602,7 @@ export async function mount() {
                 state.markedSyncIssue = '';
                 const active = activeQueues(queues);
                 const currentStarMap = currentArchive();
-                if (delivery.getNetworkMode() === 'browser') await flushArchiveVisibility(queues, save);
+                if (delivery.getNetworkMode() === 'browser') await flushArchiveVisibility(queues, save, manualTarget ? undefined : excluded);
                 if (!manualTarget) {
                     const eligible = gallery.images.filter(image => image.source === 'starmap'
                         ? inCurrentArchive(image, currentStarMap) : ['generated', 'folder'].includes(image.kind) || image.source === 'bai' && image.kind !== 'manual');
@@ -3497,6 +3611,7 @@ export async function mount() {
                         if (queue.enabled && collectTrackedMarks(queue, eligible, excluded)) collected = true;
                     }
                     if (collected) await save(queues);
+                    inFlightBai.length = 0;
                 }
                 if (delivery.getNetworkMode() === 'browser') {
                     const eligible = active.filter(queue => manualTarget ? queue.targetId === manualTarget.id : queue.enabled);
@@ -3613,6 +3728,15 @@ export async function mount() {
         } finally {
             if (manualTarget) state.queueBusy = false;
             if (controller) {
+                // A chat switch can invalidate the pass after /images/list
+                // removed a hint but before the queue lock was acquired.
+                // Re-read under today's rules; never enqueue stale rows.
+                if (inFlightBai.length && (interrupted() || occupied())) {
+                    for (const folder of inFlightBai) {
+                        if (markHints.size < 16 || markHints.has(folder)) markHints.set(folder, new Map());
+                    }
+                    if (!document.hidden) queueWakePending = true;
+                }
                 backgroundQueue = null;
                 release();
                 if (queueWakePending) {
@@ -3682,7 +3806,9 @@ export async function mount() {
     for (const name of ['APP_READY', 'EXTENSION_SETTINGS_LOADED', 'CHAT_CHANGED', 'MESSAGE_EDITED', 'MESSAGE_UPDATED', 'MESSAGE_SWIPED', 'IMAGE_SWIPED', 'CHARACTER_MESSAGE_RENDERED']) {
         if (context.eventTypes?.[name]) context.eventSource?.on(context.eventTypes[name], archiveChanged);
     }
-    window.addEventListener(starMapImageEvent, event => { if (isStarPortNotice(event.detail)) archiveChanged(); });
+    window.addEventListener(starMapImageEvent, event => {
+        if (isStarPortNotice(event.detail)) void updateArchive({ notice:event.detail }).catch(intakeError);
+    });
     // R3 publishes a bonus event, but ordinary pictures are rendered
     // as a floor card. Don't inspect chat content, replace fetch or observe all DOM.
     document.addEventListener('load', event => {

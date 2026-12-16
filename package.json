@@ -1,6 +1,6 @@
 {
   "name": "st-bai-discord-gallery",
-  "version": "2.12.9",
+  "version": "2.12.10",
   "private": true,
   "type": "module",
   "description": "图库投递服务端",
@@ -11,6 +11,6 @@
   "files": [
     "install-server.cjs",
     "server/bai-discord/",
-    "UPGRADE-2.16.11.md"
+    "UPGRADE-2.16.12.md"
   ]
 }

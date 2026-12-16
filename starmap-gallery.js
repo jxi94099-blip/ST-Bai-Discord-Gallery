@@ -52,9 +52,42 @@ function localReference(source) {
     }
 }
 
+// A late first nonempty response may combine archived swipes and new
+// images. Only consider the actual current illustration on the indicated
+// floor, and only when its timestamp and normalized path also agree.
+function recentOutputs(sources, context, bridge, openedAt) {
+    const paths = new Set();
+    if (typeof bridge?.readMessageIllustrations !== 'function') return paths;
+    const floors = new Map();
+    const now = Date.now();
+    for (const row of sources ?? []) {
+        if (!Number.isInteger(row?.floor) || row.floor < 0 || !row.id) continue;
+        const message = context.chat?.[row.floor];
+        if (!message) continue;
+        if (!floors.has(row.floor)) {
+            const active = new Set();
+            floors.set(row.floor, active);
+            try {
+                const items = bridge.readMessageIllustrations(message);
+                if (!Array.isArray(items)) continue;
+                for (const item of items) {
+                    const time = typeof item?.createdAt === 'string' ? Date.parse(item.createdAt) : NaN;
+                    if (!item?.id || !(time >= openedAt && time <= now)) continue;
+                    const image = localReference(item.imageUrl);
+                    if (image) active.add(JSON.stringify([item.id, image.src]));
+                }
+            } catch { /* No proof from this floor. */ }
+        }
+        const image = localReference(row.src) ?? localReference(row.imageUrl);
+        if (image && floors.get(row.floor).has(JSON.stringify([row.id, image.src]))) paths.add(image.src);
+    }
+    return paths;
+}
+
 export async function starmapChatGallery({
     context,
     onRead,
+    onProofReader,
     bridge = globalThis.STStarMap,
     readGallery = readInstalledGallery,
     renderedGallery = () => globalThis.document?.querySelectorAll('.stm-gallery-grid .stm-gallery-thumb > img') ?? [],
@@ -92,5 +125,6 @@ export async function starmapChatGallery({
         if (reference) images.set(reference.src, reference);
     }
     onRead?.({ available: Array.isArray(sources), returned: sources?.length ?? 0, local: images.size });
+    onProofReader?.(openedAt => recentOutputs(sources, context, bridge, openedAt));
     return [...images.values()];
 }

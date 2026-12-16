@@ -170,11 +170,11 @@ export async function openGalleryDatabase(directory, { loadSQLite = () => import
     const pruneQueues = statement('DELETE FROM queues WHERE owner=? AND slot>=?');
     const kindNames = ['folder','manual','generated'];
 
-    function compressSeen(owner, seen) {
+    function compressSeen(owner, seen, ids) {
         const ranges = [];
         for (const pathname of seen ?? []) {
             if (typeof pathname !== 'string') continue;
-            const id = intern(pathFind, pathAdd, owner, pathname);
+            const id = ids.get(pathname) ?? intern(pathFind, pathAdd, owner, pathname);
             const last = ranges.at(-1);
             if (last && last[0] + last[1] === id) last[1]++;
             else ranges.push([id, 1]);
@@ -182,6 +182,9 @@ export async function openGalleryDatabase(directory, { loadSQLite = () => import
         return ranges;
     }
 
+    // Scope path IDs and persisted sort order to the exact loaded inventory.
+    // Only explicit queue-only commits may reuse them under the account lock.
+    const loaded = new WeakMap();
     function readLibrary(key, reference) {
         const owner = profile(key);
         const row = loadLibrary.get(owner);
@@ -200,6 +203,7 @@ export async function openGalleryDatabase(directory, { loadSQLite = () => import
         state.images = ordered.map(item => ({
             ...reference(item.path), source: item.source, sourceLabel: item.label, role: item.role, chatId: item.chat, kind: kindNames[item.kind],
         }));
+        loaded.set(state.images, { owner, order, ids: new Map(locations.map(item => [item.path, item.id])) });
         state.queues = queues.all(owner).map(row => {
             const queue = restore(row.value);
             for (const rule of queue.rules) rule.seen = rule.seen.flatMap(([first,length]) =>
@@ -209,33 +213,44 @@ export async function openGalleryDatabase(directory, { loadSQLite = () => import
         return state;
     }
 
-    function storeLibrary(key,state) {
+    function storeLibrary(key,state,queueOnly = false) {
         const owner = profile(key);
         const {images,queues: nextQueues,...metadata} = state;
+        let saved;
         transaction(()=>{
-            const previous = new Map(pictures.all(owner).map(row => [row.path, row]));
-            const imageOrder = [];
-            for (const image of images) {
-                const found = previous.get(image.src);
-                previous.delete(image.src);
-                const id = found?.id ?? intern(pathFind, pathAdd, owner, image.src);
-                imageOrder.push(id);
-                const kind = kindNames.indexOf(image.kind);
-                if (found && found.source===image.source && found.label===image.sourceLabel && found.role===image.role &&
-                    found.chat===image.chatId && found.kind===kind) continue;
-                addPicture.run(owner, id,
-                    ...[image.source, image.sourceLabel, image.role, image.chatId].map(value=>intern(labelFind,labelAdd,owner,value ?? '')),kind);
+            const snapshot = queueOnly && loaded.get(images);
+            const ids = snapshot?.owner === owner ? snapshot.ids : new Map();
+            if (snapshot?.owner === owner) {
+                if (snapshot.order) metadata.imageOrder = snapshot.order;
+            } else {
+                const previous = new Map(pictures.all(owner).map(row => [row.path, row]));
+                const imageOrder = [];
+                for (const image of images) {
+                    const found = previous.get(image.src);
+                    previous.delete(image.src);
+                    const id = found?.id ?? intern(pathFind, pathAdd, owner, image.src);
+                    imageOrder.push(id);
+                    ids.set(image.src, id);
+                    const kind = kindNames.indexOf(image.kind);
+                    if (found && found.source===image.source && found.label===image.sourceLabel && found.role===image.role &&
+                        found.chat===image.chatId && found.kind===kind) continue;
+                    addPicture.run(owner, id,
+                        ...[image.source, image.sourceLabel, image.role, image.chatId].map(value=>intern(labelFind,labelAdd,owner,value ?? '')),kind);
+                }
+                for (const {id} of previous.values()) removePicture.run(owner,id);
+                if (imageOrder.some((id, i) => i > 0 && imageOrder[i - 1] > id)) metadata.imageOrder = imageOrder;
             }
-            for (const {id} of previous.values()) removePicture.run(owner,id);
+            saved = { owner, ids, order: metadata.imageOrder };
             const oldQueues = new Map(queues.all(owner).map(row=>[row.slot,Buffer.from(row.value)]));
             for (const [slot,queue] of nextQueues.entries()) {
-                const value = persist({...queue,rules:queue.rules.map(rule=>({...rule,seen:compressSeen(owner,rule.seen)}))});
+                const value = persist({...queue,rules:queue.rules.map(rule=>({...rule,seen:compressSeen(owner,rule.seen,ids)}))});
                 if (!oldQueues.get(slot)?.equals(value)) putQueue.run(owner,slot,value);
             }
             pruneQueues.run(owner,nextQueues.length);
-            if (imageOrder.some((id, index) => index > 0 && imageOrder[index - 1] > id)) metadata.imageOrder = imageOrder;
+
             saveLibrary.run(owner, persist(metadata));
         });
+        loaded.set(images, saved);
     }
 
     const findFingerprint = statement('SELECT f.stamp, hex(raw.bytes) AS raw, hex(clean.bytes) AS clean, f.invalid FROM fingerprints f LEFT JOIN digests raw ON raw.id=f.raw LEFT JOIN digests clean ON clean.id=f.clean WHERE f.owner=? AND f.path=?');

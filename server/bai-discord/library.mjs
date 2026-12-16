@@ -15,17 +15,21 @@ const localOrigin = 'http://gallery.internal';
 const idOf = user => createHash('sha256').update(user.directories.root).digest('hex');
 const limit = 10;
 
-// Preserve input order without unbounded stat/readFile fan-out. Every task
-// in a wave settles before releasing the account lock, even on a read error.
+// Bound concurrent disk reads without waiting for the slowest file in each
+// group. Stop assigning work on failure and drain all reads before unlocking.
 async function waveMap(rows, width, read) {
-    const results = [];
-    for (let i = 0; i < rows.length; i += width) {
-        const group = await Promise.allSettled(rows.slice(i, i + width).map(read));
-        for (const item of group) {
-            if (item.status === 'rejected') throw item.reason;
-            results.push(item.value);
+    const results = new Array(rows.length);
+    let cursor = 0, failed = false;
+    async function worker() {
+        while (!failed && cursor < rows.length) {
+            const index = cursor++;
+            try { results[index] = await read(rows[index]); }
+            catch (error) { failed = true; throw error; }
         }
     }
+    const settled = await Promise.allSettled(Array.from({ length: Math.min(width, rows.length) }, worker));
+    const failure = settled.find(task => task.status === 'rejected');
+    if (failure) throw failure.reason;
     return results;
 }
 
@@ -68,12 +72,12 @@ export function createLibrary({ storageDirectory, active, database, validateFile
         catch (error) { if (error.code === 'ENOENT') return empty(user); throw error; }
     }
 
-    async function save(state, notify = true) {
+    async function save(state, notify = true, queueOnly = false) {
         if (state.recentlyRemoved?.length && state.images.length) {
             const present = new Set(state.images.map(image => image.src));
             state.recentlyRemoved = state.recentlyRemoved.filter(src => !present.has(src));
         }
-        if (database) database.storeLibrary(idOf(state.user), state);
+        if (database) database.storeLibrary(idOf(state.user), state, queueOnly);
         else await saveLegacy(state);
         if (notify) for (const send of subscribers.get(idOf(state.user)) ?? []) send(state.revision);
     }
@@ -104,7 +108,7 @@ export function createLibrary({ storageDirectory, active, database, validateFile
     }
 
     function view(state) {
-        return { archiveChecks: true, archiveRoutes: true, images: state.images,
+        return { archiveChecks: true, archiveRoutes: true, archiveBaseline: true, images: state.images,
             recentlyRemoved: state.recentlyRemoved ?? [], folders: state.folders.map(({ known, ...folder }) => folder), queues: state.queues, excluded: state.excluded,
             protected: state.protected, mode: state.mode, status: state.status ?? '', revision: state.revision, queueRevision: state.queueRevision };
     }
@@ -226,37 +230,50 @@ export function createLibrary({ storageDirectory, active, database, validateFile
 
     async function replaceArchive(user, request) {
         if (typeof request?.chatId !== 'string' || !request.chatId || request.chatId.length > 512
-            || !Array.isArray(request.images) || request.images.length > 5000) {
+            || !Array.isArray(request.images) || request.images.length > 5000
+            || request.baseline !== undefined && (!Array.isArray(request.baseline) || request.baseline.length > 5000)) {
             throw failure(400, '星航仪画廊数据无效。');
         }
-        const records = request.images.map(input => normalizeImage({
-            ...input, source: 'starmap', sourceLabel: '星航仪', kind: 'generated', chatId: request.chatId,
-        }, localOrigin)).filter(Boolean);
+        const normalize = input => normalizeImage({
+            ...input, source:'starmap', sourceLabel:'星航仪', kind:'generated', chatId:request.chatId,
+        }, localOrigin);
+        const records = request.images.map(normalize).filter(Boolean);
+        const baseline = request.baseline?.map(normalize) ?? records;
+        if (baseline.some(image => !image)) throw failure(400, '星绘初始画廊数据无效。');
         const state = await load(user);
-        const previous = state.images.filter(image => image.source === 'starmap');
-        const byPath = new Map(previous.map(image => [image.src, image]));
-        const entries = await waveMap(records, 3, async record => {
-            const existing = byPath.get(record.src);
+        const previous = new Map(state.images.filter(image => image.source === 'starmap').map(image => [image.src, image]));
+        // Keep previously verified references in their original positions.
+        // Validate only changed paths; avoid scheduling promises for every
+        // cached row and stringifying the entire unrelated Bai inventory.
+        const changedRows = [];
+        const entries = records.map((record, i) => {
+            const existing = previous.get(record.src);
             if (existing?.chatId === record.chatId && existing.role === record.role) return existing;
-            return (await verified(user, [record]))[0];
+            changedRows.push(i);
         });
-        const incoming = entries.filter(Boolean);
-        const images = mergeImages(state.images.filter(image => !isStarMapSource(image.source)), incoming).images;
-        if (state.archiveChatId !== request.chatId || JSON.stringify(images) !== JSON.stringify(state.images)) {
+        await waveMap(changedRows, 3, async i => {
+            entries[i] = (await verified(user, [records[i]]))[0];
+        });
+        const images = mergeImages(state.images.filter(image => !isStarMapSource(image.source)), entries.filter(Boolean)).images;
+        if (state.archiveChatId !== request.chatId || images.length !== state.images.length ||
+            images.some((image, i) => image !== state.images[i])) {
             state.archiveChatId = request.chatId;
             state.images = images;
             const archive = currentArchive(state);
             // Even unreadable entries are old history on the first view. They
             // may become readable later but are never implicitly new marks.
-            let changed = baselineArchive(state.queues, archiveView(request.chatId, records));
+            // First observation is history only: never publish, sign or
+            // send those paths unless verified in the current view.
+            let changed = baselineArchive(state.queues, archiveView(request.chatId, baseline));
             if (updateArchiveVisibility(state.queues, archive)) changed = true;
             if (state.mode !== 'browser') {
                 // Capture newly tracked pictures while this is the current
                 // gallery, even if the next switch beats the queue timer.
                 const excluded = new Set(state.excluded);
                 const activeQueues = state.queues.filter(queue => queue.enabled);
+                const visible = [...archive.byPath.values()];
                 for (const queue of activeQueues) {
-                    if (collectTrackedMarks(queue, [...archive.byPath.values()], excluded)) changed = true;
+                    if (collectTrackedMarks(queue, visible, excluded)) changed = true;
                 }
                 if (await stampCurrent(state, activeQueues, archive, excluded)) changed = true;
             }
@@ -450,10 +467,15 @@ export function createLibrary({ storageDirectory, active, database, validateFile
         const batches = [];
         const base = new Map(pending.map(rule => [rule, new Set(rule.seen)]));
         const seen = new Map(rules.map(rule => [rule, new Set(rule.seen)]));
-        for (const folder of folders) {
+        // Bounded directory reads; preserve discovery order and wait for
+        // every applicable directory before accepting a new rule baseline.
+        const selected = folders.flatMap(folder => {
             const applicable = rules.filter(rule => !rule.role || rule.role === folder.role);
-            if (primeOnly && !applicable.some(rule => base.has(rule))) continue;
-            const listed = await folderList(state.user, folder).catch(() => null);
+            return primeOnly && !applicable.some(rule => base.has(rule)) ? [] : [{folder, applicable}];
+        });
+        const listings = await waveMap(selected, 4, ({ folder }) => folderList(state.user, folder).catch(() => null));
+        for (const [i, { folder, applicable }] of selected.entries()) {
+            const listed = listings[i];
             if (!listed) { unavailable.push(folder.folder); for (const rule of applicable) failures.add(rule); continue; }
             for (const rule of applicable) if (base.has(rule)) {
                 for (const image of listed) if (!indexed.has(image.src)) base.get(rule).add(image.src);
@@ -650,7 +672,7 @@ export function createLibrary({ storageDirectory, active, database, validateFile
         const excluded = new Set(state.excluded);
         const archive = currentArchive(state);
         let changed = false;
-        const commit = async () => { state.revision++; state.queueRevision++; await save(state); };
+        const commit = async () => { state.revision++; state.queueRevision++; await save(state, true, true); };
         const key = idOf(state.user);
         const previous = trackedByAccount.get(key);
         const tracked = new Map();
@@ -691,7 +713,7 @@ export function createLibrary({ storageDirectory, active, database, validateFile
             let cursor = 0;
             while (cursor < rows.length && candidates.length < limit) {
                 const page = [];
-                const capacity = Math.min(2, limit - candidates.length);
+                const capacity = limit - candidates.length;
                 while (cursor < rows.length && page.length < capacity) {
                     const image = rows[cursor++];
                     if (excluded.has(image.src)) continue;
@@ -701,7 +723,9 @@ export function createLibrary({ storageDirectory, active, database, validateFile
                     }
                     page.push(image);
                 }
-                const checks = await waveMap(page, 2, image => processor.receipt(target, image));
+                const fingerprints = new Map();
+                const checks = await waveMap(page, 2, image => processor.receipt(target, image, fingerprints));
+                if (fingerprints.size) database.storeFingerprints(key, fingerprints);
                 for (const [i, receipt] of checks.entries()) {
                     const image = page[i];
                     if (image.archiveMark && image.archiveMark.rawHash !== receipt.rawHash) unavailable++;
@@ -806,7 +830,7 @@ export function createLibrary({ storageDirectory, active, database, validateFile
                 active.delete(id);
                 if (pending.continueQueue) schedule(user, false, 0, true);
             }
-        }, attempt ? (checkFolders ? 650 : 1800) * attempt : continuation ? 1 : 32);
+        }, attempt ? (checkFolders ? 650 : 1800) * attempt : continuation ? 1 : checkFolders ? 32 : 8);
         timer.unref?.();
         pending.timer = timer;
         timers.set(id, pending);

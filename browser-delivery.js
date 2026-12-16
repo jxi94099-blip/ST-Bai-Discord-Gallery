@@ -631,7 +631,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         return networkModes.has(value) ? value : undefined;
     };
     const staleSender = () => new RequestError(409, '发送网络已变更，已停止旧队列。请重新打开图库，在「发送网络」核对当前模式。', 'sync-queue-conflict');
-    const noQueueService = () => new RequestError(503, '未找到 VPS 后台队列接口（/library）。自动标记和发送已停止。请安装配套服务端 2.12.9，重启酒馆，再到「发送网络」核对并保存模式。', 'sync-queue-unavailable');
+    const noQueueService = () => new RequestError(503, '未找到 VPS 后台队列接口（/library）。自动标记和发送已停止。请安装配套服务端 2.12.10，重启酒馆，再到「发送网络」核对并保存模式。', 'sync-queue-unavailable');
     let runtimeWarning = '';
     function guardNetwork(expected = mode) {
         if (mode !== expected || (savedNetwork() ?? mode) !== mode) throw staleSender();
@@ -1217,7 +1217,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             if (!route) { base = await saveLibraryRuntime(mode, base, next, excluded, protectedPaths); return; }
             if (mode === 'managed') throw new RequestError(409, '管理员转发不支持自行改投，请联系管理员核对原帖。');
             if (mode !== 'vps' || !base.archiveRoutes) {
-                throw new RequestError(409, '请更新至配套的 2.12.9 服务端并重启，再确认改投。');
+                throw new RequestError(409, '请更新至配套的 2.12.10 服务端并重启，再确认改投。');
             }
             if (route.archive.isCurrent && !route.archive.isCurrent()) throw routeConflict();
             await checkAccount();
@@ -1537,7 +1537,7 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
                 if (value !== 'browser' && existing.mode !== value && !existing.archiveRoutes
                     && (queues.some(q => q.images.some(i => i.archiveMark || i.archiveConstraint))
                         || config.targets.some(t => !t.webhookId || t.roleNames?.length > 100))) {
-                    throw new RequestError(409, '请先升级配套的 2.12.9 服务端并重启，旧版可能丢失原帖或原图约束。');
+                    throw new RequestError(409, '请先升级配套的 2.12.10 服务端并重启，旧版可能丢失原帖或原图约束。');
                 }
                 const entries = transferring ? Object.entries(config.receipts) : [];
                 if (entries.length > 25_000 || (entries.length > 2500 && !existing.archiveRoutes)) {

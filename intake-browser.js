@@ -67,6 +67,9 @@ export function createIntake({ request, account, onChange, onError, authorizeRet
             } catch (error) {
                 if (![404, 405].includes(error.status)) throw error;
                 if ([404, 405].includes(error.status)) {
+                    // A restored or replaced relay may not know the last acknowledged gallery.
+                    reportedArchive = undefined;
+                    lastRevision = undefined;
                     server = null;
                     events?.close();
                     events = undefined;
@@ -181,50 +184,98 @@ export function createIntake({ request, account, onChange, onError, authorizeRet
         void done.catch(onError);
     }
 
-    function archive(references, chatId) {
-        const records = references.map(image => ({ ...image, chatId, source: 'starmap', sourceLabel: imageSourceLabel('starmap'), kind: 'generated' }));
-        const signature = JSON.stringify([chatId, records.map(image => [image.src, image.role])]);
-        if (!server || records.length > 5000) return Promise.resolve();
-        requestedArchive = signature;
+    // One unacknowledged first observation per save. Keep it on a failed
+    // POST so a later retry cannot swallow additions as historical files.
+    const firstViews = new Map();
+    const sameRows = (a, b) => a.length === b.length && a.every((row, i) =>
+        row.src === b[i].src && row.role === b[i].role);
+    const sameReport = (report, chatId, rows) =>
+        report?.chatId === chatId && sameRows(rows, report.rows);
+    function archive(references, chatId, first, requireServer = false) {
+        if (closed || !server && !requireServer) return Promise.resolve();
+        if (references.length > 5000 || first?.length > 5000) {
+            return Promise.reject(new Error('星绘存档超过后台单次 5000 张限制，未上报，请先核对存档。'));
+        }
+        // Compare against copied rows, not a mutable array reference. During
+        // a missing-file backoff identical polls must not cut the delay short.
+        if (sameReport(requestedArchive, chatId, references)) return requestedArchive.done;
+        if (!requestedArchive && sameReport(reportedArchive, chatId, references)) return Promise.resolve();
+        const mapRows = rows => rows.map(({ src, role }) => ({ src, role }));
+        if (first && !firstViews.has(chatId)) {
+            if (firstViews.size >= 32) firstViews.delete(firstViews.keys().next().value);
+            firstViews.set(chatId, mapRows(first));
+        }
+        if (!server) return Promise.resolve();
+        const report = { chatId, rows:mapRows(references) };
+        const records = references.map(image => ({ ...image, chatId, source:'starmap', sourceLabel:imageSourceLabel('starmap'), kind:'generated' }));
+        requestedArchive = report;
         interruptRetry?.();
-        return locked(async () => {
-            // Compare only after older reports complete: A → B → A can be
-            // queued while the server is still showing A.
-            if (signature === reportedArchive) return;
+        report.done = locked(async () => {
+            // A → B → A can be queued while the server still shows A.
+            if (closed || sameReport(reportedArchive, chatId, records)) return;
             reportedArchive = undefined;
-            const delays = [300, 800, 1600, 3200, 5000];
-            for (let attempt = 0; ; attempt++) {
+            const delays = [120, 350, 900, 1800];
+            const busyWaits = [35, 80, 180, 400, 800, 1600, 3200, 4600];
+            const initial = firstViews.get(chatId);
+            const diff = initial && !sameRows(initial, records);
+            async function post(images, baseline) {
                 let result;
-                try { result = await call('/archive', { chatId, images: records }); }
-                catch (error) {
-                    if (error.status !== 409 || error.code !== 'relay-not-sent' || attempt === delays.length) throw error;
-                    await new Promise(resolve => setTimeout(resolve, delays[attempt]));
-                    continue;
+                for (let attempt = 0; ; attempt++) {
+                    if (closed) return;
+                    try { result = await call('/archive', { chatId, images, ...(baseline && { baseline }) }); break; }
+                    catch (error) {
+                        if (error.status !== 409 || error.code !== 'relay-not-sent' || attempt === busyWaits.length) throw error;
+                        await new Promise(resolve => setTimeout(resolve, busyWaits[attempt]));
+                        if (closed) return;
+                        await authorizeRetry?.();
+                    }
                 }
+                if (!Array.isArray(result?.images) || !Number.isFinite(result.revision)) {
+                    throw new Error('未能确认星绘画廊已上报，将在下次读取时重试。');
+                }
+                if (firstViews.get(chatId) === initial) firstViews.delete(chatId);
                 if (!server || result.revision >= server.revision) {
                     const changed = server?.queueRevision !== result.queueRevision;
                     server = result;
                     if (changed && server.mode !== 'browser') publish();
                 }
+                return result;
+            }
+            const atomic = server?.archiveBaseline === true;
+            if (diff && !atomic) {
+                // Old relays: replay only an actual subset of this same
+                // gallery, never an obsolete/swiped-out picture as visible.
+                const current = new Map(records.map(row => [row.src, row.role]));
+                if (initial.every(row => current.has(row.src) && current.get(row.src) === row.role)) {
+                    if (!await post(initial)) return;
+                }
+            }
+            for (let attempt = 0; ; attempt++) {
+                const result = await post(records, !attempt && diff && atomic ? initial : null);
+                if (!result) return;
                 // StarMap can signal completion just before the file is readable.
-                // A successful request does not mean all paths were accepted.
                 const paths = new Set(result.images.filter(image => image.source === 'starmap' && image.chatId === chatId)
                     .map(image => image.src));
-                const missing = records.filter(image => !paths.has(image.src)).length;
-                if (!missing) { reportedArchive = signature; return; }
-                if (requestedArchive !== signature || result.mode === 'browser') return;
-                if (attempt >= 3) {
+                let missing = 0;
+                for (const image of records) if (!paths.has(image.src)) missing++;
+                if (!missing) { reportedArchive = { chatId, rows:report.rows }; return; }
+                if (requestedArchive !== report || result.mode === 'browser') return;
+                if (attempt >= delays.length) {
                     onError?.(new Error('有 ' + missing + ' 张星绘原图暂未被服务器收录，请确认文件可读后刷新画廊。'));
                     return;
                 }
                 await new Promise(resolve => {
-                    const timer = setTimeout(resolve, delays[attempt]);
+                    const timer = setTimeout(resolve, busyWaits[attempt]);
                     interruptRetry = () => { clearTimeout(timer); resolve(); };
                 });
                 interruptRetry = undefined;
-                if (requestedArchive !== signature) return;
+                if (requestedArchive !== report || closed) return;
+                await authorizeRetry?.();
             }
+        }).finally(() => {
+            if (requestedArchive === report) requestedArchive = undefined;
         });
+        return report.done;
     }
 
     async function manual(src, label, role) {
@@ -263,6 +314,6 @@ export function createIntake({ request, account, onChange, onError, authorizeRet
 
     const listen = event => generated(event.detail);
     window.addEventListener(generatedEvent, listen);
-    return { read, state, add, removeMissing, folder, manual, upload, archive, forgetLocal() { localStorage.removeItem(key); },
-        close() { closed = true; requestedArchive = undefined; interruptRetry?.(); events?.close(); window.removeEventListener(generatedEvent, listen); } };
+    return { read, state, available: () => Boolean(server), add, removeMissing, folder, manual, upload, archive, forgetLocal() { localStorage.removeItem(key); },
+        close() { closed = true; firstViews.clear(); requestedArchive = undefined; interruptRetry?.(); events?.close(); window.removeEventListener(generatedEvent, listen); } };
 }

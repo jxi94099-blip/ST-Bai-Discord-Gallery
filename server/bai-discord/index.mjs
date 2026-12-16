@@ -15,7 +15,7 @@ import { createReceiptInventory } from './receipt-inventory.mjs';
 
 export const info = {
     id: 'bai-discord',
-    version: '2.12.9',
+    version: '2.12.10',
     name: '图库投递',
     description: '将图库中选中的图片发到指定的 Discord 帖子。',
 };
@@ -481,9 +481,9 @@ export async function init(router, {
             const context = runtime.mode === 'managed' ? await managedContext(request) : await personalContext(request);
             return {
                 targets: context.state.targets,
-                async receipt(target, reference) {
+                async receipt(target, reference, fingerprints) {
                     let values;
-                    try { ({ values } = await receiptInventory.inspect(request.user, reference)); }
+                    try { ({ values } = await receiptInventory.inspect(request.user, reference, fingerprints)); }
                     catch (error) {
                         if (error instanceof RequestError || ['ENOENT','ENOTDIR','EACCES','ELOOP','EPERM','ESTALE'].includes(error.code)) return { unreadable: true };
                         throw error;

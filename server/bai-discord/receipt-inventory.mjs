@@ -137,7 +137,7 @@ export function createReceiptInventory({ isDirectoryName, isImageName, imageHash
     }
 
     const owner = user => createHash('sha256').update(user.directories.root).digest('hex');
-    async function inspect(user, reference) {
+    async function inspect(user, reference, fingerprints) {
         const { folder, fileName } = reference ?? {};
         try { imagePath(folder, fileName); }
         catch { throw failure(400, '图库图片路径无效。'); }
@@ -153,7 +153,8 @@ export function createReceiptInventory({ isDirectoryName, isImageName, imageHash
         if (row?.stamp !== stamp || row.invalid) {
             row = { stamp, ...await imageHashes(root, file, false) };
             if (await fingerprint(file) !== stamp) throw failure(409, '原图已变更，请重新核对。');
-            if (database) database.storeFingerprints(key, new Map([[path, row]]));
+            if (database && fingerprints) fingerprints.set(path, row);
+            else if (database) database.storeFingerprints(key, new Map([[path, row]]));
         }
         if (cache.size < cacheFiles || cache.has(path)) {
             cache.set(path, row);
