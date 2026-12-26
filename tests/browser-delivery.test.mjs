@@ -309,7 +309,7 @@ test('modern same-account proof skips full browser bytes; old responses and malf
     scenario='old';client=make();assert.notEqual((await client.originalHashes([image])).get(image.src),raw);assert.equal(reads,2);
     scenario='wrong';client=make();await assert.rejects(client.originalHashes([image]),{status:403});assert.equal(reads,2);
     scenario='unauthorized';client=make();await assert.rejects(client.originalHashes([image]),{status:403});assert.equal(reads,2);
-    assert.ok(accountReads>=4);
+    assert.equal(accountReads,0); // the authenticated per-page account echo is itself the identity proof
 });
 
 test('compact guard freshly checks current VPS protection, never cached or accepted from another account',async()=>{

@@ -792,7 +792,6 @@ export function createBrowserDelivery({ account, legacyAccount, profileProof = f
     async function* scanGalleryHashes(references, signal) {
         const encoder = new TextEncoder();
         const expected = mode;
-        let accountChecked=false;
         async function local(image) {
             let rawHash;
             try {
@@ -806,10 +805,11 @@ export function createBrowserDelivery({ account, legacyAccount, profileProof = f
             if (signal.aborted) throw signal.reason;
             const useRelay = ['vps','managed'].includes(mode) && relayInspection !== false;
             const useBrowserProof = mode === 'browser' && profileProof && relayRequest && browserInspection !== false;
-            if (useBrowserProof) {
-                guardNetwork(expected);
-                if (!accountChecked) { await checkAccount(); accountChecked=true; }
-            }
+            // The authenticated backend validates the requested account on
+            // every page and echoes it. The operation never accepts a cached
+            // proof or an unbound response. Destructive operations still run
+            // protectedForDelete and the original account checks separately.
+            if (useBrowserProof) guardNetwork(expected);
             const group = [];
             let size = 0;
             for (const { folder, fileName } of references.slice(offset, offset + (useRelay || useBrowserProof ? 30 : 4))) {
@@ -840,7 +840,6 @@ export function createBrowserDelivery({ account, legacyAccount, profileProof = f
             yield await Promise.all(batch.map(local));
             offset += batch.length;
         }
-        if (accountChecked) { await checkAccount(); guardNetwork(expected); }
         if (signal.aborted) throw signal.reason;
     }
     const managedRequest = (path, data, signal) => relayRequest((personalLedger() ? managedApi.replace(/managed$/, 'personal') : managedApi) + path, {
@@ -1387,7 +1386,6 @@ export function createBrowserDelivery({ account, legacyAccount, profileProof = f
         async originalHashes(images) {
             const result = new Map();
             if (mode === 'browser') {
-                let checked=false;
                 // Each fallback keeps the original independent per-file timeout
                 // and only reads four originals at once, for large selections.
                 const readRaw = async image => {
@@ -1402,7 +1400,6 @@ export function createBrowserDelivery({ account, legacyAccount, profileProof = f
                     let rows;
                     if(optional){
                         guardNetwork('browser');
-                        if(!checked){ await checkAccount(); checked=true; }
                         const signal=AbortSignal.timeout(12_000);
                         try {
                             rows=await browserHashes(group.map(({folder,fileName})=>({folder,fileName})),signal);
@@ -1419,7 +1416,6 @@ export function createBrowserDelivery({ account, legacyAccount, profileProof = f
                     }
                     i+=group.length;
                 }
-                if(checked){await checkAccount();guardNetwork('browser');}
                 return result;
             }
             let offset = 0;
