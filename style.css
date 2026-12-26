@@ -512,3 +512,7 @@
 .bd-marked-sync { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 12px; }
 .bd-marked-sync .bd-muted { flex: 1 1 180px; margin: 0; }
 .bd-marked-sync .bd-button { flex: 0 0 auto; min-height: 44px; }
+
+.bd-role-post-cover:not([hidden]) { display:flex; align-items:center; gap:10px; min-width:0; }
+.bd-role-post-cover img { width:100px; height:100px; object-fit:contain; border-radius:8px; }
+.bd-role-post-cover span { overflow-wrap:anywhere; }

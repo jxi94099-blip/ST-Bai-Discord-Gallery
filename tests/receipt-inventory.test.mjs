@@ -82,3 +82,54 @@ test('failed read reports the file and does not issue a cleanup ticket', async t
     assert.equal(result.hashes, undefined);
     assert.throws(() => inventory.completed(profile, id, 'browser'), { code: 'inventory-expired' });
 });
+
+test('concurrent fresh fingerprints commit in one batch, persist failures invalidate only the new cache rows', async t => {
+    const folder=await mkdtemp(join(tmpdir(),'bai-receipt-batch-'));
+    t.after(()=>rm(folder,{recursive:true,force:true}));
+    const user={directories:{root:folder,userImages:folder}};
+    await writeFile(join(folder,'a.png'),'a');await writeFile(join(folder,'b.png'),'b');
+    const databaseRows=new Map(),writes=[];
+    let reads=0,failWrite=false;
+    const inventory=createReceiptInventory({isDirectoryName:()=>true,isImageName:()=>true,failure:fail,
+        async imageHashes(root,file){reads++;await delay(3);return {values:[hash(await readFile(file.path))]};},
+        database:{fingerprint:(_,path)=>databaseRows.get(path),storeFingerprints:(_,rows)=>{
+            if(failWrite)throw Error('simulated SQLite write failure');
+            writes.push(rows.size);for(const [path,row] of rows)databaseRows.set(path,row);
+        }},
+    });
+    const refs=['a.png','b.png'].map(fileName=>({folder:'',fileName}));
+    const batch=new Map();
+    const before=await Promise.all(refs.map(ref=>inventory.inspect(user,ref,batch)));
+    assert.equal(batch.size,2);assert.equal(writes.length,0);
+    inventory.persist(user,batch);
+    assert.deepEqual(writes,[2]);assert.deepEqual(before.map(row=>row.values[0]),[hash('a'),hash('b')]);
+    await Promise.all(refs.map(ref=>inventory.inspect(user,ref)));
+    assert.equal(reads,2);
+    await writeFile(join(folder,'a.png'),'new');
+    const fresh=new Map();await inventory.inspect(user,refs[0],fresh);failWrite=true;
+    assert.throws(()=>inventory.persist(user,fresh),/simulated/);
+    failWrite=false;
+    const result=await inventory.inspect(user,refs[0]);
+    assert.deepEqual(result.values,[hash('new')]);assert.equal(reads,4);
+    assert.deepEqual(writes,[2,1]);
+});
+
+test('an interrupted fingerprint batch cannot seed the next lookup before persistence',async t=>{
+    const folder=await mkdtemp(join(tmpdir(),'bai-interrupted-'));
+    t.after(()=>rm(folder,{recursive:true,force:true}));
+    const user={directories:{root:folder,userImages:folder}};
+    await writeFile(join(folder,'a.png'),'a');
+    let reads=0,writes=0;
+    const inventory=createReceiptInventory({isDirectoryName:()=>true,isImageName:()=>true,failure:fail,
+        async imageHashes(){reads++;return {values:[hash('a')]};},
+        database:{fingerprint:()=>undefined,storeFingerprints:()=>{writes++;}},
+    });
+    const ref={folder:'',fileName:'a.png'};
+    const discarded=new Map();
+    await inventory.inspect(user,ref,discarded);
+    await inventory.inspect(user,ref,discarded);
+    assert.equal(reads,1);
+    await inventory.inspect(user,ref);
+    assert.equal(writes,1);
+    assert.equal(reads,2);
+});

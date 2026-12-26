@@ -15,7 +15,7 @@ import { createReceiptInventory } from './receipt-inventory.mjs';
 
 export const info = {
     id: 'bai-discord',
-    version: '2.12.10',
+    version: '2.12.11',
     name: '图库投递',
     description: '将图库中选中的图片发到指定的 Discord 帖子。',
 };
@@ -232,15 +232,20 @@ async function prepareImage(userImages, reference, stripMetadata, options) {
 }
 
 async function inspectRelayImages({ request }, receiptInventory) {
-    const { images, stripMetadata } = request.body ?? {};
+    const { images, stripMetadata, proofAccount } = request.body ?? {};
+    if (proofAccount !== undefined && (typeof proofAccount !== 'string' || !proofAccount
+        || proofAccount !== request.user?.profile?.handle || stripMetadata !== false)) {
+        throw new RequestError(403, '酒馆账号或原图核验请求已变化。', 'sync-forbidden');
+    }
     const limit = stripMetadata === false ? 30 : maxAttachments;
     if (!Array.isArray(images) || !images.length || images.length > limit) {
         throw new RequestError(400, `请选择 1–${limit} 张待检查的图库图片。`, 'relay-not-sent');
     }
+    const fingerprints = new Map();
     async function inspect(reference) {
         try {
             if (stripMetadata === false) {
-                const { values: [rawHash, hash = rawHash], size } = await receiptInventory.inspect(request.user, reference);
+                const { values: [rawHash, hash = rawHash], size } = await receiptInventory.inspect(request.user, reference, fingerprints);
                 return { hash, rawHash, size };
             }
             const { bytes, rawBytes, cleanBytes } = await prepareImage(request.user.directories.userImages, reference, stripMetadata !== false);
@@ -255,7 +260,12 @@ async function inspectRelayImages({ request }, receiptInventory) {
     for (let offset = 0; offset < images.length; offset += 3) {
         results.push(...await Promise.all(images.slice(offset, offset + 3).map(inspect)));
     }
-    return { results };
+    try { receiptInventory.persist(request.user, fingerprints); }
+    catch {
+        // As with a failed individual fingerprint write, report no evidence.
+        return {results:images.map(()=>failedImage(new RequestError(500,'VPS 无法核对图库文件。'))), ...(proofAccount !== undefined && {proofAccount})};
+    }
+    return { results, ...(proofAccount !== undefined && {proofAccount}) };
 }
 
 async function relayWebhook({ request }, fetchDiscord) {
@@ -472,7 +482,7 @@ export async function init(router, {
     }
 
     const library = createLibrary({
-        active, storageDirectory, database,
+        active, storageDirectory, database, persistFingerprints: receiptInventory.persist,
         failure: (status, message, code) => new RequestError(status, message, code),
         validateFile: (root, reference) => readGalleryImage(root, reference.folder, reference.fileName),
         readOriginalHash: async (user, image) => (await receiptInventory.inspect(user, image)).values[0],
@@ -528,6 +538,13 @@ export async function init(router, {
     });
 
     route('get', '/library', async ({ request }) => library.view(await library.load(request.user)), true);
+    route('post', '/library/delete-guard', async ({ request }) => {
+        const proofAccount=request.body?.proofAccount;
+        if (typeof proofAccount!=='string' || !proofAccount || proofAccount!==request.user?.profile?.handle) {
+            throw new RequestError(403,'酒馆账号已变化，其余原图已保留。','sync-forbidden');
+        }
+        return { proofAccount, ...await library.deleteGuard(request.user) };
+    }, true, false);
     route('post', '/library/refresh', ({ request }) => library.refresh(request.user), true);
     route('post', '/library/archive', ({ request }) => library.replaceArchive(request.user, request.body), true);
     route('post', '/library/remove-missing', ({ request }) => library.removeMissing(request.user, request.body?.paths), true);
@@ -668,16 +685,17 @@ export async function init(router, {
         if (!Array.isArray(images) || images.length > 40) throw new RequestError(400, '每次最多核对 40 张图片。');
         const threads = new Map(state.targets.map(target => [target.id, target.threadId]));
         const checkThread = pendingOnly ? receipts.hasPending : receipts.hasThread;
-        const recorded = new Set([...new Set(threads.values())].filter(checkThread));
-        const results = [];
-        const receiptKeys = [];
-        for (const reference of images) {
+        const relevantThreads = new Set(images.map(reference=>threads.get(reference?.targetId)).filter(Boolean));
+        const recorded = new Set([...relevantThreads].filter(checkThread));
+        const fingerprints = new Map(), results = [], receiptKeys = [], inspected = [];
+        async function check(reference) {
             const threadId = threads.get(reference?.targetId);
             let result = threadId ? 'new' : 'unavailable';
             let keys = [];
-            if (threadId && (recorded.has(threadId) || verifyReadable === true || reference.expectedRawHash !== undefined)) {
+            const requiresProof = Boolean(threadId && (recorded.has(threadId) || verifyReadable === true || reference.expectedRawHash !== undefined));
+            if (requiresProof) {
                 try {
-                    const { values } = await receiptInventory.inspect(request.user, reference);
+                    const { values } = await receiptInventory.inspect(request.user, reference, fingerprints);
                     const ids = [...new Set(values)].map(hash => threadId + ':' + hash);
                     if (reference.expectedRawHash !== undefined && values[0] !== reference.expectedRawHash) result = 'unreadable';
                     else if (priorReceiptBlocked(reference.priorThreads, values, id => receipts.get(id))) result = 'unavailable';
@@ -690,8 +708,24 @@ export async function init(router, {
                     result = 'unreadable';
                 }
             }
-            results.push(result);
-            receiptKeys.push(keys);
+            return {result,keys,requiresProof};
+        }
+        // At most two files in memory concurrently. Only read-only proof
+        // preparation overlaps; results retain input order and no send/delete
+        // or receipt decision is shared between requests.
+        for (let offset=0; offset<images.length; offset+=2) {
+            for (const row of await Promise.all(images.slice(offset,offset+2).map(check))) {
+                if (row.requiresProof) inspected.push(results.length);
+                results.push(row.result);
+                receiptKeys.push(row.keys);
+            }
+        }
+        try { receiptInventory.persist(request.user, fingerprints); }
+        catch {
+            for (const index of inspected) {
+                results[index] = 'unreadable';
+                receiptKeys[index] = [];
+            }
         }
         return { results, ...(includeKeys === true && { receiptKeys }) };
     }

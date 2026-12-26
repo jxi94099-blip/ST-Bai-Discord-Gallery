@@ -1,9 +1,10 @@
+import { readAccountProfile } from './account-profile.js';
 import { maxBackupBytes } from './cloud-configuration.js';
 import { connectBrowserDelivery, galleryImagePath, galleryThemeKey, maxShareImages, unboundWebhook } from './browser-delivery.js';
-import { attachedRole, explicitRoleTarget, galleryRoles, gallerySource, isBaiFolder, matchingRole, matchingRoleTarget, batchMatcher, roleName } from './role-routing.js';
+import { attachedRole, explicitRoleTarget, galleryRoles, gallerySource, isBaiFolder, matchingRole, matchingRoleTarget, batchMatcher, missingRolePosts, roleName } from './role-routing.js';
 import { baiHint, galleryWatcher, listBaiFolders, scanBai } from './gallery-live.js';
 import { createIntake } from './intake-browser.js';
-import { mergeImages } from './intake.js';
+import { mergeImages, imageReference } from './intake.js';
 import { changedArchiveRoutes, visibleRouteChanges, routeConsent, archiveEligible, archiveView, baselineArchive, bindArchiveMarks, inCurrentArchive, updateArchiveVisibility } from './archive-marks.js';
 import { isSameStarMapChat, isStarPortNotice, starMapImageEvent, starMapChatIdentity, starMapReadNotice, starmapChatGallery } from './starmap-gallery.js';
 import { openQQSharePage } from './qq-share-bridge.js';
@@ -34,7 +35,8 @@ async function request(path, { method = 'GET', data, signal, redirect = 'follow'
     if (syncAccount) headers.set('X-Bai-Sync-Account', encodeURIComponent(syncAccount));
     const endpoint = path.split('?')[0];
     if (verifiedCleanup && endpoint === legacyApi + '/relay/gallery-hashes') headers.set('X-Bai-Auto-Cleanup', '1');
-    const readOnly = method === 'GET' && (endpoint === '/api/users/me' || endpoint === legacyApi + '/library');
+    if (method === 'GET' && path === '/api/users/me') return readAccountProfile(headers, { signal });
+    const readOnly = method === 'GET' && endpoint === legacyApi + '/library';
     const route = /^\/api\/(?:images\/(?:delete|list)|users\/me|plugins\/bai-discord\/(?:library(?:\/[a-z-]+)?|relay\/[a-z-]+|(?:personal|managed)\/[a-z-]+))$/.test(endpoint)
         ? method + ' ' + endpoint : '酒馆';
     for (let attempt = 0; ; attempt++) {
@@ -57,8 +59,7 @@ async function request(path, { method = 'GET', data, signal, redirect = 'follow'
             || /^\/api\/plugins\/bai-discord\/(?:relay\/gallery-(?:hashes|inventory)|(?:personal|managed)\/prune(?:-selected)?-receipts)$/.test(endpoint);
         const rejected = checked && body && (body.ok === false || body.success === false || body.error);
         if (response.ok && body != null && !rejected) {
-            if (endpoint === '/api/users/me' && !(typeof body.handle === 'string' && body.handle)
-                || endpoint === legacyApi + '/library' && !Array.isArray(body.images)
+            if (endpoint === legacyApi + '/library' && !Array.isArray(body.images)
                 || endpoint === legacyApi + '/library/remove-missing' && (!Array.isArray(body.images) || !Number.isFinite(body.revision))) {
                 body = null;
             } else return body;
@@ -169,15 +170,7 @@ async function removeGalleryWave(images, checkAccount, canRemove = () => true) {
 }
 
 async function originalProofs(images, delivery) {
-    if (delivery.getNetworkMode() !== 'browser') return delivery.originalHashes(images);
-    const hashes = new Map();
-    for (let i = 0; i < images.length; i += 4) {
-        await Promise.all(images.slice(i, i + 4).map(async image => {
-            try { hashes.set(image.src, await delivery.hashArchiveOriginal(image)); }
-            catch { /* A file we cannot identify is not a deletion candidate. */ }
-        }));
-    }
-    return hashes;
+    return delivery.originalHashes(images);
 }
 
 // Keep destinations from a previously configured 1.x installation available after updating.
@@ -634,6 +627,8 @@ export async function mount() {
     let visibleCache;
     let recent = [];
     let stripSignature;
+    const stripThumbnails = new Map();
+    const stripMore = make('span');
     let galleryPaths = new Set();
     let badgeScope = '';
     let badgeTimer;
@@ -1405,14 +1400,15 @@ export async function mount() {
 
     function renderTargets(preferred = refs.targets.value) {
         const targetOptions = state.targets.map(target => [target.id, target.label]);
-        if ([...state.groups].some(([role, folders]) => matchingRoleTarget(state.targets, folders, role))) {
+        if ([...state.groups].some(([role, folders]) => matchingRoleTarget(state.targets, folders, role))
+            || (delivery?.getNetworkMode() !== 'managed' && browserHooks().length && state.images.length)) {
             targetOptions.unshift([autoTarget, '按角色分发']);
         }
         if (!targetOptions.length) targetOptions.push(['', delivery?.getNetworkMode() === 'managed' ? '没有开放的目标帖子' : '请先添加帖子']);
         else if (preferred === '') targetOptions.unshift(['', '请选择目标帖子']);
         setOptions(refs.targets, targetOptions, preferred);
-        refs.targets.disabled = state.sending || !state.targets.length;
-        refs.targetField.hidden = !state.targets.length;
+        refs.targets.disabled = state.sending || !targetOptions.some(([id]) => id);
+        refs.targetField.hidden = !targetOptions.some(([id]) => id);
         syncTarget();
     }
 
@@ -1470,16 +1466,36 @@ export async function mount() {
             if (first.length === 5) break;
             first.push(image);
         }
-        const signature = JSON.stringify([state.selected.size, first.map(image => image.src)]);
-        if (stripSignature !== signature) {
+        // Manual uploads lock selection. Keep the pre-upload thumbnail
+        // preview stable rather than re-downloading a new strip every batch.
+        const stripBusy = state.sending && !state.automaticSend;
+        refs.strip.setAttribute('aria-busy', String(stripBusy));
+        refs.strip.title = stripBusy ? '正在发送，缩略预览将在本次发送结束后更新。' : '';
+        const signature = JSON.stringify([state.selected.size, first.map(image => [image.src,image.role])]);
+        if (!stripBusy && stripSignature !== signature) {
             stripSignature = signature;
-            refs.strip.replaceChildren(...first.map(image => {
-                const thumb = make('img');
-                thumb.src = image.src;
+            const retained = new Set(first.map(image => image.src));
+            for (const [src, thumb] of stripThumbnails) if (!retained.has(src)) {
+                thumb.remove();
+                stripThumbnails.delete(src);
+            }
+            const nodes = first.map(image => {
+                let thumb = stripThumbnails.get(image.src);
+                if (!thumb) {
+                    thumb = make('img');
+                    thumb.src = image.src;
+                    stripThumbnails.set(image.src, thumb);
+                }
                 thumb.alt = image.role;
                 return thumb;
-            }));
-            if (state.selected.size > 5) refs.strip.append(make('span', '', `+${state.selected.size - 5}`));
+            });
+            if (state.selected.size > 5) {
+                stripMore.textContent = `+${state.selected.size - 5}`;
+                nodes.push(stripMore);
+            } else stripMore.remove();
+            nodes.forEach((node,i) => {
+                if (refs.strip.children[i] !== node) refs.strip.insertBefore(node,refs.strip.children[i] ?? null);
+            });
         }
         refs.selectionHint.hidden = !!state.selected.size;
         const hasImages = Boolean(visibleImages().length);
@@ -1551,7 +1567,7 @@ export async function mount() {
         state.checking = message;
         const checking = Boolean(message);
         actions.refresh.disabled = checking || state.loading || state.sending;
-        refs.targets.disabled = checking || !state.targets.length;
+        refs.targets.disabled = checking || ![...refs.targets.options].some(option => option.value);
         refs.folders.disabled = checking;
         galleryRolePicker.setDisabled(checking);
         refs.search.disabled = checking;
@@ -1930,7 +1946,7 @@ export async function mount() {
             if (openRole === lastOpenRole && filterRevision > 0) followChat = false;
             lastOpenRole = openRole;
         }
-        if (forceScan && removedGallery.size) void checkRestored([...removedGallery]);
+        // A complete directory listing below already covers its Bai image paths.
         const initialChoice = filterRevision;
         const initialRole = refs.folders.value;
         const preferredRole = followChat ? currentChatRole() : initialRole;
@@ -1978,6 +1994,17 @@ export async function mount() {
         if (gallery.status === 'fulfilled' && gallery.value) {
             const { failed } = gallery.value;
             applyBaiScan(gallery.value);
+            if (forceScan && removedGallery.size) {
+                const pending = [...removedGallery].filter(src => {
+                    const ref = imageReference(src, location.origin);
+                    // Only the successful Bai listing (or complete folder inventory
+                    // for a removed folder) is proof; all other paths still use HEAD.
+                    return !ref || !isBaiFolder(ref.folder) || ref.folder.includes('/')
+                        || gallerySource(ref.folder, ref.fileName) !== 'bai'
+                        || gallery.value.unavailable.has(ref.folder);
+                });
+                void checkRestored(pending);
+            }
             const chatRole = followChat && filterRevision === initialChoice ? currentChatRole() : '';
             const previousRole = refs.folders.value;
             const currentRole = updateRoleOptions(chatRole || previousRole);
@@ -1992,6 +2019,7 @@ export async function mount() {
                 for (const key of state.selected.keys()) if (!available.has(key)) state.selected.delete(key);
             }
         } else if (gallery.status === 'rejected') {
+            if (forceScan && removedGallery.size) void checkRestored([...removedGallery]);
             staleBaiFolders = new Set(legacyImages.map(image => image.folder));
             displayDirectoryError = state.galleryIssue = niceError(gallery.reason);
         } else if (followChat && filterRevision === initialChoice) {
@@ -2731,7 +2759,16 @@ export async function mount() {
         newPostFields.retryPending.checked = false;
     }
 
+    let rolePostPlan;
+    let rolePostStep;
+    // The guided dialog has its own cover picker. The main selection stays intact.
     function newPostAttachments() {
+        if (rolePostStep) {
+            const candidate = rolePostStep.covers.find(image => image.src === refs.newPostCover.value);
+            const current = candidate && state.selected.get(candidate.src);
+            return current && current.role === rolePostStep.role && current.folder === candidate.folder
+                && current.fileName === candidate.fileName ? [current] : [];
+        }
         const count = Number(newPostFields.imageCount.value);
         const images = [];
         for (const image of state.selected.values()) {
@@ -2761,7 +2798,7 @@ export async function mount() {
     }
 
     function syncNewPostImages() {
-        const attachCount = Number(newPostFields.imageCount.value);
+        const attachCount = rolePostStep ? newPostAttachments().length : Number(newPostFields.imageCount.value);
         newPostFields.content.required = !attachCount;
         refs.newPostPrivacy.hidden = !attachCount;
         const remaining = state.selected.size - attachCount;
@@ -2769,12 +2806,28 @@ export async function mount() {
             ? remaining ? `剩余 ${remaining} 张仍保留在选择中，可以在建帖后发到回复区。` : ''
             : '可先从图库选图，再把图片附在首楼。';
         refs.newPostImagesHelp.hidden = !refs.newPostImagesHelp.textContent;
+        if (rolePostStep) {
+            const cover = newPostAttachments()[0];
+            refs.newPostCoverPreview.replaceChildren();
+            if (cover) {
+                const thumb = make('img');
+                thumb.src = cover.src;
+                thumb.alt = cover.fileName;
+                refs.newPostCoverPreview.append(thumb, make('span', 'bd-muted', cover.fileName));
+            }
+            refs.newPostImagesHelp.textContent = cover ? '这张图片将作为首楼发送，成功后不会再作为回复发送。其他已选图保持选中。' : '这张图已经不在当前选择中，请取消并重新选择。';
+            refs.newPostImagesHelp.hidden = false;
+        }
         syncPostTitle();
     }
 
-    function openNewPost() {
+    function openNewPost(step = null) {
         if (state.loading || state.sending || state.checking || !delivery || !browserHooks().length) return;
+        rolePostStep = step;
         refs.newPostForm.reset();
+        refs.newPostCoverField.hidden = !step;
+        refs.newPostCoverPreview.hidden = !step;
+        refs.newPostRoleGuide.hidden = !step;
         manualPostTitle = '';
         const preferred = state.targets.find(target => target.id === refs.targets.value)?.webhookId;
         setOptions(newPostFields.webhookId, browserHooks().map(hook => [hook.id, hookLabel(hook)]), preferred);
@@ -2783,7 +2836,18 @@ export async function mount() {
         const amounts = Array.from({ length: count }, (_, index) => [String(index + 1), `附上选中的前 ${index + 1} 张`]);
         if (count) amounts[count - 1][1] = count === state.selected.size ? `附上已选的 ${count} 张` : amounts[count - 1][1];
         setOptions(newPostFields.imageCount, [['0', '仅发正文'], ...amounts], String(count));
-        refs.newPostImages.hidden = !count;
+        refs.newPostImages.hidden = Boolean(step) || !count;
+        if (step) {
+            manualPostTitle = step.role;
+            newPostFields.title.value = step.role;
+            newPostFields.useRoleTitle.checked = true;
+            refs.newPostRoleGuide.textContent = '为「' + step.role + '」创建对应帖子（' + (rolePostPlan.completed.size + 1)
+                + '/' + rolePostPlan.total + '）。确认后才发送首楼，其余图片仍须核对后上传。';
+            setOptions(refs.newPostCover, step.covers.map(image => [image.src, image.fileName]), step.covers[0]?.src);
+        } else {
+            refs.newPostCover.replaceChildren();
+            refs.newPostCoverPreview.replaceChildren();
+        }
         syncNewPostImages();
         refs.newPostTags.open = false;
         refs.newPostSubmit.hidden = false;
@@ -2794,20 +2858,47 @@ export async function mount() {
     function submitNewPost(event) {
         event.preventDefault();
         if (refs.newPostSubmit.hidden || refs.newPostSubmit.disabled) return;
+        const step = rolePostStep;
         const images = newPostAttachments();
+        if (step && (!images.length || refs.targets.value !== autoTarget || state.sending || state.queueBusy)) {
+            return showMessage(refs.newPostStatus, '角色或选择已变化，请取消本次建帖并重新核对。', 'warning');
+        }
         const { webhookId, title, content, tags, stripMetadata, retryPending } = newPostFields;
         const data = { webhookId: webhookId.value, title: title.value, content: content.value, tags: tags.value,
             stripMetadata: stripMetadata.checked, retryPending: retryPending.checked,
-            images: images.map(({ folder, fileName }) => ({ folder, fileName })) };
+            images: images.map(({ folder, fileName }) => ({ folder, fileName })),
+            ...(step && {role:step.role}) };
         return handleConfig(refs.newPostForm, actions['close-new-post'], refs.newPostStatus, '正在创建 Discord 帖子…', async () => {
             try {
+                if (step) {
+                    const fresh = await delivery.getSettings();
+                    if (fresh.syncWarning || !missingRolePosts(fresh.targets, step.images).missing.some(group => group.role === step.role)) {
+                        throw new Error('这个角色的帖子或同步状态已变化，未建帖。请取消并刷新图库核对。');
+                    }
+                }
+                if (step && newPostAttachments()[0]?.src !== images[0].src) throw new Error('首楼选择已变化，请重新核对。');
                 const result = await delivery.createPost(data);
-                applySettings(result);
+                applySettings(step ? {...result, selectedId:autoTarget} : result);
                 for (const image of images) state.selected.delete(image.src);
                 renderSelection();
-                dialogs['new-post'].close();
-                showMessage(refs.notice, '帖子已创建并加入目标。', 'success');
-                refs.notice.append(' ', link('打开新帖', result.link));
+                if (step && rolePostPlan) {
+                    rolePostPlan.completed.add(step.role);
+                    for (const image of images) rolePostPlan.paths.delete(image.src);
+                    // Clear the step before closing; a cancel instead clears the whole plan.
+                    rolePostStep = null;
+                    dialogs['new-post'].close();
+                    if (result.routeSyncWarning) {
+                        rolePostPlan = null;
+                        showMessage(refs.notice, '帖子已建立，封面已发送，但 VPS 发送设置未确认。请在发送网络重新保存并核对后，再上传其余图片。', 'warning');
+                        refs.notice.append(' ', link('打开新帖', result.link));
+                        return;
+                    }
+                    advanceRolePosts();
+                } else {
+                    dialogs['new-post'].close();
+                    showMessage(refs.notice, '帖子已创建并加入目标。', 'success');
+                    refs.notice.append(' ', link('打开新帖', result.link));
+                }
             } catch (error) {
                 showMessage(refs.newPostStatus, niceError(error), 'warning');
                 if (error.code === 'post-pending') {
@@ -2815,6 +2906,10 @@ export async function mount() {
                     newPostFields.retryPending.checked = false;
                 }
                 if (error.code === 'post-not-saved') {
+                    if (step && error.createdConfirmed) {
+                        for (const image of images) state.selected.delete(image.src);
+                        renderSelection();
+                    }
                     refs.newPostSubmit.hidden = true;
                     refs.newPostStatus.append(' ', link('打开新帖', error.link));
                 }
@@ -2878,12 +2973,49 @@ export async function mount() {
         });
     }
 
-    function review(items, retry = false, resendUploaded = false) {
+    function advanceRolePosts() {
+        if (!rolePostPlan) return;
+        const plan = rolePostPlan;
+        const remaining = [...state.selected.values()].filter(image => {
+            const original = plan.paths.get(image.src);
+            return original && original.role === image.role && original.folder === image.folder && original.fileName === image.fileName;
+        });
+        if (remaining.length !== plan.paths.size) {
+            rolePostPlan = null;
+            return showMessage(refs.notice, '有原先选中的图片已不在本次图库或角色已发生变化，未继续上传；请重新核对其余选择。', 'warning');
+        }
+        const {missing, unresolved} = missingRolePosts(state.targets, remaining);
+        const next = missing.find(group => plan.roles.has(group.role) && !plan.completed.has(group.role));
+        if (next) {
+            refs.targets.value = autoTarget;
+            openNewPost(next);
+            return;
+        }
+        rolePostPlan = null;
+        if (unresolved.length) return showMessage(refs.notice, '仍有角色不明确或对应多个帖子。已保留剩余选择，请手动核对绑定。', 'warning');
+        if (missing.length) return showMessage(refs.notice, '选择或帖子发生了变化，请重新点击上传核对。', 'warning');
+        if (!remaining.length) return showMessage(refs.notice, '所有选中图片都已作为各角色首楼发送。', 'success');
+        refs.targets.value = autoTarget;
+        review(planned(remaining), false, plan.resendUploaded, plan.completed);
+    }
+
+    function review(items, retry = false, resendUploaded = false, skipResend = new Set()) {
         if (state.sending || state.checking || !items.length) return;
         const missing = items.filter(item => !item.target);
         if (missing.length) {
             const names = [...new Set(missing.map(item => item.image.role))];
-            return showMessage(refs.notice, `这些角色还没配置唯一的帖子：${names.join('、')}。请添加对应帖子，或为本次上传手动选择一个帖子。`, 'warning');
+            const split = missingRolePosts(state.targets, items.map(item => item.image));
+            if (retry || refs.targets.value !== autoTarget || delivery?.getNetworkMode() === 'managed'
+                || !browserHooks().length || !split.missing.length
+                || items.some(item => item.target && !hasTargetWebhook(item.target))) {
+                return showMessage(refs.notice, `这些角色还没配置可用的唯一帖子：${names.join('、')}。请核对角色绑定和首楼图片，或手动选择目标。本次未上传。`, 'warning');
+            }
+            const rows = split.missing.map(group => group.role + '（' + group.images.length + ' 张）');
+            if (!window.confirm('以下角色没有对应帖子：\n' + rows.join('\n') + (split.unresolved.length ? '\n另有 ' + split.unresolved.length + ' 张角色/帖子不明确的图片需要手动核对，将保留。' : '') + '\n是否为这些角色逐一创建帖子？每个角色默认选一张自己的图作为首楼，确认创建后才发送；取消会保留未发送的选择。')) return;
+            rolePostPlan = {roles:new Set(split.missing.map(group => group.role)), paths:new Map(items.map(({image})=>[image.src, {role:image.role,folder:image.folder,fileName:image.fileName}])),
+                total:split.missing.length, completed:new Set(), resendUploaded};
+            advanceRolePosts();
+            return;
         }
         const unbound = items.find(({ target }) => !hasTargetWebhook(state.targets.find(item => item.id === target.id)));
         if (unbound) return showMessage(refs.notice, `「${unbound.target.label}」未绑定 Webhook，请先在「管理帖子」里绑定。`, 'warning');
@@ -2906,7 +3038,7 @@ export async function mount() {
         refs.batchHint.hidden = !usesBatchMode();
         refs.metadataOption.hidden = retry;
         refs.stripMetadata.checked = true;
-        state.draft = { items: resendUploaded ? items.map(item => ({ ...item, resendUploaded: true })) : items, retry };
+        state.draft = { items: resendUploaded ? items.map(item => ({ ...item, resendUploaded: !skipResend.has(item.image.role) })) : items, retry };
         dialogs.confirm.returnValue = '';
         dialogs.confirm.showModal();
     }
@@ -2922,30 +3054,61 @@ export async function mount() {
         return images.map(image => ({ image, target: match(image) }));
     }
 
+    const resultRows = new Map();
+    const pendingResultRows = new Set();
+
+    function dropResultRows(results) {
+        for (const result of results) {
+            resultRows.get(result)?.row.remove();
+            resultRows.delete(result);
+            pendingResultRows.delete(result);
+        }
+    }
+
+    function resultRow(result) {
+        let entry = resultRows.get(result);
+        if (entry) return entry;
+        const row = make('li');
+        const title = make('span', 'bd-result-name', `${result.image.role} · ${result.target.label}`);
+        title.title = result.image.fileName;
+        row.append(title);
+        if (result.link) row.append(link(result.status === 'duplicate' ? '已发过 · 查看' : '已发送 · 查看', result.link));
+        if (result.error) row.append(make('span', 'bd-result-error', result.error));
+        let retry;
+        if (result.pending) {
+            retry = make('button', 'bd-text', '核对后重试');
+            retry.type = 'button';
+            retry.disabled = state.sending;
+            retry.addEventListener('click', () => review([result], true));
+            row.append(link('打开帖子核对', threadLink(result.target)), retry);
+            pendingResultRows.add(result);
+        }
+        entry = { row, retry };
+        resultRows.set(result, entry);
+        return entry;
+    }
+
     function renderResults(recent = state.results) {
+        if (recent === state.results) {
+            const keep = new Set(state.results);
+            dropResultRows([...resultRows.keys()].filter(result => !keep.has(result)));
+            // Preserve node identity and order. A completed batch already sits
+            // in the right position; closing the progress view needn't rebuild it.
+            let cursor = refs.results.firstElementChild;
+            for (let i = state.results.length - 1; i >= 0; i--) {
+                const {row,retry} = resultRow(state.results[i]);
+                if (retry) retry.disabled = state.sending;
+                if (cursor === row) cursor = cursor.nextElementSibling;
+                else refs.results.insertBefore(row, cursor);
+            }
+        } else {
+            refs.results.prepend(...[...recent].reverse().map(result => resultRow(result).row));
+        }
         refs.resultsSection.hidden = !state.results.length;
-        const pendingCount = state.results.filter(result => result.pending).length;
+        const pendingCount = pendingResultRows.size;
         actions['retry-pending'].hidden = pendingCount === 0;
         actions['retry-pending'].disabled = state.sending;
         actions['retry-pending'].textContent = `核对后重试 ${pendingCount} 张`;
-        const rows = [...recent].reverse().map(result => {
-            const row = make('li');
-            const title = make('span', 'bd-result-name', `${result.image.role} · ${result.target.label}`);
-            title.title = result.image.fileName;
-            row.append(title);
-            if (result.link) row.append(link(result.status === 'duplicate' ? '已发过 · 查看' : '已发送 · 查看', result.link));
-            if (result.error) row.append(make('span', 'bd-result-error', result.error));
-            if (result.pending) {
-                const retry = make('button', 'bd-text', '核对后重试');
-                retry.type = 'button';
-                retry.disabled = state.sending;
-                retry.addEventListener('click', () => review([result], true));
-                row.append(link('打开帖子核对', threadLink(result.target)), retry);
-            }
-            return row;
-        });
-        if (recent === state.results) refs.results.replaceChildren(...rows);
-        else refs.results.prepend(...rows);
     }
 
     function setSending(sending, automatic = false) {
@@ -2953,7 +3116,7 @@ export async function mount() {
         state.automaticSend = sending && automatic;
         for (const action of ['add', 'edit', 'refresh', 'webhooks', 'sync', 'backup', 'network']) actions[action].disabled = sending;
         syncPostActions();
-        refs.targets.disabled = sending || !state.targets.length;
+        refs.targets.disabled = sending || ![...refs.targets.options].some(option => option.value);
         renderSelection();
         renderResults();
     }
@@ -3032,13 +3195,13 @@ export async function mount() {
                 if (retry) {
                     const attempted = new Set(batch);
                     state.results = state.results.filter(result => !attempted.has(result));
+                    dropResultRows(attempted);
                 }
                 state.results.push(...recent);
                 completedResults.push(...recent);
                 completed += batch.length;
                 renderSelection();
-                if (retry) renderResults();
-                else renderResults(recent);
+                renderResults(recent);
             }
         } finally {
             setSending(false);
@@ -3893,7 +4056,7 @@ export async function mount() {
     actions['close-manage-posts'].addEventListener('click', () => dialogs['manage-posts'].close());
     refs.postSearch.addEventListener('input', renderPostManager);
     actions.import.addEventListener('click', openImport);
-    actions['new-post'].addEventListener('click', openNewPost);
+    actions['new-post'].addEventListener('click', () => openNewPost());
     actions.backup.addEventListener('click', openBackup);
     actions['backup-out'].addEventListener('click', () => backupMode(false));
     actions['backup-in'].addEventListener('click', () => backupMode(true));
@@ -3969,6 +4132,14 @@ export async function mount() {
         if (dialogs['feature-unlock'].open) renderFeatureAccess();
         else if (dialogs.marked.open && renderSyncEntry()) actions['reconnect-marked'].focus();
     });
+    dialogs['new-post'].addEventListener('close', () => {
+        // Native close events can run after a subsequent step is opened.
+        if (dialogs['new-post'].open || !rolePostStep) return;
+        rolePostStep = null;
+        rolePostPlan = null;
+        showMessage(refs.notice, '已取消继续建帖，未发送图片仍保留选择。', 'warning');
+    });
+    refs.newPostCover.addEventListener('change', syncNewPostImages);
     refs.newPostForm.addEventListener('submit', submitNewPost);
     newPostFields.webhookId.addEventListener('change', syncNewPostChannel);
     newPostFields.imageCount.addEventListener('change', syncNewPostImages);
