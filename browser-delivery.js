@@ -429,7 +429,6 @@ async function createPost({ state, save }, body, fetchGallery, fetchDiscord, ins
 
     const images = [];
     let bytes = 0;
-    const rawHashes = [];
     const inspected = await inspectImages(references, stripMetadata !== false);
     for (const [index, reference] of references.entries()) {
         const image = await prepareImage(fetchGallery, reference, stripMetadata !== false, inspected?.[index]);

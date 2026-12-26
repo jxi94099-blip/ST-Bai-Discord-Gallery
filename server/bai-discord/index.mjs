@@ -482,7 +482,7 @@ export async function init(router, {
     }
 
     const library = createLibrary({
-        active, storageDirectory, database,
+        active, storageDirectory, database, persistFingerprints: receiptInventory.persist,
         failure: (status, message, code) => new RequestError(status, message, code),
         validateFile: (root, reference) => readGalleryImage(root, reference.folder, reference.fileName),
         readOriginalHash: async (user, image) => (await receiptInventory.inspect(user, image)).values[0],
@@ -543,8 +543,7 @@ export async function init(router, {
         if (typeof proofAccount!=='string' || !proofAccount || proofAccount!==request.user?.profile?.handle) {
             throw new RequestError(403,'酒馆账号已变化，其余原图已保留。','sync-forbidden');
         }
-        const state=await library.load(request.user);
-        return {proofAccount,mode:state.mode,protected:state.protected,revision:state.revision,queueRevision:state.queueRevision};
+        return { proofAccount, ...await library.deleteGuard(request.user) };
     }, true, false);
     route('post', '/library/refresh', ({ request }) => library.refresh(request.user), true);
     route('post', '/library/archive', ({ request }) => library.replaceArchive(request.user, request.body), true);

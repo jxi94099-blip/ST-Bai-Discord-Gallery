@@ -102,3 +102,20 @@ test('reuses fingerprints after restart and rereads a changed original', async t
     assert.deepEqual((await createInventory(db).inspect(user, { folder: '', fileName })).values, ['b'.repeat(64)]);
     assert.equal(reads, 2);
 });
+
+test('delete guard reads fresh account metadata without exposing images, rules or credentials', async t => {
+    const storage = await fixture(t);
+    const db = await storage.reopen();
+    if (!db) { t.skip('Node.js without node:sqlite'); return; }
+    const state = { mode: 'vps', protected: ['a'], revision: 4, queueRevision: 3 };
+    const write = () => db.storeLibrary(owner, { ...state, images: [], queues: [], webhooks: { fixture: true } });
+    write();
+    assert.deepEqual(db.readDeleteGuard(owner), state);
+    assert.equal(db.readDeleteGuard('c'.repeat(64)), null);
+    state.mode = 'browser';
+    state.protected.push('b');
+    state.revision++;
+    state.queueRevision++;
+    write();
+    assert.deepEqual(db.readDeleteGuard(owner), state);
+});

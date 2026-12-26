@@ -120,7 +120,7 @@ export function missingRolePosts(targets, images) {
     for (const image of images) {
         if (match(image)) { matchedRoles.add(nameKey(image.role)); continue; }
         const role = image.role;
-        if (typeof role !== 'string' || !role.trim() || role === '未命名角色' || role.length > 100
+        if (typeof role !== 'string' || !role.trim() || role === '未命名角色' || role === '未分配角色' || role.length > 100
             || role !== role.trim()) {
             unresolved.push(image);
             continue;
@@ -128,6 +128,7 @@ export function missingRolePosts(targets, images) {
         if (!groups.has(role)) groups.set(role, []);
         groups.get(role).push(image);
     }
+    if (!groups.size) return {missing:[], unresolved};
     const existing = new Set();
     // A role can have images in different sources. Any plausible existing
     // binding for that role requires manual resolution, not a guessed new post.
@@ -144,7 +145,16 @@ export function missingRolePosts(targets, images) {
     for (const [role, items] of groups) {
         if (existing.has(nameKey(role)) || matchedRoles.has(nameKey(role)) || counts.get(nameKey(role)) > 1) {
             unresolved.push(...items);
-        } else missing.push({role, images:items});
+            continue;
+        }
+        // A folder/filename must independently establish the cover's role,
+        // just as it must when createPost validates it at submission time.
+        const covers = items.filter(({folder, fileName}) => {
+            const source = gallerySource(folder, fileName);
+            return source && roleName(folder, source) === role;
+        });
+        if (covers.length) missing.push({role, images:items, covers});
+        else unresolved.push(...items);
     }
     return {missing, unresolved};
 }

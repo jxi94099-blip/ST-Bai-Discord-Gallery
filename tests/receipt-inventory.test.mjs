@@ -113,3 +113,23 @@ test('concurrent fresh fingerprints commit in one batch, persist failures invali
     assert.deepEqual(result.values,[hash('new')]);assert.equal(reads,4);
     assert.deepEqual(writes,[2,1]);
 });
+
+test('an interrupted fingerprint batch cannot seed the next lookup before persistence',async t=>{
+    const folder=await mkdtemp(join(tmpdir(),'bai-interrupted-'));
+    t.after(()=>rm(folder,{recursive:true,force:true}));
+    const user={directories:{root:folder,userImages:folder}};
+    await writeFile(join(folder,'a.png'),'a');
+    let reads=0,writes=0;
+    const inventory=createReceiptInventory({isDirectoryName:()=>true,isImageName:()=>true,failure:fail,
+        async imageHashes(){reads++;return {values:[hash('a')]};},
+        database:{fingerprint:()=>undefined,storeFingerprints:()=>{writes++;}},
+    });
+    const ref={folder:'',fileName:'a.png'};
+    const discarded=new Map();
+    await inventory.inspect(user,ref,discarded);
+    await inventory.inspect(user,ref,discarded);
+    assert.equal(reads,1);
+    await inventory.inspect(user,ref);
+    assert.equal(writes,1);
+    assert.equal(reads,2);
+});

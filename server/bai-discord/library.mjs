@@ -33,7 +33,7 @@ async function waveMap(rows, width, read) {
     return results;
 }
 
-export function createLibrary({ storageDirectory, active, database, validateFile, readOriginalHash, deliver, failure, onError = () => {} }) {
+export function createLibrary({ storageDirectory, active, database, persistFingerprints, validateFile, readOriginalHash, deliver, failure, onError = () => {} }) {
     const directory = join(storageDirectory, 'library');
     const watches = new Map();
     const timers = new Map();
@@ -98,6 +98,13 @@ export function createLibrary({ storageDirectory, active, database, validateFile
                 }
             }
         } finally { await rm(temp, { force: true }).catch(() => {}); }
+    }
+
+    async function deleteGuard(user) {
+        const current = database?.readDeleteGuard?.(idOf(user));
+        if (current) return current;
+        const { mode, protected: paths, revision, queueRevision } = await load(user);
+        return { mode, protected: paths, revision, queueRevision };
     }
 
     async function deliverySettings(user) {
@@ -725,7 +732,10 @@ export function createLibrary({ storageDirectory, active, database, validateFile
                 }
                 const fingerprints = new Map();
                 const checks = await waveMap(page, 2, image => processor.receipt(target, image, fingerprints));
-                if (fingerprints.size) database.storeFingerprints(key, fingerprints);
+                if (fingerprints.size) {
+                    if (persistFingerprints) persistFingerprints(state.user, fingerprints);
+                    else database.storeFingerprints(key, fingerprints);
+                }
                 for (const [i, receipt] of checks.entries()) {
                     const image = page[i];
                     if (image.archiveMark && image.archiveMark.rawHash !== receipt.rawHash) unavailable++;
@@ -917,5 +927,5 @@ export function createLibrary({ storageDirectory, active, database, validateFile
         watches.clear();
         await Promise.allSettled(running.values());
     }
-    return { add, removeMissing, replaceArchive, setFolder, syncRuntime, load, deliverySettings, view, refresh, subscribe, start, close, schedule };
+    return { add, removeMissing, replaceArchive, setFolder, syncRuntime, load, deleteGuard, deliverySettings, view, refresh, subscribe, start, close, schedule };
 }

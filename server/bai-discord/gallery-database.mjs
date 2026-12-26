@@ -279,6 +279,14 @@ export async function openGalleryDatabase(directory, { loadSQLite = () => import
     }
     return {
         ledger, readLibrary, storeLibrary, fingerprint, storeFingerprints,
+        // Read committed metadata for each deletion wave. Avoid reconstructing
+        // all pictures and expanding every rule's seen ranges for this check.
+        readDeleteGuard(key) {
+            const row = loadLibrary.get(profile(key));
+            if (!row) return null;
+            const { mode, protected: paths, revision, queueRevision } = restore(row.value);
+            return { mode, protected: paths, revision, queueRevision };
+        },
         readDelivery(key) {
             const row = loadLibrary.get(profile(key));
             if (!row) return null;

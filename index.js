@@ -2764,7 +2764,7 @@ export async function mount() {
     // The guided dialog has its own cover picker. The main selection stays intact.
     function newPostAttachments() {
         if (rolePostStep) {
-            const candidate = rolePostStep.images.find(image => image.src === refs.newPostCover.value);
+            const candidate = rolePostStep.covers.find(image => image.src === refs.newPostCover.value);
             const current = candidate && state.selected.get(candidate.src);
             return current && current.role === rolePostStep.role && current.folder === candidate.folder
                 && current.fileName === candidate.fileName ? [current] : [];
@@ -2843,7 +2843,7 @@ export async function mount() {
             newPostFields.useRoleTitle.checked = true;
             refs.newPostRoleGuide.textContent = '为「' + step.role + '」创建对应帖子（' + (rolePostPlan.completed.size + 1)
                 + '/' + rolePostPlan.total + '）。确认后才发送首楼，其余图片仍须核对后上传。';
-            setOptions(refs.newPostCover, step.images.map(image => [image.src, image.fileName]), step.images[0]?.src);
+            setOptions(refs.newPostCover, step.covers.map(image => [image.src, image.fileName]), step.covers[0]?.src);
         } else {
             refs.newPostCover.replaceChildren();
             refs.newPostCoverPreview.replaceChildren();
@@ -3008,7 +3008,7 @@ export async function mount() {
             if (retry || refs.targets.value !== autoTarget || delivery?.getNetworkMode() === 'managed'
                 || !browserHooks().length || !split.missing.length
                 || items.some(item => item.target && !hasTargetWebhook(item.target))) {
-                return showMessage(refs.notice, `这些角色还没配置可用的唯一帖子：${names.join('、')}。请核对角色和帖子绑定，或手动选择目标；本次未上传。`, 'warning');
+                return showMessage(refs.notice, `这些角色还没配置可用的唯一帖子：${names.join('、')}。请核对角色绑定和首楼图片，或手动选择目标。本次未上传。`, 'warning');
             }
             const rows = split.missing.map(group => group.role + '（' + group.images.length + ' 张）');
             if (!window.confirm('以下角色没有对应帖子：\n' + rows.join('\n') + (split.unresolved.length ? '\n另有 ' + split.unresolved.length + ' 张角色/帖子不明确的图片需要手动核对，将保留。' : '') + '\n是否为这些角色逐一创建帖子？每个角色默认选一张自己的图作为首楼，确认创建后才发送；取消会保留未发送的选择。')) return;

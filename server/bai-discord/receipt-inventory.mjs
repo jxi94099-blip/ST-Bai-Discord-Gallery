@@ -147,8 +147,7 @@ export function createReceiptInventory({ isDirectoryName, isImageName, imageHash
         if (await realpath(path) !== path) throw failure(400, '图库图片路径无效。');
         const key = owner(user);
         const stamp = await fingerprint(file);
-        const cache = caches.get(key) ?? new Map();
-        let row = cache.get(path);
+        let row = fingerprints?.get(path) ?? caches.get(key)?.get(path);
         if (row?.stamp !== stamp) row = database?.fingerprint(key, path);
         if (row?.stamp !== stamp || row.invalid) {
             row = { stamp, ...await imageHashes(root, file, false) };
@@ -156,29 +155,25 @@ export function createReceiptInventory({ isDirectoryName, isImageName, imageHash
             if (database && fingerprints) fingerprints.set(path, row);
             else if (database) database.storeFingerprints(key, new Map([[path, row]]));
         }
-        // Concurrent checks for one user can complete in either order.
-        // Merge into the latest bounded cache, never lose a sibling's result.
-        const latest = caches.get(key) ?? cache;
+        // A partial or failed batch must never populate the shared cache.
+        // Other lookups in this batch can reuse its own staged fingerprints.
+        if (fingerprints?.get(path) !== row) cacheRow(key, path, row);
+        return { ...row, size: Number(stamp.split(':')[2]) };
+    }
+
+    function cacheRow(key, path, row) {
+        const latest = caches.get(key) ?? new Map();
         if (latest.size < cacheFiles || latest.has(path)) {
             latest.set(path, row);
             remember(key, latest);
         }
-        return { ...row, size: Number(stamp.split(':')[2]) };
     }
 
     function persist(user, fingerprints) {
         if (!database || !fingerprints.size) return;
         const key = owner(user);
-        try { database.storeFingerprints(key, fingerprints); }
-        catch (error) {
-            // A failed transaction is not evidence; keep the error visible
-            // and do not serve newly cached failed rows on the next request.
-            const cache = caches.get(key);
-            if (cache) for (const [path,row] of fingerprints) {
-                if (cache.get(path)?.stamp === row.stamp) cache.delete(path);
-            }
-            throw error;
-        }
+        database.storeFingerprints(key, fingerprints);
+        for (const [path, row] of fingerprints) cacheRow(key, path, row);
     }
 
     const status = (user, withHashes = false) => {
