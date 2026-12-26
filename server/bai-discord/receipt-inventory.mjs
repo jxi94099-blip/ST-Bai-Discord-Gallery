@@ -156,11 +156,29 @@ export function createReceiptInventory({ isDirectoryName, isImageName, imageHash
             if (database && fingerprints) fingerprints.set(path, row);
             else if (database) database.storeFingerprints(key, new Map([[path, row]]));
         }
-        if (cache.size < cacheFiles || cache.has(path)) {
-            cache.set(path, row);
-            remember(key, cache);
+        // Concurrent checks for one user can complete in either order.
+        // Merge into the latest bounded cache, never lose a sibling's result.
+        const latest = caches.get(key) ?? cache;
+        if (latest.size < cacheFiles || latest.has(path)) {
+            latest.set(path, row);
+            remember(key, latest);
         }
         return { ...row, size: Number(stamp.split(':')[2]) };
+    }
+
+    function persist(user, fingerprints) {
+        if (!database || !fingerprints.size) return;
+        const key = owner(user);
+        try { database.storeFingerprints(key, fingerprints); }
+        catch (error) {
+            // A failed transaction is not evidence; keep the error visible
+            // and do not serve newly cached failed rows on the next request.
+            const cache = caches.get(key);
+            if (cache) for (const [path,row] of fingerprints) {
+                if (cache.get(path)?.stamp === row.stamp) cache.delete(path);
+            }
+            throw error;
+        }
     }
 
     const status = (user, withHashes = false) => {
@@ -221,5 +239,5 @@ export function createReceiptInventory({ isDirectoryName, isImageName, imageHash
         return job;
     }
 
-    return { start, status, scan, inspect, completed };
+    return { start, status, scan, inspect, persist, completed };
 }

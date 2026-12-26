@@ -5,7 +5,7 @@ import { qqShareKeyHash } from './qq-share-key.js';
 import { createCloudConfiguration, linkMarkedTargets } from './cloud-configuration.js';
 import { createSettingsBackup } from './settings-backup.js';
 import { applyRouteConsent, priorReceiptBlocked } from './archive-marks.js';
-import { gallerySource, isGeneratedStarmapImage, isImportedStarmapImage, previewFolder } from './role-routing.js';
+import { gallerySource, isGeneratedStarmapImage, isImportedStarmapImage, previewFolder, roleName, missingRolePosts } from './role-routing.js';
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const decoder = new TextDecoder('latin1');
@@ -392,8 +392,8 @@ async function importTargets({ state, save }, { webhookId, entries }) {
     return { ...publicSettings(state), selectedId: targets[0]?.id, added: targets.length, duplicates, errors };
 }
 
-async function createPost({ state, save }, body, fetchGallery, fetchDiscord, inspectImages) {
-    const { webhookId, stripMetadata, retryPending, title: postTitle = '', content: postContent = '', tags: tagIds = '', images: references = [] } = body;
+async function createPost({ state, save }, body, fetchGallery, fetchDiscord, inspectImages, { beforePublish, verifyRoute } = {}) {
+    const { webhookId, stripMetadata, retryPending, role, title: postTitle = '', content: postContent = '', tags: tagIds = '', images: references = [] } = body;
     const webhook = idPattern.test(webhookId) && state.webhooks[webhookId];
     if (!webhook) throw new RequestError(400, '请先保存帖子所在频道的 Webhook。');
     if (state.targets.length >= 50) throw new RequestError(400, '目标列表最多可保存 50 个帖子。请先移除一个目标。');
@@ -406,8 +406,24 @@ async function createPost({ state, save }, body, fetchGallery, fetchDiscord, ins
     if (!content && !references.length) throw new RequestError(400, '请填写首楼正文，或添加至少一张图片。');
     if (references.length > maxAttachments) throw new RequestError(400, '首楼最多可附 10 张图片。');
 
+    if (role !== undefined) {
+        const cover = references.map(reference => {
+            const source = gallerySource(reference?.folder, reference?.fileName);
+            return {...reference, source, role:source ? roleName(reference.folder, source) : ''};
+        });
+        if (typeof role !== 'string' || !role.trim() || role.length > 100 || role === '未命名角色'
+            || cover.length !== 1 || cover[0].role !== role
+            || state.targets.some(target => !target.folder && target.label?.normalize('NFKC').trim().toLowerCase() === title.normalize('NFKC').trim().toLowerCase())
+            || !missingRolePosts(state.targets, cover).missing.some(group => group.role === role)) {
+            throw new RequestError(409, '角色或首楼图片与未绑定角色不符，或对应帖子已存在，请刷新图库核对。');
+        }
+    }
     const pending = state.pendingPosts ??= {};
     const key = JSON.stringify([webhookId, title]);
+    const roleKey = role === undefined ? null : JSON.stringify(['role-post', role]);
+    if (roleKey && pending[roleKey] && !pending[key]) {
+        throw new RequestError(409, '这个角色上一次建帖结果未确认。请核对原频道和原标题，不要另建同角色帖子。', 'post-role-pending');
+    }
     const previouslyPending = pending[key];
     if (previouslyPending && !retryPending) throw pendingPostError();
 
@@ -425,7 +441,9 @@ async function createPost({ state, save }, body, fetchGallery, fetchDiscord, ins
     const payload = { thread_name: title };
     if (content) payload.content = content;
     if (tags.length) payload.applied_tags = tags;
+    if (verifyRoute) await verifyRoute();
     pending[key] = true;
+    if (roleKey) pending[roleKey] = true;
     await save();
 
     let message;
@@ -433,19 +451,29 @@ async function createPost({ state, save }, body, fetchGallery, fetchDiscord, ins
         message = await executeWebhook(webhook, { payload, images }, fetchDiscord);
     } catch (error) {
         if (error.code !== 'rejected') throw pendingPostError();
-        if (!previouslyPending) delete pending[key];
+        if (!previouslyPending) {
+            delete pending[key];
+            if (roleKey) delete pending[roleKey];
+        }
         await save();
         throw error;
     }
     const target = { id, label: title, folder: '', guildId: webhook.guildId, threadId: message.channel_id, webhookId };
     const link = `https://discord.com/channels/${target.guildId}/${target.threadId}`;
-    delete pending[key];
-    state.targets.push(target);
-    for (const image of images) state.receipts[`${target.threadId}:${image.hash}`] = { messageId: message.id };
+    if (role !== undefined) target.roleNames = [role];
+    const newReceipts = Object.fromEntries(images.flatMap(image => (role === undefined ? [`${target.threadId}:${image.hash}`] : imageReceiptIds(target.threadId, image))
+        .map(id => [id, {messageId:message.id}])));
     try {
+        // The backend must know the confirmed cover before it sees the new
+        // role binding. Otherwise an enabled VPS queue could resend the cover.
+        if (beforePublish) await beforePublish(newReceipts);
+        delete pending[key];
+        if (roleKey) delete pending[roleKey];
+        state.targets.push(target);
+        Object.assign(state.receipts, newReceipts);
         await save();
     } catch {
-        throw Object.assign(new RequestError(500, 'Discord 帖子已创建，本浏览器保存失败。打开新帖后可复制链接，再用「添加帖子」保存。', 'post-not-saved'), { link });
+        throw Object.assign(new RequestError(500, 'Discord 帖子已创建，本浏览器保存失败。打开新帖后可复制链接，再用「添加帖子」保存。', 'post-not-saved'), { link, createdConfirmed: true });
     }
     return { ...publicSettings(state), selectedId: id, link };
 }
@@ -573,7 +601,7 @@ const receiptIdPattern = /^\d{17,20}:[a-f0-9]{64}$/;
 const isRecordedUpload = receipt => Boolean(receipt && !receipt.pending && (receipt.messageId || receipt.reviewed === 'uploaded'));
 const imageReceiptIds = (threadId, { hash, rawHash }) => [...new Set([hash, rawHash].filter(value => typeof value === 'string').map(value => `${threadId}:${value}`))];
 
-export function createBrowserDelivery({ account, legacyAccount, storage = globalThis.localStorage, fetchGallery = globalThis.fetch, fetchDiscord = globalThis.fetch, locks = globalThis.navigator?.locks, syncRequest, syncFetch, relayRequest, checkAccount = async () => {} }) {
+export function createBrowserDelivery({ account, legacyAccount, profileProof = false, storage = globalThis.localStorage, fetchGallery = globalThis.fetch, fetchDiscord = globalThis.fetch, locks = globalThis.navigator?.locks, syncRequest, syncFetch, relayRequest, checkAccount = async () => {} }) {
     const key = namespace + String(account);
     const receiptKey = `${key}/unsynced-receipts`;
     const routeKey = `${key}/network`;
@@ -624,6 +652,9 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
     let sealKey;
     let sealFetchedAt;
     let relayInspection;
+    let browserInspection;
+    let compactGuard;
+    let lastGuardRevision;
     let libraryRuntime;
     let checkedRuntime = false;
     const savedNetwork = () => {
@@ -732,36 +763,84 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         relayInspection = true;
         return result.results;
     }
+    async function browserHashes(group, signal) {
+        if (!profileProof || !relayRequest || browserInspection === false) return null;
+        let response;
+        try {
+            response = await relayRequest(relayApi + '/inspect', {
+                method:'POST', data:{images:group, stripMetadata:false, proofAccount:account}, redirect:'error', signal,
+            });
+        } catch (error) {
+            if (signal.aborted) throw signal.reason;
+            if ([401,403].includes(error.status)) throw error;
+            if ([404,405,501].includes(error.status)) browserInspection = false;
+            return null;
+        }
+        // Old servers omit the proofAccount echo. Do not rely on their
+        // hashes for browser-only receipt/deletion decisions.
+        if (response?.proofAccount === undefined) {
+            browserInspection = false;
+            return null;
+        }
+        if (response.proofAccount !== account) throw new RequestError(403,'酒馆账号已变化，请重新打开图库。','sync-forbidden');
+        if (!Array.isArray(response.results) || response.results.length !== group.length || !response.results.every(row=>
+            (typeof row?.error === 'string' && Number.isInteger(row.httpStatus))
+            || (hashPattern.test(row?.hash) && hashPattern.test(row?.rawHash) && Number.isInteger(row.size) && row.size>0 && row.size<=maxImageBytes))) return null;
+        browserInspection = true;
+        return response.results;
+    }
     async function* scanGalleryHashes(references, signal) {
         const encoder = new TextEncoder();
+        const expected = mode;
+        let accountChecked=false;
+        async function local(image) {
+            let rawHash;
+            try {
+                const { bytes, mime } = await readGalleryImage(fetchGallery, image.folder, image.fileName, signal);
+                rawHash = await imageHash(bytes);
+                const cleaned = stripGenerationMetadata(bytes, mime);
+                return { rawHash, hash: cleaned === bytes ? rawHash : await imageHash(cleaned) };
+            } catch { return { rawHash, error: '无法核对图库图片。' }; }
+        }
         for (let offset = 0; offset < references.length;) {
             if (signal.aborted) throw signal.reason;
+            const useRelay = ['vps','managed'].includes(mode) && relayInspection !== false;
+            const useBrowserProof = mode === 'browser' && profileProof && relayRequest && browserInspection !== false;
+            if (useBrowserProof) {
+                guardNetwork(expected);
+                if (!accountChecked) { await checkAccount(); accountChecked=true; }
+            }
             const group = [];
             let size = 0;
-            for (const { folder, fileName } of references.slice(offset, offset + 30)) {
+            for (const { folder, fileName } of references.slice(offset, offset + (useRelay || useBrowserProof ? 30 : 4))) {
                 const reference = { folder, fileName };
-                size += encoder.encode(JSON.stringify(reference)).length + 1;
-                if (size > 32_000 && group.length) break;
+                if (useRelay || useBrowserProof) {
+                    size += encoder.encode(JSON.stringify(reference)).length + 1;
+                    if (size > 32_000 && group.length) break;
+                }
                 group.push(reference);
             }
-            const inspected = await inspectImages(group, false, signal);
+            const inspected = useRelay ? await inspectImages(group, false, signal)
+                : useBrowserProof ? await browserHashes(group, signal) : null;
+            if (useBrowserProof) guardNetwork(expected);
             if (inspected) {
-                yield inspected;
+                if (useBrowserProof) {
+                    // A metadata/format error can still have a readable raw
+                    // file in browser mode; retain the former local fallback.
+                    for (let i=0;i<group.length;i+=4) {
+                        yield await Promise.all(group.slice(i,i+4).map((image,j)=>{
+                            const row=inspected[i+j];return row.error ? local(image) : row;
+                        }));
+                    }
+                } else yield inspected;
                 offset += group.length;
                 continue;
             }
             const batch = group.slice(0, 4);
-            yield await Promise.all(batch.map(async image => {
-                let rawHash;
-                try {
-                    const { bytes, mime } = await readGalleryImage(fetchGallery, image.folder, image.fileName, signal);
-                    rawHash = await imageHash(bytes);
-                    const cleaned = stripGenerationMetadata(bytes, mime);
-                    return { rawHash, hash: cleaned === bytes ? rawHash : await imageHash(cleaned) };
-                } catch { return { rawHash, error: '无法核对图库图片。' }; }
-            }));
+            yield await Promise.all(batch.map(local));
             offset += batch.length;
         }
+        if (accountChecked) { await checkAccount(); guardNetwork(expected); }
         if (signal.aborted) throw signal.reason;
     }
     const managedRequest = (path, data, signal) => relayRequest((personalLedger() ? managedApi.replace(/managed$/, 'personal') : managedApi) + path, {
@@ -1307,6 +1386,42 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         supportsArchiveChecks: () => mode === 'browser' || (serverRunsMarked() && libraryRuntime.archiveChecks === true),
         async originalHashes(images) {
             const result = new Map();
+            if (mode === 'browser') {
+                let checked=false;
+                // Each fallback keeps the original independent per-file timeout
+                // and only reads four originals at once, for large selections.
+                const readRaw = async image => {
+                    try {
+                        const {bytes}=await readGalleryImage(fetchGallery,image.folder,image.fileName,AbortSignal.timeout(15_000));
+                        result.set(image.src,await imageHash(bytes));
+                    } catch { /* unreadable files remain protected from deletion */ }
+                };
+                for(let i=0;i<images.length;){
+                    const optional=profileProof && relayRequest && browserInspection!==false;
+                    const group=images.slice(i,i+(optional?30:4));
+                    let rows;
+                    if(optional){
+                        guardNetwork('browser');
+                        if(!checked){ await checkAccount(); checked=true; }
+                        const signal=AbortSignal.timeout(12_000);
+                        try {
+                            rows=await browserHashes(group.map(({folder,fileName})=>({folder,fileName})),signal);
+                        } catch(error){if(!signal.aborted)throw error;}
+                        guardNetwork('browser');
+                    }
+                    if(!rows && group.length>4)group.splice(4);
+                    for(let j=0;j<group.length;j+=4){
+                        await Promise.all(group.slice(j,j+4).map((image,k)=>{
+                            const row=rows?.[j+k];
+                            if(row && !row.error && hashPattern.test(row.rawHash))result.set(image.src,row.rawHash);
+                            else return readRaw(image);
+                        }));
+                    }
+                    i+=group.length;
+                }
+                if(checked){await checkAccount();guardNetwork('browser');}
+                return result;
+            }
             let offset = 0;
             for await (const page of scanGalleryHashes(images, AbortSignal.timeout(45_000))) {
                 for (const row of page) {
@@ -1411,17 +1526,41 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             return denied;
         },
         async protectedForDelete() {
-            // One freshness barrier per small wave, then issue each approved
-            // Tavern deletion in that same JS turn. Never cache across waves.
+            // One fresh mode/protection barrier per small wave. A modern
+            // account-bound backend can omit the full image/queue inventory.
             const expected = mode;
             guardNetwork(expected);
-            await Promise.all([checkAccount(), verifyMarkedNetwork()]);
+            const narrow = async () => {
+                if (!profileProof || !relayRequest || compactGuard===false) {await verifyMarkedNetwork();return null;}
+                try {
+                    const result = await relayRequest('/api/plugins/bai-discord/library/delete-guard', {
+                        method:'POST',data:{proofAccount:account},redirect:'error',signal:AbortSignal.timeout(10_000),
+                    });
+                    if (result?.proofAccount!==account || !networkModes.has(result.mode)
+                        || !Number.isInteger(result.revision) || !Number.isInteger(result.queueRevision)
+                        || !Array.isArray(result.protected) || !result.protected.every(path=>typeof path==='string')
+                        || result.revision < (libraryRuntime?.revision ?? 0) || result.revision < (lastGuardRevision ?? 0)) {
+                        throw new RequestError(503,'酒馆返回了不完整或过期的删除保护信息，其余原图已保留。');
+                    }
+                    if (result.mode!==expected) throw staleSender();
+                    lastGuardRevision=result.revision;
+                    compactGuard=true;
+                    return result;
+                } catch (error) {
+                    if ([404,405].includes(error.status)) {compactGuard=false;await verifyMarkedNetwork();return null;}
+                    libraryRuntime=undefined;checkedRuntime=false;
+                    runtimeWarning='未能核对后台队列，已停止本机自动处理。请检查酒馆连接后刷新。';
+                    throw error;
+                }
+            };
+            const [,proof]=await Promise.all([checkAccount(),narrow()]);
             guardNetwork(expected);
             if (expected !== 'browser') {
+                if (proof) return new Set(proof.protected);
                 if (!serverRunsMarked()) throw noQueueService();
                 return new Set(libraryRuntime.protected);
             }
-            if (libraryRuntime && libraryRuntime.mode !== 'browser') throw staleSender();
+            if (!proof && libraryRuntime && libraryRuntime.mode !== 'browser') throw staleSender();
             if (cloud?.paired()) {
                 const update = await exclusive(syncedState);
                 guardNetwork(expected);
@@ -1615,7 +1754,31 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
         saveWebhook: body => writeSettings(context => saveWebhook(context, body, fetchDiscord)),
         deleteWebhook: id => writeSettings(context => deleteWebhook(context, id)),
         importTargets: body => writeSettings(context => importTargets(context, body)),
-        createPost: body => writeSettings(context => createPost(context, body, fetchGallery, fetchDiscord, inspectImages)),
+        createPost: body => {
+            if (body.role === undefined) return writeSettings(context => createPost(context, body, fetchGallery, fetchDiscord, inspectImages));
+            return withMarkedQueueLock(async () => {
+                // No role-guided creation from managed mode or unconfirmed
+                // backend runtime. Keep the existing manual post API intact.
+                readNetwork();
+                if (mode === 'managed') throw new RequestError(403, '管理员转发不能自行创建帖子。');
+                const expected = mode;
+                await checkAccount();
+                await verifyMarkedNetwork();
+                const personal = personalLedger();
+                const verifyRoute = async () => { guardNetwork(expected); await checkAccount(); await verifyMarkedNetwork(); };
+                const beforePublish = personal ? async receipts => {
+                    await verifyRoute();
+                    const result = await libraryOperation('receipts', {receipts});
+                    if (result?.imported !== Object.keys(receipts).length) throw new RequestError(409, 'VPS 还未确认首楼回执。');
+                } : undefined;
+                const result = await write(context => createPost(context, body, fetchGallery, fetchDiscord, inspectImages, {beforePublish, verifyRoute}));
+                if (personal) {
+                    try { await verifyRoute(); await updatePersonalSettings(); }
+                    catch { return {...result, routeSyncWarning:true}; }
+                }
+                return result;
+            });
+        },
         async pruneMissingReceipts(ids, onProgress, proofs) {
             if (proofs) {
                 guardNetwork('browser');
@@ -1755,8 +1918,16 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
             const state = update?.state ?? read();
             mergeReceipts(state, readReceipts());
             const { receipts } = state;
-            const recordedThreads = new Set(Object.entries(receipts)
-                .filter(([, receipt]) => !pendingOnly || receipt?.pending).map(([key]) => key.split(':', 1)[0]));
+            const checkThreads = new Set(items.filter(({target,image})=>target && !verifyReadable && !image.archiveMark).map(({target})=>target.threadId));
+            const recordedThreads = new Set();
+            // Scope to this fresh read and only the relevant destinations.
+            // No receipt or authorization is cached between operations.
+            for (const id in receipts) {
+                if (!checkThreads.size) break;
+                if (!Object.hasOwn(receipts,id) || (pendingOnly && !receipts[id]?.pending)) continue;
+                const thread = id.slice(0,id.indexOf(':'));
+                if (checkThreads.delete(thread)) recordedThreads.add(thread);
+            }
             // Automated batches must check readability even on a post with no receipts yet.
             const candidates = items.filter(({ target, image }) => target && (verifyReadable || image.archiveMark || recordedThreads.has(target.threadId)));
             let offset = 0;
@@ -1843,7 +2014,10 @@ export function createBrowserDelivery({ account, legacyAccount, storage = global
 
 export async function connectBrowserDelivery(request) {
     const context = globalThis.SillyTavern.getContext();
-    const profile = await request('/api/users/me', { signal: AbortSignal.timeout(5_000) }).catch(() => null);
+    const profile = await request('/api/users/me').catch(error => {
+        if (error?.status === 404 || error?.status === 405) return null;
+        throw error;
+    });
     const key = namespace + 'account-id';
     const fallback = context.accountStorage?.getItem(key);
     if (typeof profile?.handle === 'string' && profile.handle) {
@@ -1851,10 +2025,10 @@ export async function connectBrowserDelivery(request) {
         const old = fallback && localStorage.getItem(namespace + fallback);
         if (old && !localStorage.getItem(currentKey)) localStorage.setItem(currentKey, old);
         const checkAccount = async () => {
-            const active = await request('/api/users/me', { signal: AbortSignal.timeout(5_000), redirect: 'error' });
+            const active = await request('/api/users/me');
             if (active?.handle !== profile.handle) throw new RequestError(403, '酒馆登录账号已变更，请重新打开图库。', 'sync-forbidden');
         };
-        return createBrowserDelivery({ account: profile.handle, legacyAccount: fallback, checkAccount,
+        return createBrowserDelivery({ account: profile.handle, legacyAccount: fallback, profileProof:true, checkAccount,
             syncRequest: (url, options) => request(url, { ...options, syncAccount: profile.handle }), relayRequest: request });
     }
 

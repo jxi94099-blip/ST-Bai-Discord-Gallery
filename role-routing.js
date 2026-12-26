@@ -109,3 +109,42 @@ export function batchMatcher(targets) {
         return labels.get(nameKey(name)) ?? null;
     };
 }
+
+// Only genuinely new, identifiable roles qualify for a new post. Do not
+// resolve ambiguous routes or detached existing posts by creating duplicates.
+export function missingRolePosts(targets, images) {
+    const match = batchMatcher(targets);
+    const groups = new Map();
+    const matchedRoles = new Set();
+    const unresolved = [];
+    for (const image of images) {
+        if (match(image)) { matchedRoles.add(nameKey(image.role)); continue; }
+        const role = image.role;
+        if (typeof role !== 'string' || !role.trim() || role === '未命名角色' || role.length > 100
+            || role !== role.trim()) {
+            unresolved.push(image);
+            continue;
+        }
+        if (!groups.has(role)) groups.set(role, []);
+        groups.get(role).push(image);
+    }
+    const existing = new Set();
+    // A role can have images in different sources. Any plausible existing
+    // binding for that role requires manual resolution, not a guessed new post.
+    for (const target of targets) {
+        for (const role of target.roleNames ?? []) existing.add(nameKey(role));
+        if (target.folder) {
+            existing.add(nameKey(target.folder));
+            existing.add(nameKey(roleName(target.folder)));
+        } else existing.add(nameKey(target.label));
+    }
+    const missing = [];
+    const counts = new Map();
+    for (const role of groups.keys()) counts.set(nameKey(role), (counts.get(nameKey(role)) ?? 0) + 1);
+    for (const [role, items] of groups) {
+        if (existing.has(nameKey(role)) || matchedRoles.has(nameKey(role)) || counts.get(nameKey(role)) > 1) {
+            unresolved.push(...items);
+        } else missing.push({role, images:items});
+    }
+    return {missing, unresolved};
+}

@@ -216,6 +216,9 @@
     <label class="bd-field">帖子标题<input name="title" maxlength="100" required autofocus></label>
     <label class="bd-privacy" data-ref="newPostRoleTitle" hidden><input type="checkbox" name="useRoleTitle"><span>使用图片的角色名作为标题<span class="bd-muted" data-ref="newPostRoleTitleHint"></span></span></label>
     <label class="bd-field">首楼正文<textarea name="content" rows="3" maxlength="2000" placeholder="也可以用图片作为首楼"></textarea></label>
+    <p class="bd-muted" data-ref="newPostRoleGuide" hidden></p>
+    <label class="bd-field" data-ref="newPostCoverField" hidden>此角色的首楼图片<select data-ref="newPostCover"></select></label>
+    <div class="bd-role-post-cover" data-ref="newPostCoverPreview" hidden></div>
     <label class="bd-field" data-ref="newPostImages">首楼图片<select name="imageCount" aria-describedby="bd-new-post-images-help"></select></label>
     <p class="bd-muted" id="bd-new-post-images-help" data-ref="newPostImagesHelp"></p>
     <label class="bd-privacy" data-ref="newPostPrivacy"><input type="checkbox" name="stripMetadata" checked><span>移除生图参数<span class="bd-muted">保留画质，仅清理上传附件里的生图元数据。</span></span></label>

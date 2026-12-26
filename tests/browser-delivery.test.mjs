@@ -239,3 +239,101 @@ test('reply timeouts explain the failure and only send again after an explicit r
     assert.equal((await delivery.findUploaded(items, false, { pendingOnly: true })).pending.size, 0);
     assert.equal(galleryReads, before);
 });
+
+test('guided VPS role post imports the fresh cover receipt BEFORE publishing the new role binding', async () => {
+    const values = new Map(), key='bai-discord/browser-v2/role-post-vps';
+    const storage={getItem:k=>values.get(k),setItem:(k,v)=>values.set(k,v)};
+    storage.setItem(key+'/network','vps');
+    storage.setItem(key,JSON.stringify({targets:[],webhooks:{[webhookId]:{id:webhookId,token:'fixture'.repeat(6),guildId:guild,channelId:channel}},receipts:{}}));
+    const events=[], runtime={mode:'vps',revision:1,queueRevision:0,images:[],queues:[],excluded:[],protected:[],archiveRoutes:true};
+    const hash='a'.repeat(64),rawHash='b'.repeat(64);
+    let reject=false;
+    const delivery=createBrowserDelivery({account:'role-post-vps',storage,checkAccount:async()=>{},
+        fetchGallery:async()=>{throw Error('unexpected gallery read');},fetchDiscord:async()=>{throw Error('external request forbidden');},
+        relayRequest:async(url,options)=>{
+            if(url.endsWith('/library'))return runtime;
+            const body=options.data;
+            if(url.endsWith('/relay/inspect'))return {results:[{hash,rawHash,size:128}]};
+            if(url.endsWith('/relay') && body.operation==='execute'){events.push('execute');return {status:200,body:{id:'666666666666666666',channel_id:firstId}};}
+            if(url.endsWith('/library/receipts')){
+                events.push('receipts');assert.deepEqual(Object.keys(body.receipts).sort(),[firstId+':'+hash,firstId+':'+rawHash].sort());
+                if(reject)throw Error('fixture backend unavailable');return {imported:2};
+            }
+            if(url.endsWith('/library/runtime')){
+                events.push('publish');assert.ok(body.targets.some(t=>t.roleNames?.includes('测试')));return runtime;
+            }
+            throw Error('unexpected route '+url);
+        }
+    });
+    const data={role:'测试',title:'测试',webhookId,images:[{folder:'柏宝绘_测试',fileName:'cover.png'}]};
+    const result=await delivery.createPost(data);
+    assert.deepEqual(events,['execute','receipts','publish']);
+    assert.deepEqual(result.targets[0].roleNames,['测试']);
+    assert.equal(Object.keys(JSON.parse(storage.getItem(key)).receipts).length,2);
+    await assert.rejects(delivery.createPost(data),{status:409});
+    assert.equal(events.length,3);
+    await assert.rejects(delivery.createPost({...data,role:'其他'}),{status:409});
+    assert.equal(events.length,3);
+    reject=true;
+    // A successful external create with lost receipt-import acknowledgement
+    // leaves no new role binding, exposes the confirmed link and keeps pending.
+    await assert.rejects(delivery.createPost({...data,role:'别的',title:'别的',images:[{folder:'柏宝绘_别的',fileName:'cover.png'}]}),{code:'post-not-saved',createdConfirmed:true});
+    assert.deepEqual(events,['execute','receipts','publish','execute','receipts']);
+    assert.equal(JSON.parse(storage.getItem(key)).targets.length,1);
+});
+
+test('modern same-account proof skips full browser bytes; old responses and malformed rows keep original reads', async () => {
+    const storage=new Map(), account='fixture-proof', key='bai-discord/browser-v2/'+account;
+    const raw='a'.repeat(64), hash='b'.repeat(64), target={id:'target',threadId:firstId};
+    const image={src:'/user/images/fixture/a.png',folder:'fixture',fileName:'a.png'};
+    storage.set(key,JSON.stringify({targets:[target],webhooks:{},receipts:{[firstId+':'+hash]:{messageId:'666666666666666666'}}}));
+    const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z6D0HwAFRAIhkOgwuQAAAABJRU5ErkJggg==','base64');
+    let scenario='valid',reads=0,accountReads=0;
+    const make=()=>createBrowserDelivery({account,profileProof:true,storage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},
+        fetchGallery:async()=>{reads++;return new Response(png);},checkAccount:async()=>{accountReads++;},
+        relayRequest:async(url,options)=>{
+            assert.equal(url,'/api/plugins/bai-discord/relay/inspect');
+            assert.equal(options.data.proofAccount,account);assert.equal(options.data.stripMetadata,false);
+            assert.equal(Object.hasOwn(options.data,'webhook'),false);
+            if(scenario==='unauthorized')throw Object.assign(new Error('fixture auth'),{status:403});
+            if(scenario==='old')return {results:[{hash,rawHash:raw,size:128}]};
+            if(scenario==='wrong')return {proofAccount:'other',results:[{hash,rawHash:raw,size:128}]};
+            if(scenario==='malformed')return {proofAccount:account,results:[{error:'fixture',httpStatus:415}]};
+            return {proofAccount:account,results:[{hash,rawHash:raw,size:128}]};
+        }
+    });
+    let client=make();
+    assert.equal((await client.originalHashes([image])).get(image.src),raw);assert.equal(reads,0);
+    assert.equal((await client.findUploaded([{image,target}])).uploaded.has(image.src),true);assert.equal(reads,0);
+    scenario='malformed';assert.notEqual((await client.originalHashes([image])).get(image.src),raw);assert.equal(reads,1);
+    scenario='old';client=make();assert.notEqual((await client.originalHashes([image])).get(image.src),raw);assert.equal(reads,2);
+    scenario='wrong';client=make();await assert.rejects(client.originalHashes([image]),{status:403});assert.equal(reads,2);
+    scenario='unauthorized';client=make();await assert.rejects(client.originalHashes([image]),{status:403});assert.equal(reads,2);
+    assert.ok(accountReads>=4);
+});
+
+test('compact guard freshly checks current VPS protection, never cached or accepted from another account',async()=>{
+    const values=new Map([['bai-discord/browser-v2/fixture-guard/network','vps']]);
+    const storage={getItem:k=>values.get(k),setItem:(k,v)=>values.set(k,v)};
+    let state='ok',calls=0,full=0,revision=5,protectedList=['first'];
+    const make=()=>createBrowserDelivery({account:'fixture-guard',profileProof:true,storage,checkAccount:async()=>{},
+        relayRequest:async(url,options)=>{
+            if(url.endsWith('/library')){
+                full++;return {mode:'vps',revision,queueRevision:1,protected:protectedList,queues:[],excluded:[],images:[]};
+            }
+            calls++;assert.equal(options.data.proofAccount,'fixture-guard');
+            if(state==='old')throw Object.assign(new Error('legacy'),{status:404});
+            return {mode:state==='changed'?'browser':'vps',revision,queueRevision:1,
+                proofAccount:state==='wrong'?'other':'fixture-guard',protected:protectedList};
+        },
+    });
+    const client=make();
+    assert.deepEqual([...await client.protectedForDelete()],['first']);
+    protectedList=['new'];revision++;
+    assert.deepEqual([...await client.protectedForDelete()],['new']);assert.equal(calls,2);assert.equal(full,0);
+    revision=4;await assert.rejects(client.protectedForDelete(),{status:503});
+    revision=7;state='changed';await assert.rejects(client.protectedForDelete(),{status:409});
+    state='wrong';await assert.rejects(client.protectedForDelete(),{status:503});
+    state='old';const old=make();assert.deepEqual([...await old.protectedForDelete()],['new']);assert.equal(full,1);
+    await old.protectedForDelete();assert.equal(full,2);
+});
